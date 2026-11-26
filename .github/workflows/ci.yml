@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - name: Test the Ratatui renderer
+        run: cargo test --manifest-path workspace/native-panel/Cargo.toml --locked
+      - name: Test the installer and worker
+        run: python3 -B -m unittest discover -s tests
+      - name: Test the Rex layout controller
+        run: |
+          brew list --versions lua >/dev/null || brew install lua
+          for test in tests/*.lua; do lua "$test"; done

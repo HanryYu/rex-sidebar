@@ -1,0 +1,70 @@
+# Rex Sidebar
+
+Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, a project terminal or editor, and the live logs of project commands you choose to run. A single Ratatui binary renders the sidebar, Changes, and task logs.
+
+## Install
+
+Install on the Mac running your Rex server. You need the `rex` CLI, Git, Python 3.9 or newer, and Rust/Cargo 1.91 or newer to build the renderer. Install and sign in to your coding CLI separately. Rex Sidebar does not download agents or change their login, permissions, or model settings.
+
+```sh
+git clone https://github.com/HanryYu/rex-sidebar.git
+cd rex-sidebar
+python3 install.py install
+```
+
+Access to the GitHub repository is required while it is private. The installer adds `rex-sidebar` to `~/.local/bin` and a managed block to Rex's `init.lua`. Add `~/.local/bin` to your `PATH` if needed. Run the installer again to update; use `python3 install.py status` to see the installation. `python3 install.py install --help` lists custom configuration paths and binary overrides.
+
+Run the installer with `--no-reload` if the server is stopped. Rex will pick up the configuration when it next starts, or when you run `rex config reload` on the running server.
+
+To use another Rex host, install there and start the agent in that host's Rex tab. A plain SSH shell does not inherit a Rex pane. Launchers still run the underlying coding CLI outside Rex, without opening a sidebar.
+
+## Start an agent
+
+In a Rex terminal, change to your project and run one of these commands:
+
+| CLI | Command | Notes |
+| --- | --- | --- |
+| Codex | `rex-sidebar codex` | Uses the installed `codex`; no Codex configuration changes needed. |
+| Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; automatic tab naming is opt-in. |
+| oh-my-pi (OMP) | `rex-sidebar omp` | Standard OMP gets project controls. OMP builds with the native `rex-view` bridge also show subagents and read-only transcript panes. |
+
+Arguments after the agent name are for the native CLI. For example, `rex-sidebar codex -- --help` shows Codex's help. The `--omp-bin`, `--codex-bin`, and `--agy-bin` installer options let you select a specific executable without changing your shell aliases or default agents. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
+
+If you already have a `rex-omp` distribution with the native bridge, reuse its executable:
+
+```sh
+python3 install.py install --omp-bin "$(command -v rex-omp)"
+rex-sidebar omp
+```
+
+The sidebar opens on the right. Use **Show … Sidebar** or **Hide … Sidebar** in Rex's command palette from the corresponding conversation pane. The `q` key also hides the sidebar. Hiding it does not stop running project commands.
+
+### Optional agent setup
+
+- Install the sidebar skill with `python3 install.py install --skills /path/to/skills/rex-sidebar`. Common paths are `~/.agents/skills/rex-sidebar` for Codex, `~/.omp/agent/skills/rex-sidebar` for OMP, and `~/.gemini/config/skills/rex-sidebar` for AGY. Repeat `--skills` for multiple locations. With no path, it uses `~/.agents/skills/rex-sidebar`.
+- Opt in to AGY tab titles with `python3 install.py install --agy-hooks`. The native SessionStart and PreInvocation hooks rename the owning tab from the first task sentence. They preserve descriptive or manually renamed tabs and do not make a model request. They do not act on AGY sessions started outside `rex-sidebar agy`.
+- Any `terminal-browser` integration or system-wide file URL handler is configured separately. The sidebar does not install a browser extension or register URL schemes with macOS.
+
+## Use the project pane
+
+**Changes** compares staged and unstaged changes against `HEAD`. It lists untracked paths without expanding their contents. Use `[` and `]` for files, `n` and `N` for diff hunks, and the keyboard or mouse wheel to scroll. A wide pane shows a file rail; a narrow one keeps the same navigation without the rail.
+
+**Project commands** come from your saved selection. Discover candidates without running them:
+
+```sh
+rex-sidebar scripts --cwd "$PWD" discover
+```
+
+Use `scripts … set --revision REVISION` with the `project.revision` from discovery and the full `{"scripts":[{"name":"Build","command":"./scripts/build.sh","cwd":"."}]}` list on standard input. Use a real command from your checkout in place of the example. Git worktrees share the selection, but a command runs in the current checkout. To start a command, select it in the sidebar and confirm the command and working directory. The task preview follows the log tail; Home shows details, End resumes following, and Esc closes the preview without stopping the command.
+
+## Uninstall
+
+```sh
+python3 install.py uninstall
+```
+
+Use the same custom install paths if you supplied them. Uninstall removes the installer's own integration and leaves project selections and logs in place. It does not uninstall or change your coding CLIs.
+
+## Development
+
+`workspace/native-panel/` renders terminal views. `workspace/lua/` owns Rex placement and actions; the Python worker owns project state and command execution. `integrations/` contains the installable agent skill. See [contributing](CONTRIBUTING.md), [security reporting](SECURITY.md), and [license notices](NOTICE.md).
