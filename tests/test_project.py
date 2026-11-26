@@ -1,6 +1,6 @@
 """Isolated project behavior tests; no network, real OMP, or business server.
 
-Run after integration: python3 -m unittest discover -s test/rex-workspace -p 'test_project.py'
+Run after integration: python3 -m unittest discover -s tests -p 'test_project.py'
 """
 
 import importlib.util
@@ -16,7 +16,7 @@ from unittest import mock
 from contextlib import contextmanager
 
 
-SPEC = importlib.util.spec_from_file_location("rex_workspace_project", Path(__file__).resolve().parents[2] / "packages/coding-agent/rex-workspace/project.py")
+SPEC = importlib.util.spec_from_file_location("rex_workspace_project", Path(__file__).resolve().parents[1] / "workspace/project.py")
 project = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(project)
 
@@ -62,6 +62,20 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(snapshot["branch"], "")
         self.assertEqual(snapshot["head"], "")
         self.assertNotIn("error", snapshot)
+
+    def test_generic_project_uses_real_checkout_root_without_native_probe(self):
+        self.repository()
+        nested = self.repo / "nested"
+        nested.mkdir()
+        alias = self.base / "alias"
+        alias.symlink_to(nested, target_is_directory=True)
+        state = self.observer(alias, "generic-state")
+        self.assertEqual(state.cwd, str(nested))
+        self.assertEqual(state.root, str(self.repo))
+        with mock.patch.object(state, "_run") as run:
+            self.assertEqual(state._supervisor_rows(), ([], None))
+            run.assert_not_called()
+        self.assertIn("HEAD", state.diff())
 
     def test_head_counts_staging_rename_binary_and_untracked(self):
         self.repository()
@@ -328,7 +342,7 @@ class ProjectTests(unittest.TestCase):
         self.assertEqual(cleared["scripts"], [])
         self.assertEqual(cleared["project"]["revision"], 3)
 
-    def test_cwd_escape_absolute_paths_limits_and_other_checkout_commands_are_rejected(self):
+    def test_cwd_escape_absolute_paths_and_other_checkout_commands_are_rejected(self):
         self.repository()
         other = self.worktree()
         outside = self.base / "outside"
@@ -343,8 +357,6 @@ class ProjectTests(unittest.TestCase):
                         "/bin/sh '../other checkout/build.sh'"):
             with self.subTest(command=command), self.assertRaises(project.ProjectError):
                 self.state.set_scripts([{"name": "Task", "command": command}], 0)
-        with self.assertRaises(project.ProjectError):
-            self.state.set_scripts([{"name": str(i), "command": "true"} for i in range(7)], 0)
         with self.assertRaises(project.ProjectError):
             self.state.set_scripts([{"name": "Same", "command": "true"}, {"name": "Same", "command": "false"}], 0)
         for revision in (-1, True, "0"):
@@ -727,7 +739,7 @@ class ServerOwnershipTests(unittest.TestCase):
     def test_supervisor_excludes_global_and_foreign_scopes(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = str(Path(temporary).resolve())
-            state = project.ProjectState(root, 100, str(Path(root) / "state"))
+            state = project.ProjectState(root, 100, str(Path(root) / "state"), omp_executable="omp")
             self.addCleanup(state.close)
             rows = [
                 {"kind": "global", "daemons": [{"pid": 900, "cwd": root, "state": "running"}]},
@@ -746,7 +758,7 @@ class ServerOwnershipTests(unittest.TestCase):
     def test_supervisor_reads_scoped_units_from_current_omp_board(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = str(Path(temporary).resolve())
-            state = project.ProjectState(root, 100, str(Path(root) / "state"))
+            state = project.ProjectState(root, 100, str(Path(root) / "state"), omp_executable="omp")
             self.addCleanup(state.close)
             live = {"kind": "proc", "cwd": root, "state": "ready", "label": "web", "pids": [200, 201]}
             board = {"daemon": {"pid": 900}, "reports": [

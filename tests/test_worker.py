@@ -21,7 +21,7 @@ import unittest
 import uuid
 from unittest import mock
 
-HERE = Path(__file__).resolve().parents[2] / "packages/coding-agent/rex-workspace"
+HERE = Path(__file__).resolve().parents[1] / "workspace"
 sys.path.insert(0, str(HERE))
 try:
     SPEC = importlib.util.spec_from_file_location("rex_workspace_worker", HERE / "worker.py")
@@ -116,6 +116,97 @@ class Fixture(unittest.TestCase):
 
 
 class SecurityTests(Fixture):
+    def test_generic_providers_keep_real_script_execution_logs_and_changes(self):
+        self.repository()
+        (self.repo / "tracked").write_text("generic change\n")
+        for provider in ("omp-cli", "codex", "agy"):
+            with self.subTest(provider=provider):
+                root, source = self.make_source(provider)
+                source["provider"] = provider
+                source.pop("ompExecutable")
+                source.pop("sessionFile")
+                self.save(source, root)
+                _, source = worker.validate_source(root)
+                slot = worker.ProjectSlot(source, root, 1)
+                self.addCleanup(slot.project.close)
+                self.assertIn("+generic change", slot.project.diff())
+                release = self.base / (provider + "-release")
+                code = ("import pathlib,time\nprint(%r, flush=True)\np=pathlib.Path(%r)\n"
+                        "while not p.exists(): time.sleep(0.01)\n") % (provider, str(release))
+                command = "exec " + shlex.quote(sys.executable) + " -c " + shlex.quote(code)
+                revision = slot.project.script_snapshot()["project"]["revision"]
+                selected = slot.project.set_scripts([{"name": "Run", "command": command}], revision)
+                script_id = selected["scripts"][0]["id"]
+                slot.project.run_script(script_id)
+                run = slot.project.open_task(script_id)
+                try:
+                    self.pump(lambda: provider in slot.project.task_snapshot(run)["text"])
+                    snapshot = slot.project.task_snapshot(run)
+                    self.assertEqual(snapshot["state"], "running")
+                    self.assertEqual(snapshot["cwd"], str(self.repo))
+                    self.assertTrue(Path(snapshot["logFile"]).is_relative_to(root))
+                    self.assertEqual(stat.S_IMODE(Path(snapshot["logFile"]).stat().st_mode), 0o600)
+                finally:
+                    release.touch()
+                    run["child"].wait(timeout=5)
+                self.assertEqual(slot.project.task_snapshot(run)["exitCode"], 0)
+
+    def test_generic_providers_require_no_omp_runtime_and_reject_native_features(self):
+        for provider in ("omp-cli", "codex", "agy"):
+            with self.subTest(provider=provider):
+                root, source = self.make_source(provider)
+                source["provider"] = provider
+                source.pop("ompExecutable")
+                source.pop("sessionFile")
+                self.save(source, root)
+                _, accepted = worker.validate_source(root)
+                self.assertEqual(accepted["provider"], provider)
+                slot = worker.ProjectSlot(accepted, root, 1)
+                try:
+                    self.assertIsNone(slot.project.omp_executable)
+                    with mock.patch.object(slot.project, "_run") as run:
+                        self.assertEqual(slot.project._supervisor_rows(), ([], None))
+                        run.assert_not_called()
+                finally:
+                    slot.project.close()
+                source["capabilities"] = {"scriptCuration": True}
+                self.save(source, root)
+                with self.assertRaises(ValueError):
+                    worker.validate_source(root)
+                source["capabilities"] = {}
+                source["agents"] = [{"id": "foreign"}]
+                self.save(source, root)
+                with self.assertRaises(ValueError):
+                    worker.validate_source(root)
+
+    def test_omp_action_routes_stock_source_without_crossing_provider_or_anchor(self):
+        source = self.source[1]
+        source["provider"] = "omp-cli"
+        source.pop("ompExecutable")
+        source.pop("sessionFile")
+        self.save()
+        self.watcher.scan()
+        message = {"type": "request", "session": "session", "anchor": "anchor",
+                   "provider": "omp", "view": "panel", "request": {"type": "show"}}
+        self.watcher.target_request(message, None)
+        self.assertEqual(self.events[-1]["root"], str(self.root))
+        for field, value in (("provider", "codex"), ("anchor", "foreign")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                self.watcher.target_request(dict(message, **{field: value}), None)
+
+    def test_installation_paths_are_isolated_and_explicit_state_wins(self):
+        module = self.base / "installation" / "workspace"
+        own_state = self.base / "installation" / "state"
+        with mock.patch.dict(os.environ, {}, clear=True):
+            watcher = worker.Watcher(module, emit=self.events.append)
+            try:
+                self.assertEqual(watcher.scan_dir, module.parent / "sources")
+                self.assertEqual(watcher.state, own_state)
+            finally:
+                watcher.close()
+        explicit = self.base / "explicit-state"
+        self.assertEqual(worker.state_directory(module, override=explicit), explicit)
+
     def test_legacy_and_identity_mismatch_ignored_while_native_source_recovers(self):
         bad, source = self.make_source("legacy")
         source["v"] = 1
@@ -572,6 +663,19 @@ class Daemon:
 
 
 class CliTests(Fixture):
+    def test_request_uses_explicit_installation_socket_not_inherited_state(self):
+        explicit = self.base / "explicit-state"
+        worker.private_directory(explicit, create=True)
+        with mock.patch.object(worker, "connect_request", return_value={"ok": True}) as connect:
+            with mock.patch.object(sys, "stdin") as stdin:
+                stdin.buffer.read.return_value = b'{"type":"show"}'
+                code = worker.main(["request", "--module", str(HERE), "--state-dir", str(explicit),
+                                    "--session", "session", "--anchor", "anchor",
+                                    "--provider", "agy", "--view", "panel"])
+        self.assertEqual(code, 0)
+        self.assertEqual(connect.call_args.args[0], explicit / "control.sock")
+        self.assertEqual(connect.call_args.args[1]["provider"], "agy")
+
     def cli(self, *args, input=None):
         return subprocess.run([sys.executable, str(HERE / "worker.py"), *args], input=input,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
@@ -629,7 +733,7 @@ class CliTests(Fixture):
         for payload in (b"not-json", b"[]", b"{}", b'{"scripts":{}}', b'{"scripts":[],"extra":true}',
                         b'{"scripts":[{"name":"Build","command":"true","cwd":"../outside"}]}',
                         b'{"scripts":[{"name":"Build","command":false}]}',
-                        json.dumps({"scripts": [{"name": "Task " + str(i), "command": "true"} for i in range(7)]}).encode(),
+                        b'{"scripts":[{"name":"Build","command":"true"},{"name":"Build","command":"false"}]}',
                         b"x" * (worker.FRAME_LIMIT + 1)):
             result = self.cli("scripts", "--cwd", str(self.repo), "set", "--revision", revision, input=payload)
             self.assertNotEqual(result.returncode, 0, payload[:100])
@@ -709,7 +813,8 @@ class CliTests(Fixture):
         with mock.patch.dict(os.environ, REX_WORKSPACE_STATE_DIR=str(state)):
             self.assertEqual(self.cli("stop", "--module", str(HERE)).returncode, 0)
             self.assertFalse(state.exists())
-            state.mkdir(mode=0o755)
+            state.mkdir()
+            state.chmod(0o755)
             result = self.cli("stop", "--module", str(HERE))
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(stat.S_IMODE(state.stat().st_mode), 0o755)

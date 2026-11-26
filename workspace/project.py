@@ -187,7 +187,7 @@ class ProjectState:
     REFRESH_INTERVAL = PROJECT_REFRESH_INTERVAL
     EVENT_DELAY = PROJECT_EVENT_DELAY
 
-    def __init__(self, cwd, omp_pid, state_dir, *, omp_executable="omp", command_path=None, agent_dir=None, config_home=None):
+    def __init__(self, cwd, omp_pid, state_dir, *, omp_executable=None, command_path=None, agent_dir=None, config_home=None):
         self.cwd = os.path.realpath(cwd)
         self.omp_pid = int(omp_pid)
         self.state_dir = Path(state_dir)
@@ -1116,6 +1116,8 @@ class ProjectState:
         return _text(text)
 
     def _supervisor_rows(self):
+        if self.omp_executable is None:
+            return [], None
         now = time.monotonic()
         if self._supervisor_at is not None and now - self._supervisor_at < self.SUPERVISOR_INTERVAL:
             return self._supervisor, self._supervisor_error

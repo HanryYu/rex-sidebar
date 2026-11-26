@@ -40,9 +40,12 @@ local function window_label(state)
 end
 
 
-function Controller.new(api, send, module, worker_pid)
+function Controller.new(api, send, module, worker_pid, options)
+  options = options or {}
   return setmetatable({ api = api, send = send, module = module, worker_pid = worker_pid,
-    roots = {}, stopping = false, rex_binary = os.getenv("REX_WORKSPACE_REX") or "rex" }, Controller)
+    python = options.python or "/usr/bin/python3",
+    state_dir = options.state_dir or os.getenv("REX_WORKSPACE_STATE_DIR") or (module:match("^(.*)/[^/]+$") .. "/state"),
+    roots = {}, stopping = false, rex_binary = options.rex or os.getenv("REX_WORKSPACE_REX") or "rex" }, Controller)
 end
 
 function Controller:call(method, args)
@@ -57,7 +60,7 @@ function Controller:view(state)
 end
 
 function Controller:sync_label(state)
-  if state.source.provider == "codex" then return end
+  if (state.source.provider or "omp") ~= "omp" then return end
   if not state.window or state.custom_label then return end
   local label = window_label(state)
   if label == state.window_label then return end
@@ -162,6 +165,7 @@ end
 
 function Controller:layout(program, state, label)
   if program == "detail" then
+    if (state.source.provider or "omp") ~= "omp" then error("Native details require native OMP", 0) end
     return self.api.layout.block { flavor = terminal .. ".shell", label = label,
       options = { shell = "none", cwd = state.source.main.cwd,
         command = { state.source.ompExecutable, "rex-view", "--root", state.root, "--module", self.module } } }
@@ -169,7 +173,8 @@ function Controller:layout(program, state, label)
   return self.api.layout.block { flavor = terminal .. ".shell", label = label,
     options = { shell = "none", cwd = state.source.main.cwd,
       command = { self.module .. "/tui-entry", program, state.root, "request",
-        "/usr/bin/python3", "-B", self.module .. "/worker.py", "request", "--root", state.root,
+        self.python, "-B", self.module .. "/worker.py", "request", "--root", state.root,
+        "--module", self.module, "--state-dir", self.state_dir,
         "--view", program == "panel" and "panel" or "preview" } } }
 end
 
@@ -337,7 +342,7 @@ function Controller:show(state)
   end
   local source = state.source
   local moved, owner = false, ui.anchor_owner(window, source.anchor)
-  if #neighbors > 1 and source.provider ~= "codex" then
+  if #neighbors > 1 and (source.provider or "omp") == "omp" then
     local label = window_label(state)
     local created = self:call("session.new_window", { session_id = source.session,
       window_label = label, focus = false, layout = self:layout("panel", state, "Workspace") })
@@ -369,6 +374,7 @@ function Controller:show(state)
 end
 
 function Controller:select(state, key)
+  if (state.source.provider or "omp") ~= "omp" then error("Subagents require native OMP", 0) end
   if type(key) ~= "string" or not agent_of(state, key) then error("The subagent was removed", 0) end
   if not state.panel or state.hidden then error("The workspace panel is closed", 0) end
   local view = self:view(state)
@@ -451,7 +457,10 @@ function Controller:source(event)
       self.roots[event.root] = nil
       return self:source(event)
     end
-    if source.sessionId ~= previous.sessionId or source.main.cwd ~= previous.main.cwd then
+    if source.sessionId ~= previous.sessionId or source.main.cwd ~= previous.main.cwd or
+        source.configHome ~= previous.configHome or source.commandPath ~= previous.commandPath or
+        source.agentDir ~= previous.agentDir or source.ompExecutable ~= previous.ompExecutable or
+        (source.provider or "omp") ~= (previous.provider or "omp") then
       self:close_preview(state, false)
       self:close_detail(state)
       state.observed, state.project = false, {}
@@ -516,8 +525,8 @@ function Controller:request(event)
     elseif kind == "open-task" then self:open_task(state, request.id)
     elseif kind == "curate-scripts" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
-      if not state.source.capabilities or not state.source.capabilities.scriptCuration then
-        error("Open a new rex-omp conversation to select scripts with AI", 0)
+      if (state.source.provider or "omp") ~= "omp" or not state.source.capabilities or not state.source.capabilities.scriptCuration then
+        error("Script curation requires a native OMP conversation", 0)
       end
       self:emit(state, "curate-scripts")
     elseif kind == "open-terminal" then self:open_terminal(state)

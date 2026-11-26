@@ -2,8 +2,9 @@
 name = "rex-workspace-panel"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.85"
+rust-version = "1.91"
 publish = false
+license = "MIT"
 
 [dependencies]
 crossterm = { version = "0.28", default-features = false, features = ["bracketed-paste", "events"] }

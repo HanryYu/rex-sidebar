@@ -32,8 +32,9 @@ local function event(data)
   if type(value) ~= "table" then log(err or "Invalid worker event"); return end
   if value.type == "ready" then
     if not controller then
-      controller = Controller.new(rex, send, module, value.pid)
-      if rex.args.rex_binary then controller.rex_binary = rex.args.rex_binary end
+      controller = Controller.new(rex, send, module, value.pid, {
+        python = rex.args.python, state_dir = rex.args.state_dir, rex = rex.args.rex_binary,
+      })
     end
   elseif value.type == "shutdown" then stop()
   elseif controller and not stopping then
@@ -77,15 +78,16 @@ rex.on("session_destroyed", function(_, ev)
   for _, root in ipairs(roots) do controller:gone(root) end
 end)
 
-local command = { "/usr/bin/python3", module .. "/worker.py", "watch", "--module", module }
-if rex.args.scan_dir then
-  command[#command + 1], command[#command + 2] = "--scan-dir", rex.args.scan_dir
-end
-if rex.args.state_dir then
-  assert(rex.args.state_dir:sub(1, 1) == "/", "state_dir must be absolute")
-  table.insert(command, 1, "REX_WORKSPACE_STATE_DIR=" .. rex.args.state_dir)
-  table.insert(command, 1, "/usr/bin/env")
-end
+local python = rex.args.python or "/usr/bin/python3"
+local state_dir = rex.args.state_dir or (module:match("^(.*)/[^/]+$") .. "/state")
+local scan_dir = rex.args.scan_dir or (module:match("^(.*)/[^/]+$") .. "/sources")
+assert(python:sub(1, 1) == "/", "python must be absolute")
+assert(state_dir:sub(1, 1) == "/", "state_dir must be absolute")
+assert(scan_dir:sub(1, 1) == "/", "scan_dir must be absolute")
+local command = { "/usr/bin/env", "REX_WORKSPACE_STATE_DIR=" .. state_dir,
+  "REX_WORKSPACE_SCAN_DIR=" .. scan_dir, "REX_WORKSPACE_REX=" .. (rex.args.rex_binary or "rex"),
+  "PYTHONDONTWRITEBYTECODE=1", python, "-B", module .. "/worker.py", "watch",
+  "--module", module, "--state-dir", state_dir, "--scan-dir", scan_dir }
 local worker, err = rex.exec.start(command, {
   detach = true, stdin = true, stdout = receive,
   stderr = function(data) io.stderr:write(data); io.stderr:flush() end,

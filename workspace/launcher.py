@@ -1,0 +1,261 @@
+#!/usr/bin/env python3
+"""Exec native CLIs unchanged, publishing only verified local Rex ownership."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import uuid
+
+from worker import atomic_json, digest, private_directory
+
+MODULE = Path(__file__).resolve().parent
+UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
+MANAGED_ENV = (
+    "REX_SESSION", "REX_WORKSPACE_OMP", "REX_WORKSPACE_SCAN_DIR", "REX_WORKSPACE_STATE_DIR",
+    "REX_WORKSPACE_PYTHON", "REX_WORKSPACE_REX", "REX_SIDEBAR_AGY_ROOT",
+    "REX_SIDEBAR_AGY_PID", "REX_SIDEBAR_AGY_TOKEN",
+)
+NONINTERACTIVE = {
+    "omp": {"__complete", "acp", "agents", "anonymize", "auth", "auth-broker", "auth-gateway", "bash", "bench",
+            "browser-relay", "cleanse", "clip", "collab", "commit", "completions", "compress", "config",
+            "dry-balance", "find", "help", "if-bench", "images", "img", "install", "login", "models", "play",
+            "plugin", "plugins", "predict", "ps", "q", "read", "render", "rex-view", "say", "search", "session",
+            "setup", "sh", "share", "shell", "skill", "skills", "ssh", "stats", "stream", "tiny-models", "token",
+            "toks", "ttsr", "update", "usage", "web-search", "worktree", "wt", "zsh"},
+    "codex": {"a", "apply", "app", "app-server", "archive", "cloud", "completion", "debug", "delete",
+              "doctor", "e", "exec", "exec-server", "features", "help", "login", "logout", "mcp",
+              "migrate-nfs-db", "migrate-rollouts", "plugin", "queue", "remote-control", "review", "sandbox",
+              "unarchive", "update"},
+    "agy": {"acp", "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve", "models",
+            "plugin", "plugins", "remote-control", "update"},
+}
+# Only interpretation for sidebar metadata/eligibility; native argv is never rewritten.
+VALUE_FLAGS = {
+    "omp": {"--cwd", "--config", "--add-dir", "--mode", "--fork", "--provider", "--model", "--models",
+            "--api-key", "--thinking", "--session", "--session-dir", "--profile", "--alias", "--system-prompt",
+            "--append-system-prompt", "--extension", "--skill", "--tools", "--export", "--goal", "--restore",
+            "--plan", "--theme", "--rules", "--prompt-template", "-m", "-e"},
+    "codex": {"--config", "-c", "--enable", "--disable", "--remote", "--remote-auth-token-env", "--image",
+              "-i", "--model", "-m", "--local-provider", "--profile", "-p", "--sandbox", "-s", "--cd", "-C",
+              "--add-dir", "--ask-for-approval", "-a"},
+    "agy": {"--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort", "--input-format",
+            "--json-schema", "--log-file", "--mode", "--model", "--output-format", "--print-timeout",
+            "--project", "--settings", "--prompt-interactive", "-i"},
+}
+
+
+def clean_environment(environment):
+    result = dict(environment)
+    for key in MANAGED_ENV:
+        result.pop(key, None)
+    return result
+
+
+def rex_environment(environment):
+    result = dict(environment)
+    for key in ("REX_SESSION", "REX_CLIENT"):
+        result.pop(key, None)
+    return result
+
+
+def own_rex(rex, environment):
+    """An inherited session is never evidence that this terminal owns a pane."""
+    anchor = environment.get("REX_BLOCK", "")
+    if not re.fullmatch("block:" + UUID, anchor) or any(environment.get(k) for k in ("TMUX", "STY", "ZELLIJ")):
+        return None
+    server = environment.get("REX_SERVER")
+    if server and not server.startswith("unix:///"):
+        return None  # Do not connect to a remote or ambiguous endpoint.
+    result = subprocess.run([rex, "--autostart=false", "--timeout", "2s", "whoami", "--json"],
+                            env=rex_environment(environment), capture_output=True, text=True, timeout=3, check=True)
+    identity = json.loads(result.stdout)
+    if not isinstance(identity, dict):
+        return None
+    session = identity.get("session_id", "")
+    endpoint = identity.get("endpoint", "")
+    if (identity.get("block_id") != anchor or not isinstance(endpoint, str) or not endpoint.startswith("unix://")
+            or not isinstance(session, str) or not re.fullmatch("session:" + UUID, session)):
+        return None
+    return session, anchor
+
+
+def invocation(provider, arguments):
+    """Return interactive eligibility and the CLI's declared initial cwd."""
+    cwd = os.getcwd()
+    interactive = True
+    first_positional = True
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        if argument == "--":
+            break
+        key, equal, value = argument.partition("=")
+        if key in ("-h", "--help", "-V", "--version") or (provider == "omp" and key == "-v"):
+            interactive = False
+        if provider in ("omp", "agy") and (key in ("--print", "-p", "--export", "--no-ui")
+                                              or provider == "agy" and key == "--prompt"):
+            interactive = False
+        if provider == "omp" and key == "--mode":
+            interactive = False
+        if key in VALUE_FLAGS[provider]:
+            if not equal:
+                index += 1
+                value = arguments[index] if index < len(arguments) else ""
+            if (provider == "omp" and key == "--cwd") or (provider == "codex" and key in ("-C", "--cd")):
+                cwd = os.path.abspath(os.path.expanduser(value))
+        elif provider == "codex" and argument.startswith("-C") and len(argument) > 2:
+            cwd = os.path.abspath(os.path.expanduser(argument[2:]))
+        elif provider in ("omp", "agy") and argument.startswith("-p") and not argument.startswith("--"):
+            interactive = False
+        elif not argument.startswith("-") and first_positional:
+            interactive = interactive and argument not in NONINTERACTIVE[provider]
+            first_positional = False
+        index += 1
+    return interactive, cwd
+
+
+def wrapper(path):
+    resolved = path.resolve()
+    if path.name == "rex-sidebar" or resolved.name == "rex-sidebar" or resolved == Path(__file__).resolve():
+        return True
+    with path.open("rb") as stream:
+        header = stream.read(8192)
+    if not header.startswith(b"#!"):
+        return path.name in ("rex-omp", "rex-codex") or resolved.name in ("rex-omp", "rex-codex")
+    if any(marker in header for marker in (b"launcher.py", b"codex_bridge.py", b"rex-sidebar")):
+        return True
+    # A retained native OMP runtime's launcher is its supported rex-view entry,
+    # not a recursive sidebar wrapper. Keep using its pinned native lifecycle.
+    if b"# Managed by rex-omp fork\n" in header and b"/scripts/rex.py __entry " in header:
+        return False
+    # Skip the older generic PATH `omp` shim, which chooses another workspace.
+    return (path.name in ("rex-omp", "rex-codex") or resolved.name in ("rex-omp", "rex-codex")
+            or b"rex-omp" in header)
+
+
+def native_binary(provider, explicit=None):
+    candidates = [explicit] if explicit else [str(Path(item) / provider) for item in os.get_exec_path()]
+    for candidate in candidates:
+        path = Path(candidate).expanduser().absolute()
+        if not path.is_file() or not os.access(path, os.X_OK):
+            continue
+        if wrapper(path):
+            if explicit:
+                raise ValueError("native executable must not be a Rex wrapper: " + str(path))
+            continue
+        return str(path)
+    raise FileNotFoundError("native " + provider + " executable is unavailable" + (": " + explicit if explicit else " on PATH"))
+
+
+def native_omp(binary, environment):
+    try:
+        result = subprocess.run([binary, "rex-view", "--help"], env=clean_environment(environment),
+                                capture_output=True, text=True, timeout=5, check=False)
+        return result.returncode == 0 and "--root" in result.stdout and "--module" in result.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def publish(provider, binary, scan_dir, ownership, cwd, environment):
+    width = environment.get("REX_WORKSPACE_WIDTH") or "20"
+    if not re.fullmatch(r"[0-9]+", width) or not 15 <= int(width) <= 35:
+        raise ValueError("REX_WORKSPACE_WIDTH must be an integer from 15 to 35")
+    scan_dir = private_directory(scan_dir, create=True)
+    session, anchor = ownership
+    pid = os.getpid()
+    identity = str(uuid.uuid4())
+    root = private_directory(scan_dir / f"rsv-{os.getuid()}-{pid}-{digest(anchor)[:10]}", create=True)
+    config_home = Path(environment.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    if not config_home.is_absolute():
+        config_home = Path.home() / ".config"
+    source = {"v": 3, "provider": "omp-cli" if provider == "omp" else provider, "pid": pid,
+              "session": session, "anchor": anchor, "sessionId": identity, "taskId": identity,
+              "main": {"cwd": cwd}, "nativeExecutable": binary, "configHome": str(config_home.resolve()),
+              "commandPath": os.pathsep.join(item for item in os.get_exec_path(environment) if os.path.isabs(item)),
+              "agents": [], "closed": False, "display": {"action": "show", "seq": 0, "width": int(width)}}
+    atomic_json(root, "root.json", source)
+    return root, identity
+
+
+def has_option(arguments, option):
+    return any(argument == option or argument.startswith(option + "=") for argument in arguments)
+
+
+def forward_request(options, arguments):
+    from worker import main as worker_main
+    forwarded = list(arguments)
+    if not has_option(forwarded, "--root"):
+        session, anchor = has_option(forwarded, "--session"), has_option(forwarded, "--anchor")
+        if session != anchor:
+            raise ValueError("explicit requests require both --session and --anchor")
+        if not session:
+            ownership = own_rex(options.rex, os.environ)
+            if ownership is None:
+                raise ValueError("request requires an owned local Rex pane or explicit --root/--session and --anchor")
+            forwarded += ["--session", ownership[0], "--anchor", ownership[1]]
+    if not has_option(forwarded, "--view"):
+        forwarded += ["--view", "panel"]
+    return worker_main(["request", "--module", str(MODULE), "--state-dir", str(options.state_dir), *forwarded])
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="rex-sidebar", description=__doc__)
+    parser.add_argument("--rex", required=True)
+    parser.add_argument("--state-dir", required=True, type=Path)
+    parser.add_argument("--scan-dir", required=True, type=Path)
+    for provider in ("omp", "codex", "agy"):
+        parser.add_argument("--" + provider + "-bin")
+    parser.add_argument("command", choices=("omp", "codex", "agy", "scripts", "request", "open-link"))
+    parser.add_argument("arguments", nargs=argparse.REMAINDER)
+    options = parser.parse_args(argv)
+    arguments = options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
+    try:
+        if not os.path.isabs(options.rex) or not options.state_dir.is_absolute() or not options.scan_dir.is_absolute():
+            raise ValueError("Rex, state and source paths must be absolute")
+        if options.command == "scripts":
+            from worker import main as worker_main
+            return worker_main(["scripts", *arguments])
+        if options.command == "request":
+            return forward_request(options, arguments)
+        if options.command == "open-link":
+            if len(arguments) != 1:
+                raise ValueError("usage: rex-sidebar open-link URL")
+            from path_links import main as links_main
+            return links_main(["--rex", options.rex, "--module", str(MODULE), "--url", arguments[0]])
+        provider = options.command
+        binary = native_binary(provider, getattr(options, provider + "_bin"))
+        environment = clean_environment(os.environ)
+        interactive, cwd = invocation(provider, arguments)
+        if interactive and sys.stdin.isatty() and sys.stdout.isatty():
+            try:
+                ownership = own_rex(options.rex, environment)
+                if ownership:
+                    environment.update(REX_SESSION=ownership[0], REX_WORKSPACE_SCAN_DIR=str(options.scan_dir),
+                                       REX_WORKSPACE_STATE_DIR=str(options.state_dir), REX_WORKSPACE_REX=options.rex,
+                                       REX_WORKSPACE_PYTHON=sys.executable)
+                    if provider == "omp" and native_omp(binary, environment):
+                        environment["REX_WORKSPACE_OMP"] = binary
+                    else:
+                        root, identity = publish(provider, binary, options.scan_dir, ownership, cwd, environment)
+                        if provider == "agy":
+                            environment.update(REX_SIDEBAR_AGY_ROOT=str(root), REX_SIDEBAR_AGY_PID=str(os.getpid()),
+                                               REX_SIDEBAR_AGY_TOKEN=identity)
+            except (OSError, ValueError, subprocess.SubprocessError) as error:
+                print("rex-sidebar: sidebar unavailable: " + str(error), file=sys.stderr)
+                environment = clean_environment(environment)
+        # No child process, shell, extra PTY, model/auth/profile/permission settings, or cwd mutation.
+        os.execve(binary, [binary, *arguments], environment)
+    except FileNotFoundError as error:
+        print("rex-sidebar: " + str(error), file=sys.stderr)
+        return 127
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print("rex-sidebar: " + str(error), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

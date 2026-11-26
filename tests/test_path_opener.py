@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-MODULE = Path(__file__).resolve().parents[2] / "packages/coding-agent/rex-workspace"
+MODULE = Path(__file__).resolve().parents[1] / "workspace"
 SPEC = importlib.util.spec_from_file_location("path_opener", MODULE / "path_opener.py")
 opener = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(opener)

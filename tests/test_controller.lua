@@ -1,8 +1,15 @@
 -- Observable workspace transitions; no server calls or model requests.
 local path = debug.getinfo(1, "S").source:gsub("^@", "")
-local base = path:match("^(.*)/test/rex%-workspace/[^/]+$") or "."
-local Controller = dofile(base .. "/packages/coding-agent/rex-workspace/lua/controller.lua")
-local encode = rex.json.encode
+local base = path:match("^(.*)/tests/[^/]+$") or "."
+local Controller = dofile(base .. "/workspace/lua/controller.lua")
+-- Canonicalize boundary payloads for the controller's change detection.
+local function encode(value)
+  if type(value) ~= "table" then return type(value) .. ":" .. string.format("%q", tostring(value)) end
+  local fields = {}
+  for key, item in pairs(value) do fields[#fields + 1] = encode(key) .. "=" .. encode(item) end
+  table.sort(fields)
+  return "{" .. table.concat(fields, ",") .. "}"
+end
 local checks = 0
 local function check(value, message)
   assert(value, message)
@@ -422,4 +429,76 @@ terminal.request("hide")
 check(terminal.locate(terminal_id) and terminal.locate("main"), "hiding the observer preserves the project terminal and conversation")
 terminal.c:gone("/private/root")
 check(terminal.locate(terminal_id), "retiring the conversation does not close its independent terminal")
+for _, provider in ipairs({"omp-cli", "codex", "agy"}) do
+  local generic = fixture(true)
+  generic.source.provider = provider
+  generic.source.ompExecutable, generic.source.sessionFile = nil, nil
+  generic.source.agents = {}
+  generic.update()
+  local state = generic.state()
+  check(state.panel and state.window == "work" and #generic.view.windows == 1,
+    provider .. " sidebar splits beside its conversation without moving other panes")
+  check(generic.view.windows[1].label == "Window 12345678",
+    provider .. " sidebar preserves the conversation's tab title")
+  generic.request("select", "A:1")
+  check(not state.detail and state.notice_error, provider .. " cannot create native detail panes")
+  local ok = pcall(generic.c.layout, generic.c, "detail", state, "Detail")
+  check(not ok, provider .. " rejects direct native-detail layout creation")
+  generic.source.capabilities = {scriptCuration = true}
+  generic.update()
+  local before = #generic.messages
+  generic.request("curate-scripts")
+  for index = before + 1, #generic.messages do
+    check(generic.messages[index].type ~= "curate-scripts", provider .. " cannot request native curation")
+  end
+  generic.request("open-terminal")
+  check(state.project_terminal ~= nil, provider .. " retains the project terminal")
+  generic.request("diff")
+  check(generic.messages[#generic.messages].type == "project" and
+    generic.messages[#generic.messages].request.type == "diff", provider .. " retains Git Changes")
+  for _, action in ipairs({"run-script", "open-editor"}) do
+    generic.request(action)
+    check(generic.messages[#generic.messages].type == "project" and
+      generic.messages[#generic.messages].request.type == action, provider .. " retains " .. action)
+  end
+  generic.request("hide")
+  check(generic.locate("main") and generic.locate("unrelated") and generic.locate(state.project_terminal),
+    provider .. " hide preserves the conversation and services")
+end
+
+local helper = fixture(false)
+helper.c.python, helper.c.state_dir = "/custom/python3", "/independent/state"
+helper.update()
+local argv = helper.c:layout("panel", helper.state(), "Sidebar").block.options.command
+local found_python, found_state = false, false
+for index, arg in ipairs(argv) do
+  if arg == "/custom/python3" then found_python = true end
+  if arg == "--state-dir" and argv[index + 1] == "/independent/state" then found_state = true end
+end
+check(found_python and found_state, "renderer request helper carries the installation Python and state directory")
+
+local native_rex = rex
+local actions, started, requested = {}, nil, nil
+local exec = setmetatable({start = function(command) started = command; return {} end},
+  {__call = function(_, command) requested = command; return {ok = true} end})
+rex = {json = {encode = encode}, exec = exec, action = function(action) actions[action.name] = action end,
+  log = function() end}
+local init = dofile(base .. "/workspace/lua/init.lua")
+init({module = "/installed/workspace", python = "/custom/python3", rex = "/custom/rex",
+  scan_dir = "/installed/sources", state_dir = "/installed/state"})
+check(actions.rex_sidebar_omp_show.title == "Show OMP Sidebar" and
+  actions.rex_sidebar_codex_hide.title == "Hide Codex Sidebar" and
+  actions.rex_sidebar_agy_show.title == "Show AGY Sidebar", "standalone palette actions have independent names")
+actions.rex_sidebar_omp_show.run({session_id = "session", block_id = "main"})
+local function contains(argv, item)
+  for _, arg in ipairs(argv) do if arg == item then return true end end
+  return false
+end
+check(contains(started, "REX_WORKSPACE_STATE_DIR=/installed/state") and
+  contains(started, "REX_WORKSPACE_SCAN_DIR=/installed/sources") and
+  contains(started, "/custom/python3") and contains(started, "/custom/rex"),
+  "bootstrap supplies the installation environment")
+check(contains(requested, "/installed/state") and contains(requested, "--provider") and contains(requested, "omp"),
+  "OMP palette action routes by provider within the independent state directory")
+rex = native_rex
 print("Lua controller behavior checks passed")

@@ -129,24 +129,25 @@ def validate_source(root, live=True):
     pid = source.get("pid")
     # Synced legacy extensions publish v2, but their OMP cannot run rex-view.
     if source.get("v") != 3 or type(pid) is not int or pid <= 0 or pid != int(match[2]):
-        raise ValueError("not a native v3 source or invalid pid")
+        raise ValueError("not a v3 source or invalid pid")
     for field in ("session", "anchor", "sessionId"):
         if not isinstance(source.get(field), str) or not source[field] or len(source[field]) > 1024:
             raise ValueError("invalid source " + field)
     if digest(source["anchor"])[:10] != match[3]:
         raise ValueError("root anchor identity mismatch")
     provider = source.get("provider", "omp")
-    if provider not in ("omp", "codex"):
+    if provider not in ("omp", "omp-cli", "codex", "agy"):
         raise ValueError("unknown workspace provider")
-    if provider == "codex" and (source.get("agents") != [] or source.get("capabilities")):
-        raise ValueError("Codex does not publish OMP subagents or capabilities")
-    for field in (("ompExecutable", "sessionFile") if provider == "omp" else ("ompExecutable",)):
-        value = source.get(field)
-        if not isinstance(value, str) or not os.path.isabs(value) or "\0" in value:
-            raise ValueError("source " + field + " must be absolute")
-    executable = Path(source["ompExecutable"])
-    if not executable.is_file() or not os.access(executable, os.X_OK):
-        raise ValueError("source OMP executable is no longer available")
+    if provider != "omp" and (source.get("agents") != [] or source.get("capabilities")):
+        raise ValueError("Only native OMP may publish subagents or capabilities")
+    if provider == "omp":
+        for field in ("ompExecutable", "sessionFile"):
+            value = source.get(field)
+            if not isinstance(value, str) or not os.path.isabs(value) or "\0" in value:
+                raise ValueError("source " + field + " must be absolute")
+        executable = Path(source["ompExecutable"])
+        if not executable.is_file() or not os.access(executable, os.X_OK):
+            raise ValueError("source OMP executable is no longer available")
     if not isinstance(source.get("taskId"), str) or not source["taskId"]:
         raise ValueError("missing current task identity")
     command_path = source.get("commandPath")
@@ -195,7 +196,7 @@ def validate_source(root, live=True):
 def request_script_curation(root):
     root, source = validate_source(root)
     capabilities = source.get("capabilities")
-    if not isinstance(capabilities, dict) or capabilities.get("scriptCuration") is not True:
+    if source.get("provider", "omp") != "omp" or not isinstance(capabilities, dict) or capabilities.get("scriptCuration") is not True:
         raise ValueError("Start a new OMP session to add scripts")
     curation = source.get("scriptCuration")
     if isinstance(curation, dict) and curation.get("phase") in ("queued", "running"):
@@ -211,12 +212,11 @@ def request_script_curation(root):
 
 
 
-def state_directory(module, create=True):
-    override = os.environ.get("REX_WORKSPACE_STATE_DIR")
-    config = os.environ.get("XDG_CONFIG_HOME", "")
-    if not os.path.isabs(config):
-        config = str(Path.home() / ".config")
-    path = Path(override) if override else Path(config) / "rex-agent-workspace" / "state" / digest(str(Path(module).resolve()))[:12]
+def state_directory(module, create=True, override=None):
+    override = override or os.environ.get("REX_WORKSPACE_STATE_DIR")
+    path = Path(override) if override else Path(module).resolve().parent / "state"
+    if not path.is_absolute():
+        raise ValueError("state directory must be absolute")
     return private_directory(path, create=create)
 
 
@@ -270,14 +270,19 @@ def connect_request(path, request):
         return ack
 
 
+def source_identity(source):
+    return (source["pid"], source["sessionId"], source["main"]["cwd"], source.get("configHome"),
+            source.get("provider", "omp"), source.get("ompExecutable"), source.get("commandPath"), source.get("agentDir"))
+
+
 class ProjectSlot:
     """One serial work stream per source; generations discard retired results."""
 
     def __init__(self, source, root, generation):
-        self.identity = (source["pid"], source["sessionId"], source["main"]["cwd"], source.get("configHome"))
+        self.identity = source_identity(source)
         directory = private_directory(root / "project", create=True)
         self.project = ProjectState(self.identity[2], self.identity[0], directory,
-                                    omp_executable=source["ompExecutable"],
+                                    omp_executable=source.get("ompExecutable") if source.get("provider", "omp") == "omp" else None,
                                     command_path=source.get("commandPath"), agent_dir=source.get("agentDir"),
                                     config_home=source.get("configHome"))
         self.generation = generation
@@ -360,10 +365,10 @@ class ProjectSlot:
 
 
 class Watcher:
-    def __init__(self, module, scan_dir=None, emit=None):
+    def __init__(self, module, scan_dir=None, emit=None, state_dir=None):
         self.module = Path(module).resolve()
-        self.scan_dir = Path(scan_dir or os.environ.get("REX_WORKSPACE_SCAN_DIR", "/tmp")).resolve()
-        self.state = state_directory(self.module)
+        self.scan_dir = Path(scan_dir or os.environ.get("REX_WORKSPACE_SCAN_DIR") or self.module.parent / "sources").resolve()
+        self.state = state_directory(self.module, override=state_dir)
         self.selector = selectors.DefaultSelector()
         self.events = PathEvents()
         self.pending_sources = set()
@@ -484,7 +489,7 @@ class Watcher:
                     key = str(root)
                     found.add(key)
                     entry = self.roots.get(key)
-                    identity = (source["pid"], source["sessionId"], source["main"]["cwd"], source.get("configHome"))
+                    identity = source_identity(source)
                     if entry is None:
                         # A module-level singleton is insufficient when two Rex
                         # profiles scan the same OMP source. Claim the root first.
@@ -540,7 +545,7 @@ class Watcher:
             raise ValueError("unknown or inactive source")
         if active:
             _, source = validate_source(root)
-            identity = (source["pid"], source["sessionId"], source["main"]["cwd"], source.get("configHome"))
+            identity = source_identity(source)
             if identity != entry["identity"]:
                 raise ValueError("source changed; wait for fresh snapshot")
         return entry
@@ -565,7 +570,7 @@ class Watcher:
             if not entry["active"]:
                 self.roots.pop(root, None)
                 source = entry["source"]
-                if source.get("provider") == "codex" and not alive(source["pid"]):
+                if source.get("provider", "omp") != "omp" and not alive(source["pid"]):
                     # Keep the project directory and any detached script logs.
                     (entry["root"] / "root.json").unlink(missing_ok=True)
                 os.close(entry["lock_fd"])
@@ -671,7 +676,9 @@ class Watcher:
             for key, entry in self.roots.items():
                 if not entry["active"] or entry["source"]["session"] != session:
                     continue
-                if message.get("provider") and entry["source"].get("provider", "omp") != message["provider"]:
+                provider = message.get("provider")
+                source_provider = entry["source"].get("provider", "omp")
+                if provider and source_provider != provider and not (provider == "omp" and source_provider == "omp-cli"):
                     continue
                 blocks = [entry["source"]["anchor"]]
                 try:
@@ -840,9 +847,11 @@ class Watcher:
 
 
 
-def start(module, rex):
+def start(module, rex, state_dir=None, scan_dir=None, python=None):
     module = Path(module).resolve()
-    state = state_directory(module)
+    state = state_directory(module, override=state_dir)
+    scan = Path(scan_dir or os.environ.get("REX_WORKSPACE_SCAN_DIR") or module.parent / "sources").resolve()
+    python = python or sys.executable
     fd = lock_file(state, "start.lock")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
@@ -852,11 +861,12 @@ def start(module, rex):
         try:
             child = subprocess.Popen([rex, "--autostart=false", "do", str(module / "lua" / "watcher.lua"),
                                       "--all", "module=" + str(module), "state_dir=" + str(state),
-                                      "scan_dir=" + str(Path(os.environ.get("REX_WORKSPACE_SCAN_DIR", "/tmp")).resolve()),
+                                      "scan_dir=" + str(scan), "python=" + python,
                                       "rex_binary=" + rex], stdin=subprocess.DEVNULL,
                                      stdout=log_fd, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True,
                                      env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1", OMP_CONFIG_SYNC="0",
-                                              REX_WORKSPACE_REX=os.environ.get("REX_WORKSPACE_REX") or rex))
+                                              REX_WORKSPACE_REX=rex, REX_WORKSPACE_STATE_DIR=str(state),
+                                              REX_WORKSPACE_SCAN_DIR=str(scan)))
         finally:
             os.close(log_fd)
         deadline = time.monotonic() + 10
@@ -871,9 +881,9 @@ def start(module, rex):
         os.close(fd)
 
 
-def stop(module):
+def stop(module, state_dir=None):
     try:
-        state = state_directory(module, create=False)
+        state = state_directory(module, create=False, override=state_dir)
         if not locked(state):
             return 0
         connect_request(state / "control.sock", {"type": "stop"})
@@ -895,16 +905,19 @@ def main(argv=None):
     for name in ("watch", "start", "stop"):
         command = commands.add_parser(name)
         command.add_argument("--module", required=True)
-        if name == "watch":
+        command.add_argument("--state-dir")
+        if name in ("watch", "start"):
             command.add_argument("--scan-dir")
         if name == "start":
             command.add_argument("--rex", required=True)
+            command.add_argument("--python", default=sys.executable)
     command = commands.add_parser("request")
     command.add_argument("--root")
     command.add_argument("--module", default=str(Path(__file__).resolve().parent))
+    command.add_argument("--state-dir")
     command.add_argument("--session")
     command.add_argument("--anchor")
-    command.add_argument("--provider", choices=("omp", "codex"))
+    command.add_argument("--provider", choices=("omp", "omp-cli", "codex", "agy"))
     command.add_argument("--view", choices=("panel", "detail", "preview"), required=True)
     command = commands.add_parser("scripts", help="Inspect candidates or replace curated commands without executing them")
     command.add_argument("--cwd", required=True)
@@ -916,11 +929,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command == "watch":
-            return Watcher(args.module, args.scan_dir).run()
+            return Watcher(args.module, args.scan_dir, state_dir=args.state_dir).run()
         if args.command == "start":
-            return start(args.module, args.rex)
+            return start(args.module, args.rex, args.state_dir, args.scan_dir, args.python)
         if args.command == "stop":
-            return stop(args.module)
+            return stop(args.module, args.state_dir)
         if args.command == "scripts":
             cwd = Path(args.cwd).expanduser().resolve(strict=True)
             if not cwd.is_dir():
@@ -960,7 +973,7 @@ def main(argv=None):
             envelope.update(session=args.session, anchor=args.anchor)
             if args.provider:
                 envelope["provider"] = args.provider
-            path = state_directory(args.module, create=False) / "control.sock"
+            path = state_directory(args.module, create=False, override=args.state_dir) / "control.sock"
         connect_request(path, envelope)
         return 0
     except BrokenPipeError:

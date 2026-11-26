@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+/target/
+/workspace/native-panel/target/
+.venv/
+.DS_Store
+.env
+.env.*
