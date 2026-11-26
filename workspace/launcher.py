@@ -10,7 +10,7 @@ import subprocess
 import sys
 import uuid
 
-from worker import atomic_json, digest, private_directory
+from worker import AGENTS, atomic_json, digest, private_directory
 
 MODULE = Path(__file__).resolve().parent
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -33,6 +33,12 @@ NONINTERACTIVE = {
     "agy": {"acp", "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve", "models",
             "plugin", "plugins", "remote-control", "update"},
     "pi": {"install", "remove", "uninstall", "update", "list", "config", "auth", "mcp", "help"},
+    "claude": {"agents", "attach", "auth", "auto-mode", "doctor", "gateway", "help", "import", "install",
+               "kill", "logs", "mcp", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop",
+               "ultrareview", "update", "upgrade"},
+    "opencode": {"acp", "agent", "attach", "auth", "completion", "db", "debug", "export", "github", "help",
+                 "import", "mcp", "models", "plug", "plugin", "pr", "providers", "run", "serve", "session",
+                 "stats", "uninstall", "upgrade", "web"},
 }
 # Only interpretation for sidebar metadata/eligibility; native argv is never rewritten.
 VALUE_FLAGS = {
@@ -50,7 +56,20 @@ VALUE_FLAGS = {
            "--session", "--session-id", "--fork", "--session-dir", "--name", "-n", "--models", "--tools", "-t",
            "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill",
            "--prompt-template", "--theme", "--use-theme", "--tui-mode"},
+    "claude": {"--agent", "--agents", "--append-system-prompt", "--append-system-prompt-file", "--autocompact",
+               "--debug-file", "--effort", "--fallback-model", "--input-format", "--json-schema",
+               "--max-budget-usd", "--model", "--name", "-n", "--output-format", "--permission-mode",
+               "--permission-prompts", "--plugin-dir", "--plugin-url", "--remote-control-session-name-prefix",
+               "--session-id", "--setting-sources", "--settings", "--system-prompt", "--system-prompt-file",
+               "--system-prompt-snapshot"},
+    "opencode": {"--agent", "--hostname", "--log-level", "--mdns-domain", "--model", "-m", "--port",
+                 "--prompt", "--replay-limit", "--session", "-s"},
 }
+CLAUDE_OPTIONAL_VALUES = {"-d", "--debug", "--from-pr", "--prompt-suggestions", "--remote-control", "-r", "--resume"}
+CLAUDE_LIST_VALUES = {"--add-dir", "--allowed-tools", "--allowedTools", "--betas", "--disallowed-tools",
+                      "--disallowedTools", "--file", "--mcp-config", "--tools"}
+CLAUDE_OTHER_WORKSPACE = {"--bg", "--background", "--cloud", "--desktop", "--environment", "--teleport",
+                          "--tmux", "-w", "--worktree"}
 
 
 def clean_environment(environment):
@@ -88,18 +107,20 @@ def own_rex(rex, environment):
     return session, anchor
 
 
-def invocation(provider, arguments):
+def invocation(provider, arguments, *, observed_cwd=None):
     """Return interactive eligibility and the CLI's declared initial cwd."""
-    cwd = os.getcwd()
+    cwd = observed_cwd or os.getcwd()
     interactive = True
     first_positional = True
     index = 0
     while index < len(arguments):
         argument = arguments[index]
         if argument == "--":
+            if provider == "opencode" and first_positional and index + 1 < len(arguments):
+                return False, cwd  # Do not guess a path from opaque arguments.
             break
         key, equal, value = argument.partition("=")
-        if key in ("-h", "--help", "-V", "--version") or (provider in ("omp", "pi") and key == "-v"):
+        if key in ("-h", "--help", "-V", "--version") or (provider in ("omp", "pi", "claude", "opencode") and key == "-v"):
             interactive = False
         if provider in ("omp", "agy", "pi") and (key in ("--print", "-p", "--export", "--no-ui")
                                               or provider == "agy" and key == "--prompt"):
@@ -108,7 +129,18 @@ def invocation(provider, arguments):
             interactive = False
         if provider == "pi" and key == "--list-models":
             interactive = False
-        if key in VALUE_FLAGS[provider]:
+        if provider == "claude":
+            if (key in CLAUDE_OTHER_WORKSPACE or key == "--print" or re.match(r"^-[cdvh]*[pw]", key)):
+                return False, cwd
+            if key in CLAUDE_OPTIONAL_VALUES or key in CLAUDE_LIST_VALUES:
+                while not equal and index + 1 < len(arguments) and not arguments[index + 1].startswith("-"):
+                    index += 1
+                    if key in CLAUDE_OPTIONAL_VALUES:
+                        break
+        if provider == "opencode" and key == "--cors":
+            while not equal and index + 1 < len(arguments) and not arguments[index + 1].startswith("-"):
+                index += 1
+        elif key in VALUE_FLAGS[provider]:
             if not equal:
                 index += 1
                 value = arguments[index] if index < len(arguments) else ""
@@ -122,6 +154,9 @@ def invocation(provider, arguments):
             interactive = False
         elif not argument.startswith("-") and first_positional:
             interactive = interactive and argument not in NONINTERACTIVE[provider]
+            if provider == "opencode" and interactive and observed_cwd is None:
+                cwd = os.path.abspath(argument)
+                interactive = os.path.isdir(cwd)
             first_positional = False
         index += 1
     return interactive, cwd
@@ -216,9 +251,9 @@ def main(argv=None):
     parser.add_argument("--rex", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--scan-dir", required=True, type=Path)
-    for provider in ("omp", "codex", "agy", "pi"):
+    for provider in AGENTS:
         parser.add_argument("--" + provider + "-bin")
-    parser.add_argument("command", choices=("omp", "codex", "agy", "pi", "scripts", "request", "settings", "open-link"))
+    parser.add_argument("command", choices=(*AGENTS, "scripts", "request", "settings", "open-link"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
     arguments = options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments

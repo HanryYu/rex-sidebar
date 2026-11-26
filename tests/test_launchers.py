@@ -56,7 +56,7 @@ class Launchers(unittest.TestCase):
 
     def test_native_argv_is_unchanged_for_all_providers(self):
         arguments = ["--model", "provider/model", "--", "prompt ; $(not-a-shell)", "line\nbreak", ""]
-        for provider in ("omp", "codex", "agy", "pi"):
+        for provider in worker.AGENTS:
             with self.subTest(provider=provider):
                 call, _, _ = self.execute(provider, ["--", *arguments], tty=False)
                 self.assertEqual(call[:2], (BINARY, [BINARY, *arguments]))
@@ -71,6 +71,11 @@ class Launchers(unittest.TestCase):
                  ("pi", ["--help"]), ("pi", ["-v"]), ("pi", ["--version"]), ("pi", ["--print", "task"]),
                  ("pi", ["-ptask"]), ("pi", ["--export", "session.jsonl"]), ("pi", ["--list-models"]),
                  ("pi", ["--mode", "rpc"]), ("pi", ["--mode=json"]), ("pi", ["--mode"]),
+                 ("claude", ["-p", "task"]), ("claude", ["-cp", "task"]), ("claude", ["--print"]),
+                 ("claude", ["-v"]), ("claude", ["-wfeature"]), ("claude", ["--worktree=feature"]),
+                 ("claude", ["--desktop"]), ("claude", ["--bg"]), ("claude", ["auth", "status"]),
+                 ("opencode", ["-v"]), ("opencode", ["run", "task"]), ("opencode", ["--model", "run", "serve"]),
+                 ("opencode", ["attach", "http://localhost:4096", "--dir", str(self.directory)]),
                  *(("pi", [command]) for command in launcher.NONINTERACTIVE["pi"])]
         for provider, arguments in cases:
             with self.subTest(provider=provider, arguments=arguments):
@@ -90,7 +95,7 @@ class Launchers(unittest.TestCase):
         self.assertFalse(self.sources.exists())
 
     def test_generic_sources_have_exact_provider_and_no_fabricated_agents(self):
-        for provider in ("omp", "codex", "agy", "pi"):
+        for provider in worker.AGENTS:
             with self.subTest(provider=provider):
                 call, _, _ = self.execute(provider, [], environment={"REX_BLOCK": ANCHOR})
                 path = self.source()
@@ -125,9 +130,26 @@ class Launchers(unittest.TestCase):
                 self.assertEqual(worker.read_json(self.source())["main"]["cwd"], os.path.abspath(relative))
 
     def test_model_option_values_are_not_treated_as_subcommands(self):
-        for provider in ("omp", "codex", "agy", "pi"):
+        for provider in ("omp", "codex", "agy", "pi", "claude"):
             self.assertTrue(launcher.invocation(provider, ["--model", "help", "task"])[0])
         self.assertTrue(launcher.invocation("agy", ["--mode", "plan", "-i", "task"])[0])
+
+    def test_opencode_project_argument_is_resolved_without_changing_native_argv(self):
+        project = self.directory / "project with spaces"
+        project.mkdir()
+        relative = os.path.relpath(project)
+        args = ["--model", "run", "--prompt", "serve", "--pure", relative]
+        call, own, _ = self.execute("opencode", args)
+        own.assert_called_once()
+        self.assertEqual(call[1], [BINARY, *args])
+        self.assertEqual(worker.read_json(self.source())["main"]["cwd"], str(project))
+        self.assertFalse(launcher.invocation("opencode", [str(project / "missing")])[0])
+
+    def test_claude_accepts_local_interactive_flags_without_confusing_option_values(self):
+        for args in (["--setting-sources", ""], ["-r", "--model", "help"],
+                     ["--allowed-tools", "auth", "Doctor", "--resume", "logs"]):
+            with self.subTest(args=args):
+                self.assertTrue(launcher.invocation("claude", args)[0])
 
     def test_pi_text_mode_and_extension_values_remain_interactive(self):
         for arguments in (["--mode", "text"], ["--mode=text"], ["--extension", "help", "task"],

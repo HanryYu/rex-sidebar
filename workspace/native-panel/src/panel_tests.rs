@@ -109,9 +109,12 @@ fn settings_apply_to_individual_rows_and_keep_the_editor_identity() {
 fn settings_rows_support_selection_by_mouse_and_keyboard() {
     let mut f = Fixture::new(37, 26);
     f.panel = Panel::settings();
-    f.snapshot = json!({"v":1, "autoShow":["pi"], "editor":"auto", "entries":["changes"]});
+    f.snapshot = json!({"v":2, "autoShow":["claude", "opencode", "pi"], "editor":"auto", "entries":["changes"]});
     f.refresh();
-    assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"toggle-auto","id":"omp"})));
+    let positions = ["Claude Code", "Codex", "OpenCode", " Pi", "oh-my-pi", "Antigravity"].map(|label| f.row(label));
+    assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
+    assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"toggle-auto","id":"claude"})));
+    assert_eq!(f.click("☑ OpenCode"), Some(json!({"type":"toggle-auto","id":"opencode"})));
     assert_eq!(f.click("☑ Pi"), Some(json!({"type":"toggle-auto","id":"pi"})));
     assert_eq!(f.click("○ Cursor"), Some(json!({"type":"set-editor","id":"cursor"})));
     assert_eq!(f.click("☑ Changes"), Some(json!({"type":"toggle-entry","id":"changes"})));

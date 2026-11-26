@@ -219,7 +219,8 @@ impl Panel {
         rows.plain("▌ Sidebar settings", Role::Project, "settings");
         for (section, heading, action, choices) in [
             ("autoShow", "Show automatically", "toggle-auto",
-                &[("omp", "oh-my-pi"), ("codex", "Codex"), ("agy", "Antigravity"), ("pi", "Pi")][..]),
+                &[("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("pi", "Pi"),
+                  ("omp", "oh-my-pi"), ("agy", "Antigravity")][..]),
             ("editor", "Default editor", "set-editor",
                 &[("auto", "Automatic"), ("cursor", "Cursor"), ("code", "VS Code"), ("zed", "Zed")][..]),
             ("entries", "Sidebar entries", "toggle-entry",

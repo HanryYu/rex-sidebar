@@ -115,11 +115,25 @@ class Fixture(unittest.TestCase):
         self.git("commit", "-m", "initial", cwd=cwd)
 
 
+class PreferencesTests(Fixture):
+    def test_upgrade_preserves_prior_choices_and_enables_only_the_new_providers(self):
+        path = self.watcher.state / worker.PREFERENCES_NAME
+        previous = {"v": 1, "autoShow": ["agy", "pi"], "editor": "zed", "entries": ["changes"]}
+        private_write(path, previous)
+        upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
+        self.assertEqual(upgraded, {"v": 2, "autoShow": ["claude", "opencode", "pi", "agy"],
+                                   "editor": "zed", "entries": ["changes"]})
+        self.assertEqual(worker.read_json(path), upgraded)
+        muted = dict(upgraded, autoShow=["opencode", "pi", "agy"])
+        private_write(path, muted)
+        self.assertEqual(worker.read_preferences(self.watcher.state), muted)
+
+
 class SecurityTests(Fixture):
     def test_generic_providers_keep_real_script_execution_logs_and_changes(self):
         self.repository()
         (self.repo / "tracked").write_text("generic change\n")
-        for provider in ("omp-cli", "codex", "agy"):
+        for provider in ("omp-cli", "codex", "agy", "claude", "opencode"):
             with self.subTest(provider=provider):
                 root, source = self.make_source(provider)
                 source["provider"] = provider

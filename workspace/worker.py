@@ -33,10 +33,11 @@ ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
 LEGACY_SOURCE_PARENT = Path("/private/tmp")
 ADOPTED_ROOTS_NAME = "adopted-roots.json"
-AGENTS = ("omp", "codex", "agy", "pi")
+AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
+ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
 EDITORS = ("auto", "cursor", "code", "zed")
 ENTRIES = ("editor", "terminal", "changes", "commit", "subagents", "scripts", "servers", "tasks")
-DEFAULT_PREFERENCES = {"v": 1, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
+DEFAULT_PREFERENCES = {"v": 2, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
 
 
 def digest(value):
@@ -299,16 +300,26 @@ def lock_file(state, name="watch.lock"):
     return open_private(state / name, os.O_RDWR | os.O_CREAT)
 
 
-def read_preferences(state):
+def read_preferences(state, *, ensure_file=False):
     try:
         value = read_json(state / PREFERENCES_NAME)
     except FileNotFoundError:
-        return DEFAULT_PREFERENCES
-    if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] != 1
-            or value["editor"] not in EDITORS
-            or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
-                   for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
-        raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
+        value = DEFAULT_PREFERENCES
+        changed = True
+    else:
+        if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] not in (1, 2)
+                or value["editor"] not in EDITORS
+                or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
+                       for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
+            raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
+        changed = value["v"] == 1
+        if changed:
+            # Enable newly supported agents without resetting any existing choice.
+            enabled = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
+            value = dict(value, v=2, autoShow=[agent for agent in AGENTS if agent in enabled])
+    # The interactive editor also reads this file directly. Persist under its lock.
+    if ensure_file and changed:
+        atomic_json(state, PREFERENCES_NAME, value)
     return value
 
 
@@ -317,7 +328,7 @@ def settings(module, state, update=False):
     lock = lock_file(state, "preferences.lock")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        previous = read_preferences(state)
+        previous = read_preferences(state, ensure_file=not update)
         if update:
             value = json.loads(sys.stdin.buffer.read(FRAME_LIMIT + 1))
             if not isinstance(value, dict) or set(value) != {"type", "id"}:
@@ -335,8 +346,6 @@ def settings(module, state, update=False):
             if current != previous:
                 atomic_json(state, PREFERENCES_NAME, current)
             return 0
-        if previous is DEFAULT_PREFERENCES:
-            atomic_json(state, PREFERENCES_NAME, previous)
     finally:
         os.close(lock)
     renderer = str(Path(module).resolve() / "tui-entry")

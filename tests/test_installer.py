@@ -140,6 +140,23 @@ class InstallerTests(unittest.TestCase):
             installed = self.installed()
         self.assertEqual(installed["paths"]["pi"], str(pi))
 
+    def test_claude_and_opencode_are_added_to_an_existing_installation(self):
+        legacy = self.installed()
+        for provider in ("claude", "opencode"):
+            del legacy["paths"][provider]
+        (self.prefix / installer.MARKER).write_bytes(installer.json_bytes(legacy))
+        commands = []
+        for provider in ("claude", "opencode"):
+            binary = self.root / f"native {provider}"
+            binary.write_text("#!/bin/sh\n")
+            binary.chmod(0o700)
+            commands.extend((f"--{provider}-bin", str(binary)))
+        upgraded = self.installed(*commands)
+        args = shlex.split((self.bin_dir / "rex-sidebar").read_text().splitlines()[2])
+        for option, binary in zip(commands[::2], commands[1::2]):
+            self.assertEqual(args[args.index(option) + 1], binary)
+        self.assertEqual(upgraded["paths"]["claude"], self.installed()["paths"]["claude"])
+
     def test_unrelated_binary_and_nonempty_prefix_are_preserved(self):
         self.bin_dir.mkdir(parents=True)
         command = self.bin_dir / "rex-sidebar"

@@ -28,6 +28,7 @@ PYTHON_PAYLOAD = (
 )
 LUA_PAYLOAD = ("init.lua", "controller.lua", "watcher.lua", "ui.lua", "unicode.lua", "open-path.lua")
 NOTICE_PAYLOAD = ("LICENSE", "NOTICE.md", "LICENSES/Unicode-3.0.txt")
+AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 
 
 class InstallError(RuntimeError):
@@ -270,7 +271,7 @@ def merge_block(original, block, expected=None):
 def shim(prefix, paths):
     command = [paths["python"], "-B", str(prefix / "workspace/launcher.py"), "--rex", paths["rex"],
                "--state-dir", str(prefix / "state"), "--scan-dir", str(prefix / "sources")]
-    for name in ("omp", "codex", "agy", "pi"):
+    for name in AGENTS:
         if paths.get(name):
             command += ["--" + name + "-bin", paths[name]]
     return ('#!/bin/sh\n# Managed by rex-sidebar: ' + str(prefix) + '\nexec ' + shlex.join(command) + ' "$@"\n').encode()
@@ -302,7 +303,7 @@ def locations(args, current):
         "config": str(safe_path(args.rex_config or previous.get("config") or default_config())),
         "python": str(Path(sys.executable).absolute()),
     }
-    for name in ("rex", "omp", "codex", "agy", "pi"):
+    for name in ("rex", *AGENTS):
         value = getattr(args, "rex" if name == "rex" else name + "_bin") or previous.get(name)
         if args.action == "install":
             paths[name] = executable(value, name, required=name == "rex")
@@ -521,7 +522,7 @@ def parser():
         command.add_argument("--bin-dir")
         command.add_argument("--rex-config", help="Rex init.lua file (default: REX_CONFIG or XDG_CONFIG_HOME/rex/init.lua)")
         command.add_argument("--rex", help="Rex executable")
-        for name in ("omp", "codex", "agy", "pi"):
+        for name in AGENTS:
             command.add_argument("--" + name + "-bin", help="Native " + name + " executable")
         command.add_argument("--no-reload", action="store_true", help="Do not contact a Rex server")
         if action == "install":

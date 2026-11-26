@@ -135,9 +135,9 @@ class Enrollment(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "executable changed"):
                 enroll.foreground("rex", SESSION, ANCHOR, self.environment)
 
-    def test_pi_arguments_change_is_part_of_exact_owner_comparison(self):
-        first = (WINDOW, dict(self.owner, _pi_arguments="first"), "pi")
-        second = (WINDOW, dict(self.owner, _pi_arguments="second"), "pi")
+    def test_argument_change_is_part_of_exact_owner_comparison(self):
+        first = (WINDOW, dict(self.owner, _arguments="first"), "pi")
+        second = (WINDOW, dict(self.owner, _arguments="second"), "pi")
         self.assertFalse(enroll.same_owner(first, second))
 
     def test_native_argument_reader_preserves_spaces_empty_values_and_boundaries(self):
@@ -181,6 +181,39 @@ class Enrollment(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(root.stat().st_mode), 0o700)
                 self.assertEqual(stat.S_IMODE((root / "root.json").stat().st_mode), 0o600)
                 worker.validate_source(root)
+
+    def test_claude_and_opencode_attach_to_exact_native_foreground_and_actual_checkout(self):
+        checkout = self.directory / "outer" / "checkout"
+        checkout.mkdir(parents=True)
+        for name, provider, args in (
+                ("claude", "claude", ["--setting-sources", ""]),
+                ("claude.exe", "claude", ["--resume", "session"]),
+                ("opencode", "opencode", ["--pure", "checkout"])):
+            with self.subTest(name=name):
+                binary = self.directory / name
+                binary.write_bytes(b"not executed")
+                binary.chmod(0o700)
+                owner = dict(self.owner, path=str(binary), cwd=str(checkout))
+                with self.inspect(self.process(owner)), mock.patch.object(
+                        enroll, "process_arguments", return_value=(str(binary), [str(binary), *args])):
+                    window, actual, detected = enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+                self.assertEqual((window, actual["pid"], actual["cwd"], detected),
+                                 (WINDOW, os.getpid(), str(checkout), provider))
+
+    def test_new_providers_do_not_enroll_print_server_or_shell_processes(self):
+        for name, args in (("claude", ["--print", "task"]), ("opencode", ["run", "task"]),
+                           ("opencode", ["serve"])):
+            with self.subTest(name=name, args=args):
+                binary = self.directory / name
+                binary.touch()
+                binary.chmod(0o700)
+                with self.inspect(self.process(dict(self.owner, path=str(binary)))), mock.patch.object(
+                        enroll, "process_arguments", return_value=(str(binary), [str(binary), *args])):
+                    with self.assertRaisesRegex(ValueError, "local interactive workspace"):
+                        enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+        with self.inspect(self.process(dict(self.owner, path="/bin/sh", argv0="claude", script="/tmp/opencode"))):
+            with self.assertRaisesRegex(ValueError, "not a recognized"):
+                enroll.foreground("rex", SESSION, ANCHOR, self.environment)
 
     def test_shell_random_pid_and_foreign_owner_are_rejected(self):
         for change in ({"path": "/bin/sh", "name": "codex", "argv0": "codex"},
