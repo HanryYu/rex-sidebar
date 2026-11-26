@@ -70,9 +70,12 @@ def direct_invocation(pid, executable):
             return False
         parent, command = fields
         path = Path(command)
+        parent = int(parent)
         if path.resolve() == native or path.name in {native.name, "agy", "antigravity"}:
-            return False
-        current = int(parent)
+            # A configured terminal relay may exec AGY in its own child PTY.
+            # Only an immediate native child can represent that relay's session.
+            return native.name not in {"agy", "antigravity"} and path.name in {"agy", "antigravity"} and parent == pid
+        current = parent
     return False
 
 

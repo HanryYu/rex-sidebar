@@ -343,6 +343,14 @@ class AgyTitle(unittest.TestCase):
                 mock.patch.object(agy_title.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "10 /other/agy\n", "")):
             self.assertFalse(agy_title.direct_invocation(10, "/isolated/agy"))
 
+    def test_hook_ancestry_accepts_only_the_immediate_agy_child_of_a_terminal_relay(self):
+        for parent, expected in ((10, True), (11, False)):
+            responses = [subprocess.CompletedProcess([], 0, "20 /bin/sh\n", ""),
+                         subprocess.CompletedProcess([], 0, f"{parent} /opt/bin/agy\n", "")]
+            with self.subTest(parent=parent), mock.patch.object(agy_title.os, "getppid", return_value=30), \
+                    mock.patch.object(agy_title.subprocess, "run", side_effect=responses):
+                self.assertEqual(agy_title.direct_invocation(10, "/local/agy-terminal-relay"), expected)
+
     def test_local_first_sentence_skips_greeting_commands_and_controls(self):
         self.assertEqual(agy_title.first_requirement("Hello! Fix\x00 the sidebar. More work."), "Fix the sidebar")
         self.assertEqual(agy_title.first_requirement("/help"), "")
