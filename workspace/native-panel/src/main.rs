@@ -32,7 +32,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wait_timeout::ChildExt;
 
-const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task|settings /snapshot/root [request|observer /command …]";
+const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task|settings|scripts /snapshot/root [request|observer /command …]";
 const SNAPSHOT_LIMIT: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
@@ -41,7 +41,7 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 enum Mode { Request, Observer }
 
 #[derive(Clone, Copy)]
-enum Kind { Panel, Diff, Task, Settings }
+enum Kind { Panel, Diff, Task, Settings, Scripts }
 
 impl Kind {
     fn snapshot(self) -> &'static str {
@@ -50,6 +50,7 @@ impl Kind {
             Self::Diff => "preview.json",
             Self::Task => "task.json",
             Self::Settings => "preferences.json",
+            Self::Scripts => "scripts.json",
         }
     }
 }
@@ -306,6 +307,7 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
         }
         Kind::Task => View::Task(detail::Detail::new()),
         Kind::Settings => View::Panel(panel::Panel::settings()),
+        Kind::Scripts => View::Panel(panel::Panel::scripts()),
     };
     let mut snapshot = Snapshot { path: root.join(kind.snapshot()), version: None };
     let queued = Arc::new(AtomicBool::new(false));
@@ -369,8 +371,10 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
                 if let Err(error) = result {
                     view.report(&error);
                     true
-                } else if matches!(kind, Kind::Settings) {
-                    read_snapshot(&mut snapshot, &mut view, &mut last_error).0
+                } else if matches!(kind, Kind::Settings | Kind::Scripts) {
+                    let (updated, closed) = read_snapshot(&mut snapshot, &mut view, &mut last_error);
+                    if closed { break; }
+                    updated
                 } else { false }
             }
             Message::Observer(error) => {
@@ -396,6 +400,7 @@ fn main() -> io::Result<()> {
         Some("diff") => Kind::Diff,
         Some("task") => Kind::Task,
         Some("settings") => Kind::Settings,
+        Some("scripts") => Kind::Scripts,
         _ => return Err(invalid()),
     };
     let root = args.next().map(PathBuf::from).filter(|path| path.is_absolute()).ok_or_else(invalid)?;
@@ -403,7 +408,7 @@ fn main() -> io::Result<()> {
     let mode = match mode_arg.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("request") => Some(Mode::Request),
         Some("observer") if !matches!(kind, Kind::Settings) => Some(Mode::Observer),
-        None if mode_arg.is_none() && matches!(kind, Kind::Diff | Kind::Task) => None,
+        None if mode_arg.is_none() && matches!(kind, Kind::Diff | Kind::Task | Kind::Scripts) => None,
         _ => return Err(invalid()),
     };
     let helper_args: Vec<_> = args.collect();

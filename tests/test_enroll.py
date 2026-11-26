@@ -1,6 +1,7 @@
 """Raw-pane enrollment never launches, replaces or guesses an agent process."""
 
 import copy
+import fcntl
 import hashlib
 import json
 import os
@@ -27,11 +28,17 @@ class Enrollment(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.directory = Path(temporary.name)
+        self.directory = Path(temporary.name).resolve()
         self.scan = self.directory / "sources"
         self.state = self.directory / "state"
         self.scan.mkdir(mode=0o700)
         self.state.mkdir(mode=0o700)
+        self.legacy = self.directory / "legacy"
+        self.legacy.mkdir(mode=0o700)
+        for module in (enroll, worker):
+            patch = mock.patch.object(module, "LEGACY_SOURCE_PARENT", self.legacy)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.binary = self.directory / "codex"
         self.binary.write_text("not executed")
         self.binary.chmod(0o700)
@@ -59,6 +66,237 @@ class Enrollment(unittest.TestCase):
         script.write_text("#!/usr/bin/env node\n")
         (package / "package.json").write_text(json.dumps({"name": name, "bin": {"pi": entry}}))
         return script
+
+    def native_root(self, provider="omp", **changes):
+        root = self.legacy / f"rsv-{os.getuid()}-{self.owner['pid']}-{enroll.digest(ANCHOR)[:10]}"
+        root.mkdir(mode=0o700)
+        source = {"v": 3, "pid": self.owner["pid"], "session": SESSION, "anchor": ANCHOR,
+                  "sessionId": "native-session", "taskId": "native-task", "provider": provider,
+                  "main": {"cwd": str(self.directory)}, "ompExecutable": str(self.binary),
+                  "sessionFile": str(self.directory / "native.jsonl"), "agents": [], "closed": False,
+                  "display": {"action": "hide", "seq": 7, "width": 24}}
+        if provider == "codex":
+            source["agentDir"] = str(self.directory / "agents")
+        source.update(changes)
+        worker.atomic_json(root, "root.json", source)
+        return root, source
+
+    def native_inspection(self, owner=None):
+        return mock.patch.object(enroll, "rex_call", side_effect=[
+            self.info, self.process(owner), self.info, self.process(owner)])
+
+    def test_native_omp_candidate_uses_exact_rex_pid_and_preserves_source_and_lock(self):
+        self.binary = self.directory / "omp"
+        self.binary.write_text("native fixture")
+        self.binary.chmod(0o700)
+        self.owner = dict(self.owner, path=str(self.binary))
+        root, source = self.native_root()
+        source.pop("provider")  # Existing native OMP snapshots default to omp.
+        worker.atomic_json(root, "root.json", source)
+        before = (root / "root.json").read_bytes()
+        lock = worker.lock_file(root, "workspace.lock")
+        self.addCleanup(os.close, lock)
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        glob = Path.glob
+        with self.native_inspection() as inspect, \
+                mock.patch.object(Path, "glob", autospec=True, side_effect=glob) as listing, \
+                mock.patch.object(enroll, "publish") as publish, \
+                mock.patch.object(enroll, "show") as show, \
+                mock.patch.object(enroll.os, "execve") as execute:
+            self.register()
+        self.assertEqual(inspect.call_count, 4)
+        for call in inspect.call_args_list:
+            self.assertIn(SESSION, call.args)
+            self.assertIn(ANCHOR, call.args)
+        self.assertTrue(all(call.args[0] == self.scan for call in listing.call_args_list))
+        self.assertEqual(worker.read_adopted_roots(self.state), {root})
+        self.assertEqual((root / "root.json").read_bytes(), before)
+        self.assertEqual(list(self.scan.iterdir()), [])
+        publish.assert_not_called()
+        execute.assert_not_called()
+        show.assert_called_once_with(MODULE, self.state, SESSION, ANCHOR, self.environment)
+        contender = worker.lock_file(root, "workspace.lock")
+        try:
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            os.close(contender)
+
+    def test_trusted_native_omp_accepts_compiled_and_retained_foreground_forms(self):
+        root, _ = self.native_root()
+        for name in ("omp", "rex-omp", "omp-cli", "bun", "node"):
+            with self.subTest(name=name):
+                binary = self.directory / name
+                binary.write_text("native fixture")
+                binary.chmod(0o700)
+                owner = dict(self.owner, path=str(binary))
+                with self.native_inspection(owner), mock.patch.object(enroll, "show"):
+                    self.register()
+                self.assertEqual(worker.read_adopted_roots(self.state), {root})
+        self.assertEqual(list(self.scan.iterdir()), [])
+
+    def test_native_codex_candidate_is_adopted_without_generic_publication(self):
+        root, _ = self.native_root("codex")
+        with self.native_inspection(), mock.patch.object(enroll, "show"), \
+                mock.patch.object(enroll, "publish") as publish:
+            self.register()
+        publish.assert_not_called()
+        self.assertEqual(worker.read_adopted_roots(self.state), {root})
+
+    def test_native_candidate_cannot_enroll_shell_or_conflicting_provider(self):
+        root, source = self.native_root()
+        before = (root / "root.json").read_bytes()
+        for owner in (dict(self.owner, path="/bin/sh", argv0="omp", name="omp"),
+                      self.owner):
+            with self.subTest(owner=owner), self.inspect(self.process(owner)), \
+                    mock.patch.object(enroll, "adopt") as adopt, mock.patch.object(enroll, "publish") as publish:
+                with self.assertRaisesRegex(ValueError, "provider conflicts"):
+                    self.register()
+                adopt.assert_not_called()
+                publish.assert_not_called()
+        self.assertEqual((root / "root.json").read_bytes(), before)
+        self.assertFalse((self.state / worker.ADOPTED_ROOTS_NAME).exists())
+        self.assertEqual(list(self.scan.iterdir()), [])
+
+    def test_unsafe_incomplete_or_colliding_native_candidate_never_falls_back(self):
+        root, source = self.native_root("codex")
+        original = (root / "root.json").read_bytes()
+        for changes in ({"session": "other"}, {"anchor": "other"}, {"pid": self.owner["pid"] + 1},
+                        {"provider": "agy"}, {"closed": True}, {"v": 2}):
+            worker.atomic_json(root, "root.json", dict(source, **changes))
+            with self.subTest(changes=changes), self.inspect(), mock.patch.object(enroll, "adopt") as adopt, \
+                    mock.patch.object(enroll, "publish") as publish:
+                with self.assertRaisesRegex(ValueError, "candidate"):
+                    self.register()
+                adopt.assert_not_called()
+                publish.assert_not_called()
+        (root / "root.json").unlink()
+        for unsafe in ("missing", "public-file", "symlink-file", "public-root"):
+            with self.subTest(unsafe=unsafe):
+                if unsafe != "missing":
+                    (root / "root.json").write_bytes(original)
+                    (root / "root.json").chmod(0o644 if unsafe == "public-file" else 0o600)
+                if unsafe == "symlink-file":
+                    target = self.directory / "snapshot.json"
+                    target.write_bytes(original)
+                    target.chmod(0o600)
+                    (root / "root.json").unlink()
+                    (root / "root.json").symlink_to(target)
+                if unsafe == "public-root":
+                    root.chmod(0o755)
+                with self.inspect(), mock.patch.object(enroll, "adopt") as adopt, \
+                        mock.patch.object(enroll, "publish") as publish:
+                    with self.assertRaisesRegex(ValueError, "candidate"):
+                        self.register()
+                    adopt.assert_not_called()
+                    publish.assert_not_called()
+                root.chmod(0o700)
+                if os.path.lexists(root / "root.json"):
+                    (root / "root.json").unlink()
+        self.assertEqual(list(self.scan.iterdir()), [])
+        self.assertFalse((self.state / worker.ADOPTED_ROOTS_NAME).exists())
+
+    def test_native_candidate_requires_second_exact_foreground_and_source_identity(self):
+        root, source = self.native_root("codex")
+        for change in ("foreground", "session", "source"):
+            worker.atomic_json(root, "root.json", source)
+            calls = 0
+
+            def inspect(*arguments):
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    if change == "source":
+                        worker.atomic_json(root, "root.json", dict(source, sessionId="replacement"))
+                    info = copy.deepcopy(self.info)
+                    if change == "session":
+                        info["session_id"] = "other"
+                    return info
+                if calls == 4 and change == "foreground":
+                    return self.process(dict(self.owner, pid=self.owner["pid"] + 1))
+                return self.info if calls % 2 else self.process()
+
+            with self.subTest(change=change), mock.patch.object(enroll, "rex_call", side_effect=inspect), \
+                    mock.patch.object(enroll, "adopt") as adopt, mock.patch.object(enroll, "publish") as publish, \
+                    mock.patch.object(enroll, "show") as show:
+                with self.assertRaisesRegex(ValueError, "owner.*changed"):
+                    self.register()
+                adopt.assert_not_called()
+                publish.assert_not_called()
+                show.assert_not_called()
+        self.assertFalse((self.state / worker.ADOPTED_ROOTS_NAME).exists())
+
+    def test_native_and_prefix_sources_remain_an_explicit_conflict(self):
+        root, _ = self.native_root("codex")
+        prefix = enroll.publish(self.scan, SESSION, ANCHOR, self.owner, "codex", self.environment)
+        # publish intentionally refuses any existing native candidate.
+        self.assertIsNone(prefix)
+        prefix = self.scan / root.name
+        prefix.mkdir(mode=0o700)
+        worker.atomic_json(prefix, "root.json", worker.read_json(root / "root.json"))
+        with self.native_inspection(), mock.patch.object(enroll, "adopt") as adopt, \
+                mock.patch.object(enroll, "publish") as publish:
+            with self.assertRaisesRegex(ValueError, "multiple workspace sources"):
+                self.register()
+        adopt.assert_not_called()
+        publish.assert_not_called()
+        self.assertFalse((self.state / worker.ADOPTED_ROOTS_NAME).exists())
+
+    def test_actual_native_bun_script_and_runtime_launcher_are_not_required_to_share_a_basename(self):
+        runtime = self.directory / "runtimes" / "20261126T084619-native"
+        script = runtime / "source/packages/coding-agent/src/cli.ts"
+        script.parent.mkdir(parents=True)
+        script.write_text("native OMP entry fixture")
+        launcher = runtime / "rex-omp"
+        launcher.write_text("native launcher fixture")
+        launcher.chmod(0o700)
+        bun = self.directory / "toolchains/bun-1.4.4-buildhash/bun"
+        bun.parent.mkdir(parents=True)
+        bun.write_text("native runtime fixture")
+        bun.chmod(0o700)
+        root, _ = self.native_root(ompExecutable=str(launcher))
+        owner = dict(self.owner, path=str(bun), script=str(script))
+        with self.native_inspection(owner), mock.patch.object(enroll, "publish") as publish, \
+                mock.patch.object(enroll, "show"):
+            self.register()
+        publish.assert_not_called()
+        self.assertEqual(worker.read_adopted_roots(self.state), {root})
+        self.assertEqual(list(self.scan.iterdir()), [])
+
+    def test_native_directory_symlink_cannot_be_adopted_or_replaced(self):
+        root, _ = self.native_root("codex")
+        real = self.directory / "real-native"
+        root.rename(real)
+        root.symlink_to(real, target_is_directory=True)
+        before = (real / "root.json").read_bytes()
+        with self.inspect(), mock.patch.object(enroll, "adopt") as adopt, \
+                mock.patch.object(enroll, "publish") as publish:
+            with self.assertRaisesRegex(ValueError, "candidate"):
+                self.register()
+        adopt.assert_not_called()
+        publish.assert_not_called()
+        self.assertTrue(root.is_symlink())
+        self.assertEqual((real / "root.json").read_bytes(), before)
+        self.assertEqual(list(self.scan.iterdir()), [])
+
+    def test_untrusted_bun_and_rex_omp_names_alone_cannot_enroll(self):
+        for name in ("rex-omp", "bun", "omp-cli"):
+            binary = self.directory / name
+            binary.write_text("fixture")
+            binary.chmod(0o700)
+            with self.subTest(name=name), self.inspect(self.process(dict(self.owner, path=str(binary)))), \
+                    mock.patch.object(enroll, "adopt") as adopt, mock.patch.object(enroll, "publish") as publish:
+                with self.assertRaisesRegex(ValueError, "not a recognized"):
+                    self.register()
+                adopt.assert_not_called()
+                publish.assert_not_called()
+        self.assertEqual(list(self.scan.iterdir()), [])
+
+    def test_enrollment_show_preserves_the_original_tab(self):
+        with mock.patch.object(enroll.subprocess, "run",
+                               return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+            enroll.show(MODULE, self.state, SESSION, ANCHOR, self.environment)
+        self.assertEqual(json.loads(run.call_args.kwargs["input"]), {"type": "show", "keepWindow": True})
 
     def test_pi_known_npm_layouts_require_installed_package_and_exact_arguments(self):
         for name, entry in (("@earendil-works/pi-coding-agent", "dist/bundle/cli.js"),

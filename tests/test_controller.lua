@@ -468,6 +468,42 @@ for _, provider in ipairs({"omp-cli", "codex", "agy", "pi"}) do
     provider .. " hide preserves the conversation and services")
 end
 
+local picker = fixture(false)
+picker.source.provider, picker.source.agents = "codex", {}
+picker.update()
+picker.request("open-scripts")
+local picker_state = picker.state()
+local token = picker_state.script_token
+check(type(token) == "number" and not picker_state.preview,
+  "script discovery does not open a stale picker")
+local function picker_response(kind, current_token)
+  picker.c:event {type = "response", root = "/private/root", event =
+    {type = kind, token = current_token, revision = 2, candidates = {{id = "build", label = "Build"}}}}
+end
+picker_response("script-picker", token)
+local picker_pane = picker_state.preview
+check(picker_pane and picker.locate(picker_pane) == picker.locate("main"),
+  "script picker opens as a float over the owning conversation")
+local function save_candidate(current_token)
+  picker.c:request {root = "/private/root", view = "preview",
+    request = {type = "add-script", token = current_token, revision = 2, id = "build"}}
+end
+save_candidate(token - 1)
+check(picker_state.notice_error and picker.messages[#picker.messages].type == "publish",
+  "a stale picker cannot send a save")
+save_candidate(token)
+check(picker.messages[#picker.messages].request.id == "build", "the active picker forwards the reviewed candidate")
+picker_response("script-saved", token)
+check(not picker_state.preview and not picker.locate(picker_pane) and picker.locate("main"),
+  "successful saving closes only the picker")
+picker_response("script-picker", token)
+check(not picker_state.preview, "a closed picker cannot be reopened by a late response")
+
+local adopted = fixture(true)
+adopted.c:event {type = "source", root = "/private/root", source = clone(adopted.source), preserve_window = true}
+check(adopted.state().panel and adopted.locate("main") == adopted.locate("unrelated") and #adopted.view.windows == 1,
+  "adoption shows the OMP sidebar without moving the owning conversation")
+
 local startup = fixture(false)
 startup.source.display.seq = 0
 startup.update(nil, false)

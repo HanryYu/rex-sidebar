@@ -14,7 +14,8 @@ import tempfile
 import time
 import uuid
 
-from worker import LEGACY_SOURCE_PARENT, ROOT_PATTERN, digest, private_directory, read_json
+from worker import (LEGACY_SOURCE_PARENT, ROOT_PATTERN, adopt, digest, private_directory,
+                    read_json, validate_adopted_source, validate_source)
 from launcher import invocation
 
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -169,6 +170,34 @@ def native_agent_foreground(owner):
         raise ValueError("This " + provider + " invocation does not own a local interactive workspace")
     return dict(owner, _arguments=digest(json.dumps(arguments, ensure_ascii=True))), provider
 
+def native_source(session, anchor, owner, provider):
+    # The exact Rex foreground determines the sole legacy candidate. Never scan
+    # /private/tmp or infer ownership from an ancestor, argv0 or a process title.
+    root = LEGACY_SOURCE_PARENT / f"rsv-{os.getuid()}-{owner['pid']}-{digest(anchor)[:10]}"
+    if not os.path.lexists(root):
+        return None
+    try:
+        root, source = validate_adopted_source(root)
+    except (OSError, ValueError, RuntimeError) as error:
+        raise ValueError("native workspace candidate is unsafe or incomplete: " + str(error)) from error
+    native_provider = source.get("provider", "omp")
+    if (source["session"] != session or source["anchor"] != anchor or source["pid"] != owner["pid"]):
+        raise ValueError("native workspace candidate conflicts with the exact Rex foreground ownership")
+    if native_provider == "omp":
+        # Native compiled Bun builds and retained rex-omp launchers need not
+        # expose the same filename as ompExecutable. The private native source
+        # and exact foreground PID are required before accepting these forms.
+        name = Path(owner["path"]).name.lower()
+        native_form = owner.get("script") is None and name in {"rex-omp", "omp-cli", "bun", "node", "nodejs"}
+        if provider != "omp-cli" and not (provider is None and native_form):
+            raise ValueError("native workspace provider conflicts with the Rex foreground")
+    elif provider != native_provider:
+        raise ValueError("native workspace provider conflicts with the Rex foreground")
+    identity = (source["session"], source["anchor"], source["pid"], native_provider,
+                source["sessionId"], source.get("ompExecutable"))
+    return dict(owner, _native_root=root, _native_identity=identity), native_provider
+
+
 def foreground(binary, session, anchor, environment):
     info = rex_call(binary, environment, "block", "inspect", "-s", session, anchor, "--json")
     block = info.get("block", {})
@@ -203,6 +232,9 @@ def foreground(binary, session, anchor, environment):
                             "omp": "omp-cli", "omp.js": "omp-cli"}.get(script_path.name)
                 if str(script_path).endswith("/packages/coding-agent/src/cli.ts"):
                     provider = "omp-cli"
+    native = native_source(session, anchor, owner, provider)
+    if native is not None:
+        owner, provider = native
     if provider is None:
         native = native_agent_foreground(owner)
         if native is not None:
@@ -222,7 +254,8 @@ def foreground(binary, session, anchor, environment):
 def same_owner(first, second):
     def identity(item):
         window, owner, provider = item
-        return window, provider, tuple(owner.get(key) for key in ("pid", "user_id", "path", "script", "cwd", "_arguments"))
+        return window, provider, tuple(owner.get(key) for key in (
+            "pid", "user_id", "path", "script", "cwd", "_arguments", "_native_root", "_native_identity"))
 
     return identity(first) == identity(second)
 
@@ -284,7 +317,7 @@ def publish(scan, session, anchor, owner, provider, environment):
 def show(module, state, session, anchor, environment):
     result = subprocess.run([sys.executable, "-B", str(module / "worker.py"), "request", "--module", str(module),
                              "--state-dir", str(state), "--session", session, "--anchor", anchor, "--view", "panel"],
-                            input='{"type":"show"}\n', env=environment, capture_output=True, text=True, timeout=4)
+                            input='{"type":"show","keepWindow":true}\n', env=environment, capture_output=True, text=True, timeout=4)
     if result.returncode:
         raise ValueError(result.stderr.strip() or "Workspace request failed")
 
@@ -304,7 +337,20 @@ def enroll(module, binary, state, scan, session, anchor, environment):
     current = foreground(binary, session, anchor, environment)
     if not same_owner(first, current):
         raise ValueError("foreground owner changed during enrollment; retry Show Sidebar")
-    if not sources:
+    native_root = current[1].get("_native_root")
+    if native_root is not None:
+        if sources:
+            raise ValueError("multiple workspace sources already own this session/block; native source was not adopted")
+        # Record opt-in only. worker.adopt does not modify the source or acquire
+        # workspace.lock; discovery must wait for any old observer to release it.
+        adopt(module, state, scan, [native_root])
+    elif sources:
+        _, source = validate_source(sources[0])
+        provider = source.get("provider", "omp")
+        if (source["pid"] != current[1]["pid"]
+                or provider != current[2] and not (provider == "omp" and current[2] == "omp-cli")):
+            raise ValueError("existing workspace source conflicts with the exact Rex foreground ownership")
+    else:
         publish(scan, session, anchor, current[1], current[2], environment)
     deadline = time.monotonic() + 6
     while True:

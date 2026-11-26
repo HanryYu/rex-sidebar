@@ -44,6 +44,8 @@ The sidebar opens on the right. Use **Toggle Sidebar** in Rex's command palette 
 
 For Claude Code and OpenCode, **Show Sidebar** also attaches to a verified, already-running local native session. Headless modes and sessions attached to another server do not get a project sidebar. To use the sidebar with a Claude worktree, enter that checkout first, then run `rex-sidebar claude` without `--worktree`; the wrapper cannot infer where Claude will create a new checkout.
 
+**Show Sidebar** and **Toggle Sidebar** can also adopt a verified native oh-my-pi or legacy Codex workspace in the current tab without restarting the agent. They keep the original workspace and its capabilities.
+
 Use `rex-sidebar pi` when starting Pi. Some Pi releases replace their process arguments after startup, so Rex cannot reliably attach a sidebar to those sessions when started directly as `pi`.
 
 ## Sidebar settings
@@ -66,7 +68,9 @@ Click an action row, or select it with the arrow keys and press Enter. Dragging 
 
 **Changes** compares staged and unstaged changes against `HEAD`. It lists untracked paths without expanding their contents. Use `[` and `]` for files, `n` and `N` for diff hunks, and the keyboard or mouse wheel to scroll. A wide pane shows a file rail; a narrow one keeps the same navigation without the rail.
 
-**Project commands** come from your saved selection. Discover candidates without running them:
+**Scripts → Add script** is available for every supported agent. A native oh-my-pi session with script curation asks that session to choose suitable project commands. Other sessions open a picker of commands discovered from project files. Select a candidate, review its command and working directory, then confirm to add it. Adding a command never runs it, and the picker never calls a model.
+
+To configure other commands or manage the entire saved selection, discover candidates from the CLI:
 
 ```sh
 rex-sidebar scripts --cwd "$PWD" discover
