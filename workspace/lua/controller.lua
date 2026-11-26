@@ -410,12 +410,9 @@ function Controller:open_task(state, id)
   self:emit(state, "project", { request = { type = "open-task", id = id, taskToken = state.task_token } })
 end
 
-local SCRIPT_REQUEST = 'Please configure project scripts for this Rex sidebar. Read the rex-sidebar skill if available. ' ..
-  'Start with rex-sidebar scripts --cwd "$PWD" discover and inspect the relevant project files. ' ..
-  'Choose useful commands and compose an existing workflow only if needed. Preserve saved scripts. ' ..
-  'Save the full list with rex-sidebar scripts --cwd "$PWD" set --revision REVISION, using the discovered revision ' ..
-  'and JSON {"scripts":[{"name":"…","command":"…","cwd":"."}]}. Use checkout-relative paths; rediscover on a conflict. ' ..
-  'Do not run, build, test, or start any of the commands. Tell me what you saved.'
+-- OpenCode folds pastes longer than 150 characters into an opaque placeholder.
+local SCRIPT_REQUEST = "Please configure project scripts for this Rex sidebar. " ..
+  "Read `rex-sidebar scripts guide` for instructions. Preserve saved scripts and do not run them."
 
 function Controller:draft_scripts(state)
   if not state.panel or state.hidden then error("The sidebar is closed", 0) end

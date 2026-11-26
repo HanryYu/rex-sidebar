@@ -72,6 +72,8 @@ Click an action row, or select it with the arrow keys and press Enter. Dragging 
 
 Use **Pick existing script** to add a command without involving the agent. Select a command discovered from project files, review its working directory, and confirm to save it without running it.
 
+`rex-sidebar scripts guide` shows the curation instructions even when the optional skill is not installed.
+
 To configure other commands or manage the entire saved selection, discover candidates from the CLI:
 
 ```sh

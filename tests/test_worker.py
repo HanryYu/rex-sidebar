@@ -910,6 +910,17 @@ class CliTests(Fixture):
         return subprocess.run([sys.executable, str(HERE / "worker.py"), *args], input=input,
                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=8)
 
+    def test_script_guide_is_available_without_a_checkout(self):
+        guide = self.cli("scripts", "guide")
+        self.assertEqual(guide.returncode, 0, guide.stderr)
+        self.assertIn(b"discover", guide.stdout)
+        self.assertIn(b"set --revision REVISION", guide.stdout)
+        self.assertIn(b"Do not run any selected command", guide.stdout)
+        self.assertFalse((self.base / "config").exists())
+        missing_root = self.cli("scripts", "discover")
+        self.assertEqual(missing_root.returncode, 2)
+        self.assertIn(b"require --cwd", missing_root.stderr)
+
     def test_script_cli_lists_curated_only_and_discovers_without_execution(self):
         marker = self.repo / "not-executed"
         (self.repo / "package.json").write_text(json.dumps({"scripts": {"build": "touch " + str(marker)}}))

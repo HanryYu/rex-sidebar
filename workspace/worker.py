@@ -1163,8 +1163,9 @@ def main(argv=None):
     command.add_argument("--state-dir")
     command.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
     command = commands.add_parser("scripts", help="Inspect candidates or replace curated commands without executing them")
-    command.add_argument("--cwd", required=True)
+    command.add_argument("--cwd", help="Project checkout (required except for guide)")
     script_commands = command.add_subparsers(dest="script_action", required=True)
+    script_commands.add_parser("guide", help="Read the agent workflow for configuring scripts")
     script_commands.add_parser("list")
     script_commands.add_parser("discover")
     replace = script_commands.add_parser("set")
@@ -1182,6 +1183,23 @@ def main(argv=None):
         if args.command == "settings":
             return settings(args.module, args.state_dir, args.update)
         if args.command == "scripts":
+            if args.script_action == "guide":
+                print("""Configure scripts for the current Rex sidebar:
+1. Run `rex-sidebar scripts --cwd "$PWD" discover` from the agent's project checkout.
+   Read project docs and relevant manifests to identify useful workflows. Prefer the
+   project's existing entry points. Only if necessary, create a small repo-owned
+   wrapper to compose verified steps; don't duplicate build or service logic.
+2. Keep existing selections unless the user asked to change them. Use names that
+   describe the outcome, checkout-relative working directories, and no secrets.
+3. Save the full list with `rex-sidebar scripts --cwd "$PWD" set --revision REVISION`
+   using `project.revision` from discovery. Pass a JSON object on stdin:
+   {"scripts":[{"name":"Build","command":"./scripts/build.sh","cwd":"."}]}
+   Use real project commands. If the revision changed, rediscover and reconcile.
+4. Report what you saved. Do not run any selected command, build, test, or start a
+   service to configure the sidebar. Running a script is a separate user action.""")
+                return 0
+            if args.cwd is None:
+                parser.error("scripts list, discover, and set require --cwd")
             cwd = Path(args.cwd).expanduser().resolve(strict=True)
             if not cwd.is_dir():
                 raise ValueError("cwd must be an existing directory")

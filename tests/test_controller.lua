@@ -493,8 +493,8 @@ handoff.c:request {root = "/private/root", view = "panel",
 local draft = delivered[1]
 check(#delivered == 1 and draft.session_id == "session" and draft.block_id == "main"
     and draft.event.type == "paste" and not draft.event.payload.text:find("[%c]")
-    and draft.event.payload.text:find("set --revision", 1, true)
-    and draft.event.payload.text:find("Do not run", 1, true)
+    and #draft.event.payload.text <= 150 and draft.event.payload.text:find("scripts guide", 1, true)
+    and draft.event.payload.text:find("do not run", 1, true)
     and not draft.event.payload.text:find("must not be forwarded", 1, true),
   "one fixed, unsubmitted draft goes only to the current conversation pane")
 check(handoff.view.windows[1].focused_block_id == "main" and not handoff.state().notice_error,
