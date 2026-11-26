@@ -28,7 +28,7 @@ from project import PROJECT_EVENT_DELAY, PROJECT_REFRESH_INTERVAL, PathEvents, P
 
 FRAME_LIMIT = 1024 * 1024
 PREFERENCES_NAME = "preferences.json"
-PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json", "scripts.json",
+PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json",
                            "curation-request.json", PREFERENCES_NAME))
 ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
@@ -441,24 +441,6 @@ class ProjectSlot:
         if self.visible:
             self.refresh_at = min(self.refresh_at, time.monotonic() + delay)
 
-    def script_picker(self, token, error=""):
-        try:
-            snapshot = self.project.script_picker()
-        except (OSError, ProjectError) as failure:
-            snapshot = {"revision": 0, "candidates": [], "error": text(failure)}
-        candidates = snapshot["candidates"]
-        # Leave room for both protocol envelopes and Lua's JSON escaping.
-        remaining = FRAME_LIMIT // 3
-        end = 0
-        for candidate in candidates:
-            remaining -= len(json.dumps(candidate, ensure_ascii=True)) + 1
-            if remaining < 0:
-                break
-            end += 1
-        return {"type": "script-picker", "token": token, "revision": snapshot["revision"],
-                "candidates": candidates[:end] if end < len(candidates) else candidates,
-                "error": text(error or snapshot["error"]), "truncated": end < len(candidates)}
-
     def execute(self, kind, request):
         if self.retired:
             return None
@@ -474,14 +456,6 @@ class ProjectSlot:
             return project.commit(request.get("message"))
         if kind == "run-script":
             return project.run_script(request.get("id"))
-        if kind == "open-scripts":
-            return self.script_picker(request["token"])
-        if kind == "add-script":
-            try:
-                project.add_script_candidate(request["id"], request["revision"])
-            except (OSError, ProjectError) as error:
-                return self.script_picker(request["token"], str(error))
-            return {"type": "script-saved", "token": request["token"]}
         if kind == "open-task":
             run = project.open_task(request.get("id"))
             snapshot = project.task_snapshot(run)
@@ -817,8 +791,7 @@ class Watcher:
             if not slot or not isinstance(request, dict):
                 raise ValueError("project is not observed")
             action = request.get("type")
-            if action not in ("diff", "commit", "run-script", "open-task", "close-task", "open-editor", "open-url",
-                              "open-scripts", "add-script"):
+            if action not in ("diff", "commit", "run-script", "open-task", "close-task", "open-editor", "open-url"):
                 raise ValueError("unknown project action")
             if action in ("run-script", "open-task", "open-url"):
                 rows = slot.snapshot.get("servers" if action == "open-url" else "scripts", [])
@@ -826,12 +799,6 @@ class Watcher:
                     raise ValueError("item is not in current project snapshot")
             if action in ("open-task", "close-task") and (type(request.get("taskToken")) is not int or request["taskToken"] < 1):
                 raise ValueError("invalid task view token")
-            if action in ("open-scripts", "add-script") and (type(request.get("token")) is not int or request["token"] < 1):
-                raise ValueError("invalid script picker token")
-            if action == "add-script" and (
-                    type(request.get("revision")) is not int or request["revision"] < 0
-                    or not isinstance(request.get("id"), str) or not 0 < len(request["id"]) <= 128):
-                raise ValueError("invalid script candidate request")
             slot.enqueue(action, dict(request))
         else:
             raise ValueError("unknown worker command")
@@ -856,9 +823,6 @@ class Watcher:
                     elif kind in ("open-task", "task-tail"):
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": dict(result, type="task")})
-                    elif kind in ("open-scripts", "add-script"):
-                        if result is not None:
-                            self.emit({"type": "response", "root": key, "event": result})
                     elif kind != "close-task":
                         self.emit({"type": "response", "root": key, "event": {
                             "type": "diff" if kind == "diff" else "notice", "text": text(result, 120000 if kind == "diff" else 2000)}})

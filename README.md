@@ -70,8 +70,6 @@ Click an action row, or select it with the arrow keys and press Enter. Dragging 
 
 **Scripts → Add script** asks the current agent to inspect the project and configure useful commands without running them. Native oh-my-pi uses its in-session queue. For other agents, open the agent prompt first, then click **Add script**. Review the draft in that pane and press Enter to send it. Rex Sidebar does not start another conversation or submit the draft.
 
-Use **Pick existing script** to add a command without involving the agent. Select a command discovered from project files, review its working directory, and confirm to save it without running it.
-
 `rex-sidebar scripts guide` shows the curation instructions even when the optional skill is not installed.
 
 To configure other commands or manage the entire saved selection, discover candidates from the CLI:

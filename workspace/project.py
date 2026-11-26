@@ -902,37 +902,6 @@ class ProjectState:
     def candidate_snapshot(self):
         return self._snapshot(include_candidates=True)
 
-    def script_picker(self):
-        """List unpinned project commands without running anything."""
-        with self._lock:
-            self._script_project()
-            config = self._curated_config()
-            names = {row.get("name") for row in config["scripts"]
-                     if isinstance(row, dict) and isinstance(row.get("name"), str)}
-            candidates, errors = self._load_candidates()
-            available = (row for row in candidates.values()
-                         if row["source"] != "legacy" and row["label"] not in names)
-            return {"revision": config["revision"], "candidates": [
-                dict({key: _text(row[key]) for key in ("id", "label", "command", "source")},
-                     cwd=_text(os.path.relpath(row["_cwd"], self.root))) for row in available],
-                "error": _text(errors[0]) if errors else ""}
-
-    def add_script_candidate(self, candidate_id, revision):
-        """Append a candidate from this checkout with the normal revision lock."""
-        with self._lock:
-            self._script_project()
-            config = self._curated_config()
-            if config["revision"] != revision:
-                raise ProjectError("Saved scripts changed. Review the refreshed list.")
-            candidates, _ = self._load_candidates()
-            item = candidates.get(candidate_id)
-            if not item or item["source"] == "legacy":
-                raise ProjectError("This script changed. Review the refreshed list.")
-            if any(isinstance(row, dict) and row.get("name") == item["label"] for row in config["scripts"]):
-                raise ProjectError("A script with this name is already saved.")
-            self.set_scripts([*config["scripts"], {"name": item["label"], "command": item["command"],
-                                                   "cwd": os.path.relpath(item["_cwd"], self.root)}], revision)
-
     def set_scripts(self, rows, expected_revision):
         if not isinstance(rows, list):
             raise ProjectError("精选命令必须为数组")

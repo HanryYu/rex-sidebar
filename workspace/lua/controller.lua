@@ -207,7 +207,6 @@ end
 function Controller:close_preview(state, restore_focus)
   local id, layer = state.preview, state.preview_layer
   state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
-  state.script_token = nil
   self:stop_task(state)
   local active = false
   if restore_focus and id then
@@ -275,10 +274,12 @@ function Controller:adopt(state, saved)
       else self:close_detail(state) end
     end
     if saved.preview and window_of(view, saved.preview) == owner then
-      if saved.previewKind == "task" or saved.previewKind == "scripts" then
-        -- The worker's task and script picker state are not recovered across restarts.
+      if saved.previewKind == nil or saved.previewKind == "diff" then
+        state.preview, state.preview_layer, state.preview_kind = saved.preview, saved.previewLayer, "diff"
+      else
+        -- Transient previews cannot recover their worker state after a restart.
         self:close_block(state, saved.preview)
-      else state.preview, state.preview_layer = saved.preview, saved.previewLayer end
+      end
     end
     self:observe(state)
   else
@@ -438,7 +439,7 @@ function Controller:draft_scripts(state)
   if not process.foreground or process.foreground.pid ~= state.source.pid
       or (type(process.last_exit) == "table" and process.last_exit.exit_code ~= nil)
       or input.canonical ~= false or input.echo ~= false or not paste_ready then
-    error("Return to the agent prompt, or pick a script manually", 0)
+    error("Return to the agent prompt and try again", 0)
   end
   self:call("block.event", {session_id = target.session_id, block_id = target.block_id,
     event = {type = "paste", payload = {text = SCRIPT_REQUEST}}})
@@ -448,27 +449,9 @@ function Controller:draft_scripts(state)
   end
 end
 
-function Controller:open_scripts(state)
-  if not state.panel or state.hidden then error("The workspace panel is closed", 0) end
-  local view, window = self:valid_anchor(state)
-  if window_of(view, state.panel) ~= window then error("The sidebar moved to another tab", 0) end
-  if state.script_token then
-    if state.preview and window_of(view, state.preview) == window then
-      self:call("session.focus_block", {session_id = state.source.session, block_id = state.preview})
-    end
-    return
-  end
-  self:close_preview(state, false)
-  state.script_seq = (state.script_seq or 0) + 1
-  state.script_token = state.script_seq
-  self:notice(state, "Finding scripts…")
-  self:emit(state, "project", {request = {type = "open-scripts", token = state.script_token}})
-end
-
 function Controller:preview(state, event)
-  local task, scripts = event.type == "task", event.type == "script-picker"
+  local task = event.type == "task"
   if task and (not state.task_token or event.taskToken ~= state.task_token) then return end
-  if scripts and (not state.script_token or event.token ~= state.script_token) then return end
   if not state.panel or state.hidden then return end
   if task and state.preview and state.preview_kind == "task" then
     self:write(state, "task.json", { v = 1, task = event.task })
@@ -476,7 +459,7 @@ function Controller:preview(state, event)
   end
   local view, window = self:valid_anchor(state)
   if window_of(view, state.panel) ~= window or state.window ~= window.window_id then return end
-  if not task and not scripts and (state.task_token or state.script_token) then
+  if not task and state.task_token then
     self:close_preview(state, false)
     self:notice(state, "")
   end
@@ -484,24 +467,20 @@ function Controller:preview(state, event)
     state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
   end
   local program, label, kind = "diff", "Changes", "diff"
-  if task then program, label, kind = "task", "Task", "task"
-  elseif scripts then program, label, kind = "scripts", "Add script", "scripts" end
+  if task then program, label, kind = "task", "Task", "task" end
   if task then
     self:write(state, "task.json", { v = 1, task = event.task })
-  elseif scripts then
-    self:write(state, "scripts.json", event)
-    self:notice(state, "")
   else
     self:write(state, "preview.json", { v = 1, title = label, text = event.text or "", diff = true })
   end
   if state.preview then
     -- Live output must not repeatedly steal focus from the user's current pane.
-    if not task and not scripts then self:call("session.focus_block", { session_id = state.source.session, block_id = state.preview }) end
+    if not task then self:call("session.focus_block", { session_id = state.source.session, block_id = state.preview }) end
     return
   end
   local created = self:call("session.new_layer", { session_id = state.source.session,
     window_id = window.window_id, bounds = { 0.08, 0.07, 0.84, 0.86 },
-    focus = not scripts or view.active_window_id == window.window_id,
+    focus = true,
     layout = self:layout(program, state, label) })
   state.preview, state.preview_layer, state.preview_kind = created.block_ids[1], created.layer_id, kind
   self:disown(state, state.preview)
@@ -584,15 +563,6 @@ function Controller:request(event)
       self:close_detail(state); self:publish(state)
     elseif view == "preview" and kind == "close-preview" then
       self:close_preview(state, true); self:publish(state)
-    elseif view == "preview" and kind == "add-script" then
-      if state.preview_kind ~= "scripts" or not state.preview or not state.script_token or request.token ~= state.script_token then
-        error("This script picker is no longer open", 0)
-      end
-      if type(request.id) ~= "string" or #request.id > 128 or request.id == "" or type(request.revision) ~= "number"
-          or request.revision < 0 or request.revision % 1 ~= 0 then error("Invalid script selection", 0) end
-      local current, window = self:valid_anchor(state)
-      if window_of(current, state.preview) ~= window then error("The script picker moved to another tab", 0) end
-      self:emit(state, "project", {request = request})
     elseif view ~= "panel" then error("This view is read-only", 0)
     elseif kind == "show" then self:show(state, request.keepWindow == true)
     elseif kind == "hide" then self:hide(state)
@@ -613,7 +583,6 @@ function Controller:request(event)
     elseif kind == "select" then self:select(state, request.key)
     elseif kind == "open-task" then self:open_task(state, request.id)
     elseif kind == "draft-scripts" then self:draft_scripts(state)
-    elseif kind == "open-scripts" then self:open_scripts(state)
     elseif kind == "curate-scripts" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
       if (state.source.provider or "omp") ~= "omp" or not state.source.capabilities or not state.source.capabilities.scriptCuration then
@@ -650,10 +619,7 @@ function Controller:event(event)
     local state = self.roots[event.root]
     if not state then return end
     local response = event.event or {}
-    if response.type == "diff" or response.type == "task" or response.type == "script-picker" then self:preview(state, response)
-    elseif response.type == "script-saved" and state.script_token and state.script_token == response.token then
-      self:close_preview(state, true)
-      self:notice(state, "Script added")
+    if response.type == "diff" or response.type == "task" then self:preview(state, response)
     elseif response.type == "notice" then self:notice(state, response.text, response.error) end
   end
 end
@@ -669,7 +635,6 @@ function Controller:block_closed(session, id)
       elseif id == state.project_terminal then state.project_terminal = nil; self:publish(state)
       elseif id == state.preview then
         state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
-        state.script_token = nil
         self:stop_task(state)
         self:publish(state)
       end

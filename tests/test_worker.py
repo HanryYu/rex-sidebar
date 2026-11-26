@@ -674,36 +674,6 @@ class AdoptionTests(Fixture):
 
 
 class ProjectWorkerTests(Fixture):
-    def test_picker_adds_static_candidates_without_running_and_rejects_stale_reviews(self):
-        self.repository()
-        manifest = self.repo / "package.json"
-        manifest.write_text(json.dumps({"packageManager": "npm@10", "scripts": {"build": "touch ran"}}))
-        self.source[1]["provider"] = "codex"
-        self.save()
-        slot = self.observe()
-        slot.project.set_scripts([{"name": "Existing", "command": "printf existing"}], 0)
-        picker = self.action({"type": "open-scripts", "token": 1})
-        candidate = next(row for row in picker["candidates"] if row["label"] == "build")
-        self.assertEqual(candidate["command"], "npm run build")
-        request = {"type": "add-script", "token": 1, "id": candidate["id"], "revision": picker["revision"]}
-
-        manifest.write_text(json.dumps({"packageManager": "npm@10", "scripts": {"build": "touch changed"}}))
-        refreshed = self.action(request)
-        self.assertIn("This script changed", refreshed["error"])
-        self.assertEqual([row["label"] for row in slot.project.script_snapshot()["scripts"]], ["Existing"])
-        slot.project.set_scripts([{"name": "From another tab", "command": "printf external"}], 1)
-        selection = next(row for row in refreshed["candidates"] if row["label"] == "build")
-        rejected = self.action(dict(request, id=selection["id"]))
-        self.assertIn("Saved scripts changed", rejected["error"])
-        self.assertEqual([row["label"] for row in slot.project.script_snapshot()["scripts"]], ["From another tab"])
-
-        result = self.action(dict(request, id=selection["id"], revision=rejected["revision"]))
-        self.assertEqual(result, {"type": "script-saved", "token": 1})
-        self.pump(lambda: [row["label"] for row in slot.snapshot["scripts"]] == ["From another tab", "build"])
-        self.assertFalse((self.repo / "ran").exists())
-        self.assertFalse((self.repo / "changed").exists())
-        self.assertNotIn("build", [row["label"] for row in self.action({"type": "open-scripts", "token": 2})["candidates"]])
-
     def test_model_config_home_keeps_curated_commands_visible_to_a_different_observer_environment(self):
         model_config = self.base / "model-config"
         self.source[1]["configHome"] = str(model_config)
@@ -772,11 +742,6 @@ class ProjectWorkerTests(Fixture):
         self.observe()
         response = self.action({"type": "commit", "message": ""})
         self.assertTrue(response["error"])
-        with self.assertRaisesRegex(ValueError, "invalid script candidate request"):
-            self.watcher.command({"type": "project", "root": str(self.root),
-                                  "request": {"type": "add-script", "token": 1,
-                                              "name": "Write", "command": "true"}})
-        self.assertEqual(self.watcher.roots[str(self.root)]["project"].project.script_snapshot()["scripts"], [])
         self.watcher.command({"type": "publish", "root": str(self.root), "name": "view.json", "data": {"alive": True}})
         self.assertTrue(worker.read_json(self.root / "view.json")["alive"])
 

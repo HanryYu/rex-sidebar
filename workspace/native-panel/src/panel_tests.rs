@@ -232,17 +232,6 @@ fn folded_groups_reopen_and_narrow_long_confirmation_scrolls() {
     assert_eq!(f.key(KeyCode::Char('q')), Some(json!({"type":"hide"})));
 }
 
-fn scripts_fixture(width: u16, height: u16) -> Fixture {
-    let mut f = Fixture::new(width, height);
-    f.panel = Panel::scripts();
-    f.snapshot = json!({"token": 7, "revision": 12, "candidates": [
-        {"id":"dev", "label":"Dev server", "command":"bun run dev", "cwd":".", "source":"package.json"},
-        {"id":"api", "label":"API", "command":"make serve", "cwd":"services/api", "source":"Makefile"}
-    ], "error":null, "truncated":false});
-    f.refresh();
-    f
-}
-
 #[test]
 fn scripts_add_action_is_available_without_native_curation() {
     let mut f = Fixture::new(45, 26);
@@ -252,7 +241,7 @@ fn scripts_add_action_is_available_without_native_curation() {
         f.snapshot["scriptCuration"]["phase"] = json!("running");
         f.refresh();
         assert_eq!(f.click("Add script"), Some(json!({"type":"draft-scripts"})));
-        assert_eq!(f.click("Pick existing script"), Some(json!({"type":"open-scripts"})));
+        assert!(!f.screen().contains("Pick existing script"));
     }
     f.click("Scripts");
     assert!(!f.screen().contains("Add script"));
@@ -261,130 +250,4 @@ fn scripts_add_action_is_available_without_native_curation() {
     f.snapshot["project"]["entries"] = json!([]);
     f.refresh();
     assert!(!f.screen().contains("Add script"));
-}
-
-#[test]
-fn script_candidate_rows_review_before_explicit_add_and_never_run() {
-    let mut f = scripts_fixture(52, 18);
-    assert!(!f.screen().contains("bun run dev"));
-    assert_eq!(f.click("services/api"), None);
-    assert!(!f.screen().contains("Working directory"));
-    assert_eq!(f.click("API"), None);
-    assert!(f.screen().contains("make serve"));
-    assert!(f.screen().contains("Working directory"));
-    assert!(f.screen().contains("services/api"));
-    assert!(f.screen().contains("Command · not run"));
-    assert_eq!(f.key(KeyCode::Esc), None);
-    assert!(!f.screen().contains("make serve"));
-    assert_eq!(f.key(KeyCode::Home), None);
-    assert_eq!(f.key(KeyCode::Enter), None);
-    assert!(f.screen().contains("bun run dev"));
-    assert_eq!(f.click("Add script"), Some(json!({"type":"add-script","id":"dev","token":7,"revision":12})));
-    assert!(f.screen().contains("Adding script"));
-    assert_eq!(f.key(KeyCode::Enter), None);
-    assert_eq!(f.key(KeyCode::Esc), None);
-    assert_eq!(f.key(KeyCode::Esc), Some(json!({"type":"close-preview"})));
-}
-
-#[test]
-fn script_candidates_reject_drags_and_changed_snapshots() {
-    let mut f = scripts_fixture(52, 18);
-    let row = f.row("Dev server");
-    f.mouse(row, MouseEventKind::Down(MouseButton::Left));
-    f.mouse(row, MouseEventKind::Drag(MouseButton::Left));
-    assert_eq!(f.mouse(row, MouseEventKind::Up(MouseButton::Left)), None);
-    assert!(!f.screen().contains("bun run dev"));
-    f.mouse(row, MouseEventKind::Down(MouseButton::Left));
-    f.snapshot["token"] = json!(8);
-    f.refresh();
-    assert_eq!(f.mouse(row, MouseEventKind::Up(MouseButton::Left)), None);
-    f.click("Dev server");
-    let add = f.row("Add script");
-    f.mouse(add, MouseEventKind::Down(MouseButton::Left));
-    f.snapshot["candidates"][0]["command"] = json!("bun run changed");
-    f.refresh();
-    assert_eq!(f.mouse(add, MouseEventKind::Up(MouseButton::Left)), None);
-    assert!(!f.screen().contains("bun run changed"));
-    assert!(f.screen().contains("Script list changed"));
-}
-
-#[test]
-fn script_candidates_show_empty_errors_and_allow_retry_after_failure() {
-    let mut f = scripts_fixture(60, 18);
-    f.snapshot["candidates"] = json!([]);
-    f.snapshot["error"] = json!("Discovery failed");
-    f.snapshot["truncated"] = json!(true);
-    f.refresh();
-    assert!(f.screen().contains("No scripts available"));
-    assert!(f.screen().contains("! Discovery failed"));
-    assert!(f.screen().contains("Discovery limit reached"));
-    assert_eq!(f.key(KeyCode::Enter), None);
-    assert_eq!(f.key(KeyCode::Esc), Some(json!({"type":"close-preview"})));
-    f = scripts_fixture(60, 18);
-    f.key(KeyCode::Enter);
-    assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"add-script","id":"dev","token":7,"revision":12})));
-    f.snapshot["error"] = json!("Selection changed; choose again");
-    f.snapshot["revision"] = json!(13);
-    f.refresh();
-    assert!(f.screen().contains("Selection changed"));
-    assert!(!f.screen().contains("Adding script"));
-    assert_eq!(f.click("API"), None);
-    assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"add-script","id":"api","token":7,"revision":13})));
-    f.panel.report("Request refused", true);
-    f.redraw();
-    assert!(f.screen().contains("Request refused"));
-    assert_eq!(f.key(KeyCode::Char('q')), Some(json!({"type":"close-preview"})));
-}
-
-#[test]
-fn script_candidates_scroll_with_keys_wheel_and_long_confirmation() {
-    let mut f = scripts_fixture(28, 10);
-    f.snapshot["candidates"] = (0..20).map(|i| json!({"id":format!("script-{i}"),
-        "label":format!("Workflow {i}"), "command":"x".repeat(400) + " LAST_ARGUMENT",
-        "cwd":".", "source":"scripts"})).collect();
-    f.refresh();
-    f.key(KeyCode::End);
-    assert!(f.screen().contains("Workflow 19"));
-    f.key(KeyCode::Enter);
-    for _ in 0..4 { f.key(KeyCode::PageDown); }
-    assert!(f.lines().iter().map(|line| line.trim_end()).collect::<String>().contains("LAST_ARGUMENT"));
-    f.key(KeyCode::Esc);
-    f.key(KeyCode::Home);
-    f.mouse(1, MouseEventKind::ScrollDown);
-    assert!(!f.screen().contains("Workflow 0"));
-    assert_eq!(f.key(KeyCode::Char('q')), Some(json!({"type":"close-preview"})));
-}
-
-#[test]
-fn script_save_error_resets_pending_even_with_unchanged_candidates_and_revision() {
-    let mut f = scripts_fixture(60, 18);
-    f.snapshot["token"] = json!(u64::MAX);
-    f.snapshot["revision"] = json!(u64::MAX - 1);
-    f.refresh();
-    for _ in 0..2 {
-        assert_eq!(f.click("Dev server"), None);
-        assert_eq!(f.key(KeyCode::Enter), Some(json!({
-            "type":"add-script", "id":"dev", "token":u64::MAX, "revision":u64::MAX - 1
-        })));
-        f.snapshot["error"] = json!("Cannot save selection");
-        f.refresh();
-        assert!(f.screen().contains("Cannot save selection"));
-        assert!(!f.screen().contains("Adding script"));
-        assert!(!f.screen().contains("Working directory"));
-    }
-}
-
-#[test]
-fn script_confirmation_keeps_add_visible_while_reviewing_multiline_command() {
-    let mut f = scripts_fixture(52, 10);
-    f.snapshot["candidates"][0]["command"] = json!("first line\n".to_owned() + &"x".repeat(600) + "\nLAST_LINE");
-    f.refresh();
-    f.key(KeyCode::Enter);
-    f.key(KeyCode::End);
-    assert!(f.screen().contains("LAST_LINE"));
-    assert!(f.lines().last().unwrap().contains("Add script"));
-    f.key(KeyCode::Home);
-    assert!(f.screen().contains("first line"));
-    assert_eq!(f.click("Back"), None);
-    assert!(!f.screen().contains("first line"));
 }

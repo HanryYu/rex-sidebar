@@ -136,16 +136,6 @@ struct PendingScript {
     offset: usize,
 }
 
-struct PendingCandidate {
-    candidate: Value,
-    token: u64,
-    revision: u64,
-    offset: usize,
-}
-
-fn candidate<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
-    records(property(snapshot, "candidates")).find(|entry| entry["id"].as_str() == Some(id))
-}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InputKind { RunScript, Commit }
 struct Press {
@@ -158,9 +148,6 @@ struct Press {
 /// UI-only state. The observer remains the sole owner of processes and workspace state.
 pub struct Panel {
     settings: bool,
-    scripts: bool,
-    pending_candidate: Option<PendingCandidate>,
-    saving_candidate: bool,
     snapshot: Value,
     rows: Vec<Item>,
     dirty: bool,
@@ -186,7 +173,7 @@ pub struct Panel {
 
 impl Panel {
     pub fn new() -> Self {
-        Self { settings: false, scripts: false, pending_candidate: None, saving_candidate: false,
+        Self { settings: false,
             snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
@@ -198,29 +185,7 @@ impl Panel {
         Self { settings: true, keyboard: true, ..Self::new() }
     }
 
-    pub fn scripts() -> Self {
-        Self { scripts: true, keyboard: true, ..Self::new() }
-    }
-
     pub fn receive(&mut self, snapshot: Value) {
-        if self.scripts {
-            let error = snapshot["error"].as_str().filter(|error| !error.is_empty());
-            let stale = self.pending_candidate.as_ref().is_some_and(|pending| {
-                snapshot["token"].as_u64() != Some(pending.token)
-                    || snapshot["revision"].as_u64() != Some(pending.revision)
-                    || pending.candidate["id"].as_str().and_then(|id| candidate(&snapshot, id)) != Some(&pending.candidate)
-            });
-            if error.is_some() || stale {
-                self.back_to_candidates();
-                self.saving_candidate = false;
-            }
-            self.notice = if stale && error.is_none() { "Script list changed; select again".into() } else { String::new() };
-            self.notice_error = stale && error.is_none();
-            if snapshot != self.snapshot { self.press = None; }
-            self.snapshot = snapshot;
-            self.dirty = true;
-            return;
-        }
         let notice = field(&snapshot, "notice", "", 1000);
         let error = snapshot.get("noticeError") == Some(&Value::Bool(true));
         let curation = property(&snapshot, "scriptCuration");
@@ -245,10 +210,6 @@ impl Panel {
     pub fn report(&mut self, message: &str, error: bool) {
         self.notice = clean(message, true);
         self.notice_error = error;
-        if error && self.scripts {
-            self.back_to_candidates();
-            self.saving_candidate = false;
-        }
         if error && self.curation_pending {
             self.curation_pending = false;
             self.dirty = true;
@@ -283,70 +244,8 @@ impl Panel {
         rows.0
     }
 
-    fn scripts_rows(&self) -> Vec<Item> {
-        let mut rows = Rows::default();
-        if let Some(pending) = &self.pending_candidate {
-            rows.plain(field(&pending.candidate, "label", "Add script", 256), Role::Heading, "scripts:confirm");
-            if self.saving_candidate {
-                rows.plain("Adding script…", Role::Muted, "scripts:saving");
-            } else {
-                let id = pending.candidate["id"].as_str().unwrap();
-                rows.add("Add script", Role::Accent, "scripts:add", Some(Action::id("add-script", id)), None);
-                rows.add("Back", Role::Muted, "scripts:back", Some(Action::new("back-scripts")), None);
-            }
-            for (key, heading) in [("command", "Command · not run"), ("cwd", "Working directory")] {
-                rows.plain("", Role::Text, format!("scripts:gap:{key}"));
-                rows.plain(heading, Role::Heading, format!("scripts:heading:{key}"));
-                let value = clean(pending.candidate[key].as_str().unwrap_or(""), false);
-                for (index, line) in value.split('\n').enumerate() {
-                    rows.wrapped(line, self.width, Role::Text, &format!("scripts:{key}:{index}"));
-                }
-            }
-            return rows.0;
-        }
-        rows.plain("▌ Add script", Role::Project, "scripts:title");
-        if self.snapshot.is_null() {
-            rows.plain("Loading scripts…", Role::Muted, "scripts:loading");
-            return rows.0;
-        }
-        if let Some(error) = self.snapshot["error"].as_str().filter(|error| !error.is_empty()) {
-            rows.wrapped(&format!("! {}", clean(error, true)), self.width, Role::Error, "scripts:error");
-        }
-        if self.saving_candidate {
-            rows.plain("Adding script…", Role::Muted, "scripts:saving");
-            return rows.0;
-        }
-        if self.snapshot["token"].as_u64().is_none() || self.snapshot["revision"].as_u64().is_none() {
-            rows.plain("Script list unavailable", Role::Error, "scripts:invalid");
-            return rows.0;
-        }
-        let mut count = 0;
-        for entry in records(property(&self.snapshot, "candidates")) {
-            let Some(id) = entry["id"].as_str().filter(|id| !id.is_empty()) else { continue; };
-            if !entry["command"].as_str().is_some_and(|command| !command.trim().is_empty()) || !entry["cwd"].is_string() { continue; }
-            let identity = format!("candidate:{id}");
-            rows.add(field(entry, "label", id, 256), Role::Text, &identity,
-                Some(Action::id("select-script", id)), None);
-            let cwd = entry["cwd"].as_str().unwrap();
-            if !cwd.is_empty() && cwd != "." {
-                for (index, line) in wrap(&clean(cwd, true), self.width.saturating_sub(2)).into_iter().enumerate() {
-                    rows.plain(format!("  {line}"), Role::Muted, format!("{identity}:cwd:{index}"));
-                }
-            }
-            count += 1;
-        }
-        if count == 0 {
-            rows.wrapped("No scripts available to add.", self.width, Role::Muted, "scripts:empty");
-        }
-        if self.snapshot["truncated"] == true {
-            rows.wrapped("Discovery limit reached; some scripts are not shown.", self.width, Role::Muted, "scripts:truncated");
-        }
-        rows.0
-    }
-
     fn project_rows(&self) -> Vec<Item> {
         if self.settings { return self.settings_rows(); }
-        if self.scripts { return self.scripts_rows(); }
         let s = &self.snapshot;
         let project = property(s, "project");
         let main = property(s, "main");
@@ -459,7 +358,6 @@ impl Panel {
             } else {
                 rows.add("Add script", Role::Accent, "draft-scripts", Some(Action::new("draft-scripts")), None);
             }
-            rows.add("Pick existing script", Role::Text, "open-scripts", Some(Action::new("open-scripts")), None);
             if curation["phase"] == "error" {
                 if let Some(error) = curation["error"].as_str() {
                     rows.wrapped(&clean(error, true), self.width, Role::Error, "curation-error");
@@ -592,15 +490,6 @@ impl Panel {
         if !self.notice.is_empty() { return self.notice.clone(); }
         if self.input_kind.is_some() { return String::new(); }
         if self.settings { return "↑↓ Move   ↵ Change   Esc Close".into(); }
-        if self.scripts {
-            return if self.pending_candidate.is_some() {
-                if self.saving_candidate { "Adding script…   Esc Back" }
-                else if self.focus.as_ref().is_some_and(|action| action.kind == "add-script") {
-                    if self.width < 40 { "↵ Add script  PgUp/Dn  Esc" }
-                    else { "↵ Add script   PgUp/PgDn Scroll   Esc Back" }
-                } else { "↵ Back   PgUp/PgDn Scroll   Esc Back" }
-            } else { "↑↓ Move   ↵ Review   Esc/q Close" }.into();
-        }
         let script = self.focus.as_ref().filter(|a| a.kind == "run-script")
             .and_then(|a| a.id.as_deref()).and_then(|id| script(&self.snapshot, id));
         let main = property(&self.snapshot, "main");
@@ -631,32 +520,6 @@ impl Panel {
                 None
             }
             "diagnostics" => { self.report("Use rex-omp to include eval agents", true); None }
-            "select-script" => {
-                if self.saving_candidate { return None; }
-                let id = action.id?;
-                let entry = candidate(&self.snapshot, &id)?;
-                self.pending_candidate = Some(PendingCandidate {
-                    candidate: entry.clone(), token: self.snapshot["token"].as_u64()?,
-                    revision: self.snapshot["revision"].as_u64()?, offset: self.offset,
-                });
-                self.offset = 0;
-                self.focus = Some(Action::id("add-script", &id));
-                self.dirty = true;
-                None
-            }
-            "add-script" => {
-                if self.saving_candidate { return None; }
-                let pending = self.pending_candidate.as_ref()?;
-                let id = pending.candidate["id"].as_str()?;
-                if action.id.as_deref() != Some(id) || candidate(&self.snapshot, id) != Some(&pending.candidate)
-                    || self.snapshot["token"].as_u64() != Some(pending.token)
-                    || self.snapshot["revision"].as_u64() != Some(pending.revision) { return None; }
-                let request = json!({"type":"add-script", "id":id, "token":pending.token, "revision":pending.revision});
-                self.saving_candidate = true;
-                self.dirty = true;
-                Some(request)
-            }
-            "back-scripts" => { self.back_to_candidates(); None }
             "run-script" => {
                 let id = action.id?;
                 let entry = script(&self.snapshot, &id)?;
@@ -738,17 +601,8 @@ impl Panel {
         self.dirty = true;
     }
 
-    fn back_to_candidates(&mut self) {
-        if let Some(pending) = self.pending_candidate.take() {
-            self.offset = pending.offset;
-            self.focus = pending.candidate["id"].as_str().map(|id| Action::id("select-script", id));
-        }
-        self.press = None;
-        self.dirty = true;
-    }
-
     fn close_action(&self) -> Option<Value> {
-        Some(Action::new(if self.scripts { "close-preview" } else if self.settings { "close-settings" } else { "hide" }).json())
+        Some(Action::new(if self.settings { "close-settings" } else { "hide" }).json())
     }
 
     fn key(&mut self, event: KeyEvent) -> Option<Value> {
@@ -784,14 +638,6 @@ impl Panel {
         match event.code {
             KeyCode::Char('q') => return self.close_action(),
             KeyCode::Esc if self.settings => return self.close_action(),
-            KeyCode::Esc if self.scripts => {
-                if self.pending_candidate.is_some() { self.back_to_candidates(); }
-                else { return self.close_action(); }
-            }
-            KeyCode::PageUp if self.pending_candidate.is_some() => self.offset = self.offset.saturating_sub(self.available.max(1)),
-            KeyCode::PageDown if self.pending_candidate.is_some() => self.offset = self.offset.saturating_add(self.available.max(1)),
-            KeyCode::Home if self.pending_candidate.is_some() => self.offset = 0,
-            KeyCode::End if self.pending_candidate.is_some() => self.offset = self.rows.len(),
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_focus(-1),
             KeyCode::Tab if event.modifiers.contains(KeyModifiers::SHIFT) => self.move_focus(-1),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_focus(1),
