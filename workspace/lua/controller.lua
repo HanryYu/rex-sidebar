@@ -486,7 +486,10 @@ function Controller:source(event)
   local sequence = tonumber(display.seq) or 0
   if sequence ~= state.request_seq then
     state.request_seq = sequence
-    if display.action == "show" then
+    -- Bridge launches request show at sequence zero. Later bridge requests and
+    -- restored layouts have their own intent; do not apply a startup setting.
+    local suppress_startup = sequence == 0 and not state.validated and event.auto_show == false
+    if display.action == "show" and not suppress_startup then
       state.hidden = false
       local ok, err = pcall(self.show, self, state)
       if not ok then state.last_error = tostring(err); self:log(err) end

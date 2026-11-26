@@ -32,6 +32,7 @@ NONINTERACTIVE = {
               "unarchive", "update"},
     "agy": {"acp", "agent", "agents", "changelog", "help", "install", "mcp", "mic-serve", "models",
             "plugin", "plugins", "remote-control", "update"},
+    "pi": {"install", "remove", "uninstall", "update", "list", "config", "auth", "mcp", "help"},
 }
 # Only interpretation for sidebar metadata/eligibility; native argv is never rewritten.
 VALUE_FLAGS = {
@@ -45,6 +46,10 @@ VALUE_FLAGS = {
     "agy": {"--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort", "--input-format",
             "--json-schema", "--log-file", "--mode", "--model", "--output-format", "--print-timeout",
             "--project", "--settings", "--prompt-interactive", "-i"},
+    "pi": {"--provider", "--model", "--api-key", "--system-prompt", "--append-system-prompt", "--mode",
+           "--session", "--session-id", "--fork", "--session-dir", "--name", "-n", "--models", "--tools", "-t",
+           "--exclude-tools", "-xt", "--thinking", "--export", "--extension", "-e", "--skill",
+           "--prompt-template", "--theme", "--use-theme", "--tui-mode"},
 }
 
 
@@ -94,22 +99,26 @@ def invocation(provider, arguments):
         if argument == "--":
             break
         key, equal, value = argument.partition("=")
-        if key in ("-h", "--help", "-V", "--version") or (provider == "omp" and key == "-v"):
+        if key in ("-h", "--help", "-V", "--version") or (provider in ("omp", "pi") and key == "-v"):
             interactive = False
-        if provider in ("omp", "agy") and (key in ("--print", "-p", "--export", "--no-ui")
+        if provider in ("omp", "agy", "pi") and (key in ("--print", "-p", "--export", "--no-ui")
                                               or provider == "agy" and key == "--prompt"):
             interactive = False
         if provider == "omp" and key == "--mode":
+            interactive = False
+        if provider == "pi" and key == "--list-models":
             interactive = False
         if key in VALUE_FLAGS[provider]:
             if not equal:
                 index += 1
                 value = arguments[index] if index < len(arguments) else ""
+            if provider == "pi" and (not value or key == "--mode" and value != "text"):
+                interactive = False
             if (provider == "omp" and key == "--cwd") or (provider == "codex" and key in ("-C", "--cd")):
                 cwd = os.path.abspath(os.path.expanduser(value))
         elif provider == "codex" and argument.startswith("-C") and len(argument) > 2:
             cwd = os.path.abspath(os.path.expanduser(argument[2:]))
-        elif provider in ("omp", "agy") and argument.startswith("-p") and not argument.startswith("--"):
+        elif provider in ("omp", "agy", "pi") and argument.startswith("-p") and not argument.startswith("--"):
             interactive = False
         elif not argument.startswith("-") and first_positional:
             interactive = interactive and argument not in NONINTERACTIVE[provider]
@@ -207,9 +216,9 @@ def main(argv=None):
     parser.add_argument("--rex", required=True)
     parser.add_argument("--state-dir", required=True, type=Path)
     parser.add_argument("--scan-dir", required=True, type=Path)
-    for provider in ("omp", "codex", "agy"):
+    for provider in ("omp", "codex", "agy", "pi"):
         parser.add_argument("--" + provider + "-bin")
-    parser.add_argument("command", choices=("omp", "codex", "agy", "scripts", "request", "open-link"))
+    parser.add_argument("command", choices=("omp", "codex", "agy", "pi", "scripts", "request", "settings", "open-link"))
     parser.add_argument("arguments", nargs=argparse.REMAINDER)
     options = parser.parse_args(argv)
     arguments = options.arguments[1:] if options.arguments[:1] == ["--"] else options.arguments
@@ -221,6 +230,9 @@ def main(argv=None):
             return worker_main(["scripts", *arguments])
         if options.command == "request":
             return forward_request(options, arguments)
+        if options.command == "settings":
+            from worker import main as worker_main
+            return worker_main(["settings", "--module", str(MODULE), "--state-dir", str(options.state_dir), *arguments])
         if options.command == "open-link":
             if len(arguments) != 1:
                 raise ValueError("usage: rex-sidebar open-link URL")

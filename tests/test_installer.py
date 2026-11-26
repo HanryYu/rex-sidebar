@@ -110,6 +110,36 @@ class InstallerTests(unittest.TestCase):
         self.assertIsNone(installer.load_install(self.prefix))
         self.installed()
 
+    def test_pi_option_upgrades_legacy_installation_in_place_and_is_retained(self):
+        legacy = self.installed()
+        del legacy["paths"]["pi"]
+        (self.prefix / installer.MARKER).write_bytes(installer.json_bytes(legacy))
+        retained = self.prefix / "state/user-state.json"
+        retained.write_text('{"retained":true}\n')
+        pi = self.root / "native pi"
+        pi.write_text("#!/usr/bin/env node\n")
+        pi.chmod(0o700)
+        upgraded = self.installed("--pi-bin", str(pi))
+        self.assertEqual(upgraded["paths"]["pi"], str(pi))
+        self.assertEqual(upgraded["prefix"], legacy["prefix"])
+        self.assertEqual(retained.read_text(), '{"retained":true}\n')
+        argv = shlex.split((self.bin_dir / "rex-sidebar").read_text().splitlines()[2])
+        self.assertEqual(argv[argv.index("--pi-bin") + 1], str(pi))
+        self.assertEqual(self.installed()["paths"]["pi"], str(pi))
+
+    def test_pi_is_discovered_without_resolving_away_its_npm_bin_symlink(self):
+        npm = self.root / "npm bin"
+        npm.mkdir()
+        script = self.root / "installed package/cli.js"
+        script.parent.mkdir()
+        script.write_text("#!/usr/bin/env node\n")
+        script.chmod(0o700)
+        pi = npm / "pi"
+        pi.symlink_to(script)
+        with mock.patch.dict(os.environ, {"PATH": str(npm)}):
+            installed = self.installed()
+        self.assertEqual(installed["paths"]["pi"], str(pi))
+
     def test_unrelated_binary_and_nonempty_prefix_are_preserved(self):
         self.bin_dir.mkdir(parents=True)
         command = self.bin_dir / "rex-sidebar"

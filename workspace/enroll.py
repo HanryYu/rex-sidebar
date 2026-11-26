@@ -2,10 +2,12 @@
 """Enroll only the exact, already-running agent foreground of a Rex pane."""
 
 import argparse
+import ctypes
 import json
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -13,9 +15,12 @@ import time
 import uuid
 
 from worker import LEGACY_SOURCE_PARENT, ROOT_PATTERN, digest, private_directory, read_json
+from launcher import invocation
 
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 NO_WORKSPACE = "no unique workspace matches this session/block"
+PI_PACKAGES = {"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}
+PI_SCRIPTS = ("dist/cli.js", "dist/bundle/cli.js", "dist/bun/cli.js")
 
 
 def absolute(value):
@@ -39,6 +44,107 @@ def rex_call(binary, environment, *arguments):
     if not isinstance(value, dict):
         raise ValueError("invalid Rex inspection response")
     return value
+
+
+def process_arguments(pid):
+    """Read only the exact PID's argv; never parse ps's ambiguous shell text."""
+    if sys.platform != "darwin":
+        raise ValueError("Pi enrollment requires readable native macOS process arguments")
+    libc = ctypes.CDLL(None, use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2, pid
+    buffer = ctypes.create_string_buffer(1024 * 1024)
+    size = ctypes.c_size_t(len(buffer))
+    if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+        raise ValueError("Pi foreground arguments are unavailable")
+    data = buffer.raw[:size.value]
+    if len(data) < 5:
+        raise ValueError("Pi foreground arguments are incomplete")
+    count = struct.unpack_from("=i", data)[0]
+    end = data.find(b"\0", 4)
+    if not 0 < count <= 65536 or end < 0:
+        raise ValueError("Pi foreground arguments are invalid")
+    executable = os.fsdecode(data[4:end])
+    start = end + 1
+    while start < len(data) and data[start] == 0:
+        start += 1
+    fields = data[start:].split(b"\0", count)
+    if len(fields) <= count:
+        raise ValueError("Pi foreground arguments are incomplete")
+    return executable, [os.fsdecode(value) for value in fields[:count]]
+
+
+def pi_entry(path, compiled=False):
+    """Recognize official installed layouts, not arbitrary files named cli.js."""
+    path = Path(path).resolve()
+    if not path.is_file():
+        return False
+    if compiled:
+        if path.name != "pi":
+            return False
+        with path.open("rb") as stream:
+            magic = stream.read(4)
+        if magic not in {b"\x7fELF", b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                         b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe",
+                         b"\xbe\xba\xfe\xca"}:
+            return False
+        roots = [(path.parent, None)]
+    else:
+        roots = [(path.parents[len(Path(relative).parts) - 1], relative)
+                 for relative in PI_SCRIPTS if path.as_posix().endswith("/" + relative)]
+    for root, relative in roots:
+        try:
+            metadata = root / "package.json"
+            if metadata.stat().st_size > 1024 * 1024:
+                continue
+            package = json.loads(metadata.read_text())
+            if not isinstance(package, dict) or package.get("name") not in PI_PACKAGES:
+                continue
+            binary = package.get("bin")
+            entry = binary.get("pi") if isinstance(binary, dict) else binary
+            if entry not in PI_SCRIPTS:
+                continue
+            if relative is None or path == (root / relative).resolve():
+                return True
+        except (OSError, ValueError, TypeError):
+            continue
+    return False
+
+
+def pi_foreground(owner):
+    path = owner["path"]
+    name = Path(path).name.lower()
+    interpreted = name in {"node", "nodejs", "bun"}
+    if not interpreted and not pi_entry(path, compiled=True):
+        return None
+    if interpreted and not (
+            absolute(owner.get("script")) and pi_entry(owner["script"])
+            or owner.get("script") is None and owner.get("argv0") == "pi"):
+        return None
+    executable, arguments = process_arguments(owner["pid"])
+    if not absolute(executable) or not os.path.samefile(executable, path):
+        raise ValueError("Pi foreground executable changed during inspection")
+    if interpreted:
+        if len(arguments) < 2 or not arguments[1] or arguments[1].startswith("-"):
+            raise ValueError("Pi erased its executable arguments; start this session with rex-sidebar pi")
+        script = Path(arguments[1])
+        if not script.is_absolute():
+            if not absolute(owner.get("cwd")):
+                raise ValueError("Pi foreground cwd is unavailable")
+            script = Path(owner["cwd"]) / script
+        if not pi_entry(script):
+            return None
+        if owner.get("script") is not None and (
+                not absolute(owner["script"]) or not os.path.samefile(owner["script"], script)):
+            raise ValueError("Pi foreground script changed during inspection")
+        arguments = arguments[2:]
+        owner = dict(owner, script=str(script.resolve()))
+    else:
+        arguments = arguments[1:]
+        if any(not argument for argument in arguments):
+            raise ValueError("Pi foreground arguments cannot be verified; start this session with rex-sidebar pi")
+    if not invocation("pi", arguments)[0]:
+        raise ValueError("noninteractive Pi commands are not enrolled")
+    return dict(owner, _pi_arguments=digest(json.dumps(arguments, ensure_ascii=True)))
 
 
 def foreground(binary, session, anchor, environment):
@@ -76,7 +182,11 @@ def foreground(binary, session, anchor, environment):
                 if str(script_path).endswith("/packages/coding-agent/src/cli.ts"):
                     provider = "omp-cli"
     if provider is None:
-        raise ValueError("foreground is not a recognized native Codex, AGY or OMP agent; ordinary terminals are not enrolled")
+        pi_owner = pi_foreground(owner)
+        if pi_owner is not None:
+            owner, provider = pi_owner, "pi"
+    if provider is None:
+        raise ValueError("foreground is not a recognized native Codex, AGY, OMP or Pi agent; ordinary terminals are not enrolled")
     cwd = owner.get("cwd")
     if not absolute(cwd) or not Path(cwd).is_dir() or not os.access(cwd, os.R_OK | os.X_OK):
         raise ValueError("foreground cwd is unavailable; no workspace was created")
@@ -84,8 +194,8 @@ def foreground(binary, session, anchor, environment):
 
 
 def same_owner(first, second):
-    return (first[0], first[2], {key: first[1].get(key) for key in ("pid", "user_id", "path", "script", "cwd")}) == (
-        second[0], second[2], {key: second[1].get(key) for key in ("pid", "user_id", "path", "script", "cwd")})
+    return (first[0], first[2], {key: first[1].get(key) for key in ("pid", "user_id", "path", "script", "cwd", "_pi_arguments")}) == (
+        second[0], second[2], {key: second[1].get(key) for key in ("pid", "user_id", "path", "script", "cwd", "_pi_arguments")})
 
 
 def matching_sources(scan, session, anchor):

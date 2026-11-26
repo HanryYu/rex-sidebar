@@ -1,6 +1,6 @@
 # Rex Sidebar
 
-Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, a project terminal or editor, and the live logs of project commands you choose to run. A single Ratatui binary renders the sidebar, Changes, and task logs.
+Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, a project terminal or editor, and the live logs of project commands you choose to run. A single Ratatui binary renders the sidebar, Changes, task logs, and settings.
 
 ## Install
 
@@ -27,8 +27,9 @@ In a Rex terminal, change to your project and run one of these commands:
 | Codex | `rex-sidebar codex` | Uses the installed `codex`; no Codex configuration changes needed. |
 | Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; automatic tab naming is opt-in. |
 | oh-my-pi (OMP) | `rex-sidebar omp` | Standard OMP gets project controls. OMP builds with the native `rex-view` bridge also show subagents and read-only transcript panes. |
+| Pi | `rex-sidebar pi` | Uses the installed `pi`; no Pi configuration changes needed. |
 
-Arguments after the agent name are for the native CLI. For example, `rex-sidebar codex -- --help` shows Codex's help. The `--omp-bin`, `--codex-bin`, and `--agy-bin` installer options let you select a specific executable without changing your shell aliases or default agents. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
+Arguments after the agent name are for the native CLI. For example, `rex-sidebar codex -- --help` shows Codex's help. The `--omp-bin`, `--codex-bin`, `--agy-bin`, and `--pi-bin` installer options let you select a specific executable without changing your shell aliases or default agents. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
 
 If you already have a `rex-omp` distribution with the native bridge, reuse its executable:
 
@@ -39,7 +40,17 @@ rex-sidebar omp
 
 The sidebar opens on the right. Use **Toggle Sidebar** in Rex's command palette to open or hide it. **Show Sidebar** and **Hide Sidebar** are also available. Showing the sidebar can attach to a supported agent already running in the current Rex pane. Pressing `q` hides the sidebar without stopping project commands.
 
-### Optional agent setup
+Use `rex-sidebar pi` when starting Pi. Some Pi releases replace their process arguments after startup, so Rex cannot reliably attach a sidebar to those sessions when started directly as `pi`.
+
+## Sidebar settings
+
+Open **Sidebar Settings** from the Rex command palette, or run `rex-sidebar settings` in a terminal. Settings are saved on the Rex host and shared across its tabs:
+
+- **Show automatically:** choose which wrapped agents open the sidebar on launch. All supported agents are enabled by default. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
+- **Default editor:** choose Cursor, VS Code, Zed, or **Automatic**, which uses the first available editor in that order. Editors run on the project host. If your chosen editor is unavailable, the sidebar says so rather than opening a different app.
+- **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
+
+## Optional agent setup
 
 - Install the sidebar skill with `python3 install.py install --skills /path/to/skills/rex-sidebar`. Common paths are `~/.agents/skills/rex-sidebar` for Codex, `~/.omp/agent/skills/rex-sidebar` for OMP, and `~/.gemini/config/skills/rex-sidebar` for AGY. Repeat `--skills` for multiple locations. With no path, it uses `~/.agents/skills/rex-sidebar`.
 - Opt in to AGY tab titles with `python3 install.py install --agy-hooks`. The native SessionStart and PreInvocation hooks rename the owning tab from the first task sentence. They preserve descriptive or manually renamed tabs and do not make a model request. They do not act on AGY sessions started outside `rex-sidebar agy`.
@@ -65,7 +76,7 @@ Use `scripts … set --revision REVISION` with the `project.revision` from disco
 python3 install.py uninstall
 ```
 
-Use the same custom install paths if you supplied them. Uninstall removes the installer's own integration and leaves project selections and logs in place. It does not uninstall or change your coding CLIs.
+Use the same custom install paths if you supplied them. Uninstall removes the installer's own integration and leaves sidebar settings, project selections, and logs in place. It does not uninstall or change your coding CLIs.
 
 ## Development
 

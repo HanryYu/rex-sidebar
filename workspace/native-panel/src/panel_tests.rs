@@ -87,6 +87,38 @@ fn project_actions_use_visible_rows_and_exact_ids() {
 }
 
 #[test]
+fn settings_apply_to_individual_rows_and_keep_the_editor_identity() {
+    let mut f = Fixture::new(37, 26);
+    f.snapshot["project"]["editor"] = json!({"id":"zed","label":"Zed","available":true});
+    f.snapshot["project"]["entries"] = json!(["editor", "changes", "tasks"]);
+    f.snapshot["project"]["tasks"] = json!([{"id":"dev","label":"Dev"}]);
+    f.refresh();
+    assert_eq!(f.click("Open in Zed"), Some(json!({"type":"open-editor","id":"zed"})));
+    assert_eq!(f.click("Dev"), Some(json!({"type":"open-task","id":"dev"})));
+    for label in ["Terminal", "Commit staged", "Subagents", "Scripts", "Servers"] {
+        assert!(!f.screen().contains(label));
+    }
+    assert!(f.screen().contains("Changes"));
+    f.snapshot["project"]["editor"]["available"] = json!(false);
+    f.refresh();
+    assert!(f.screen().contains("Zed unavailable"));
+    assert!(!f.screen().contains("Open in"));
+}
+
+#[test]
+fn settings_rows_support_selection_by_mouse_and_keyboard() {
+    let mut f = Fixture::new(37, 26);
+    f.panel = Panel::settings();
+    f.snapshot = json!({"v":1, "autoShow":["pi"], "editor":"auto", "entries":["changes"]});
+    f.refresh();
+    assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"toggle-auto","id":"omp"})));
+    assert_eq!(f.click("☑ Pi"), Some(json!({"type":"toggle-auto","id":"pi"})));
+    assert_eq!(f.click("○ Cursor"), Some(json!({"type":"set-editor","id":"cursor"})));
+    assert_eq!(f.click("☑ Changes"), Some(json!({"type":"toggle-entry","id":"changes"})));
+    assert_eq!(f.key(KeyCode::Esc), Some(json!({"type":"close-settings"})));
+}
+
+#[test]
 fn narrow_rows_preserve_action_before_status() {
     let mut f = Fixture::new(37, 26);
     f.snapshot["agents"][0]["name"] = json!("构建 Worker");

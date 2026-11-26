@@ -68,6 +68,26 @@ return function(options)
         })
     end
 
+    rex.action({
+        name = "rex_sidebar_settings",
+        title = "Sidebar Settings",
+        category = "Sidebar",
+        run = function(ctx)
+            if not ctx.session_id or not ctx.block_id then error("Focus a Rex pane first.", 0) end
+            local target, err = rex.call("session.describe_block", {session_id = ctx.session_id, block_id = ctx.block_id})
+            if not target then error(err or "Could not find the current pane.", 0) end
+            local window = target.block and target.block.window_id
+            if not window then error("Focus a pane in a Rex tab first.", 0) end
+            local created, failure_message = rex.call("session.new_layer", {
+                session_id = ctx.session_id, window_id = window, bounds = {0.19, 0.08, 0.62, 0.84}, focus = true,
+                layout = rex.layout.block {flavor = "com.superlogical.terminal.shell", label = "Sidebar Settings",
+                    options = {shell = "none", command = command("settings", "--module", module, "--state-dir", state_dir)}},
+            })
+            if not created then error(failure_message or "Could not open Sidebar Settings.", 0) end
+            return created
+        end,
+    })
+
     -- The worker launches the all-session watcher under its singleton lock.
     -- A detached launcher survives the return from this configuration load.
     local handle, err = rex.exec.start(command(

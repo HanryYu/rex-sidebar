@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,109 @@ class Enrollment(unittest.TestCase):
 
     def register(self, **kwargs):
         return enroll.enroll(MODULE, "/usr/bin/rex", self.state, self.scan, SESSION, ANCHOR, self.environment, **kwargs)
+
+    def pi_package(self, name="@earendil-works/pi-coding-agent", entry="dist/bundle/cli.js"):
+        package = self.directory / "node_modules" / name
+        script = package / entry
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/usr/bin/env node\n")
+        (package / "package.json").write_text(json.dumps({"name": name, "bin": {"pi": entry}}))
+        return script
+
+    def test_pi_known_npm_layouts_require_installed_package_and_exact_arguments(self):
+        for name, entry in (("@earendil-works/pi-coding-agent", "dist/bundle/cli.js"),
+                            ("@mariozechner/pi-coding-agent", "dist/cli.js"),
+                            ("@earendil-works/pi-coding-agent", "dist/bun/cli.js")):
+            with self.subTest(name=name, entry=entry):
+                script = self.pi_package(name, entry)
+                node = self.directory / "node"
+                node.write_text("not executed")
+                node.chmod(0o700)
+                owner = dict(self.owner, path=str(node), script=str(script))
+                with self.inspect(self.process(owner)), mock.patch.object(
+                        enroll, "process_arguments", return_value=(str(node), [str(node), str(script), "--mode", "text"])) as arguments:
+                    _, actual, provider = enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+                self.assertEqual((provider, actual["pid"], actual["cwd"]), ("pi", os.getpid(), str(self.directory)))
+                self.assertEqual(actual["script"], str(script.resolve()))
+                arguments.assert_called_once_with(os.getpid())
+
+    def test_pi_symlink_entry_is_resolved_to_its_installed_package(self):
+        script = self.pi_package()
+        link = self.directory / "pi"
+        link.symlink_to(script)
+        self.assertTrue(enroll.pi_entry(link))
+
+    def test_pi_official_compiled_layout_requires_native_magic_and_package_metadata(self):
+        script = self.pi_package()
+        binary = script.parents[2] / "pi"
+        binary.write_bytes(b"\xcf\xfa\xed\xfecompiled fixture")
+        binary.chmod(0o700)
+        owner = dict(self.owner, path=str(binary))
+        with self.inspect(self.process(owner)), mock.patch.object(
+                enroll, "process_arguments", return_value=(str(binary), [str(binary), "--no-session"])):
+            self.assertEqual(enroll.foreground("rex", SESSION, ANCHOR, self.environment)[2], "pi")
+        binary.write_text("#!/bin/sh\n")
+        self.assertFalse(enroll.pi_entry(binary, compiled=True))
+
+    def test_pi_arbitrary_cli_shells_and_wrong_package_names_are_rejected(self):
+        script = self.pi_package("@unrelated/pi-coding-agent")
+        node = self.directory / "node"
+        node.write_text("not executed")
+        node.chmod(0o700)
+        for path, candidate in ((str(node), str(script)), ("/bin/sh", str(script)),
+                                (str(node), str(self.directory / "cli.js"))):
+            with self.subTest(path=path, candidate=candidate), self.inspect(self.process(
+                    dict(self.owner, path=path, script=candidate))), mock.patch.object(enroll, "process_arguments") as arguments:
+                with self.assertRaisesRegex(ValueError, "not a recognized"):
+                    enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+                arguments.assert_not_called()
+
+    def test_pi_process_title_alone_does_not_prove_identity(self):
+        node = self.directory / "node"
+        node.write_text("not executed")
+        node.chmod(0o700)
+        owner = dict(self.owner, path=str(node), argv0="pi")
+        with self.inspect(self.process(owner)), mock.patch.object(
+                enroll, "process_arguments", return_value=(str(node), ["pi", "", ""])):
+            with self.assertRaisesRegex(ValueError, "rex-sidebar pi"):
+                enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+
+    def test_pi_noninteractive_and_mismatching_executables_cannot_enroll(self):
+        script = self.pi_package()
+        node = self.directory / "node"
+        node.write_text("not executed")
+        node.chmod(0o700)
+        owner = dict(self.owner, path=str(node), script=str(script))
+        for flags in (["--help"], ["-v"], ["--print", "task"], ["--mode", "json"],
+                      ["--export", "session.jsonl"], ["install", "extension"]):
+            with self.subTest(flags=flags), self.inspect(self.process(owner)), mock.patch.object(
+                    enroll, "process_arguments", return_value=(str(node), [str(node), str(script), *flags])):
+                with self.assertRaisesRegex(ValueError, "noninteractive"):
+                    enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+        with self.inspect(self.process(owner)), mock.patch.object(
+                enroll, "process_arguments", return_value=("/bin/sh", ["node", str(script)])):
+            with self.assertRaisesRegex(ValueError, "executable changed"):
+                enroll.foreground("rex", SESSION, ANCHOR, self.environment)
+
+    def test_pi_arguments_change_is_part_of_exact_owner_comparison(self):
+        first = (WINDOW, dict(self.owner, _pi_arguments="first"), "pi")
+        second = (WINDOW, dict(self.owner, _pi_arguments="second"), "pi")
+        self.assertFalse(enroll.same_owner(first, second))
+
+    def test_native_argument_reader_preserves_spaces_empty_values_and_boundaries(self):
+        arguments = ["/native/node", "/installed package/dist/cli.js", "--", "", "line\nbreak"]
+        data = struct.pack("=i", len(arguments)) + b"/native/node\0\0\0"
+        data += b"\0".join(os.fsencode(value) for value in arguments) + b"\0SECRET=not-an-argument\0"
+
+        def sysctl(mib, count, buffer, size, unused, length):
+            self.assertEqual((list(mib), count), ([1, 49, 12345], 3))
+            buffer.raw = data
+            size._obj.value = len(data)
+            return 0
+
+        with mock.patch.object(enroll.sys, "platform", "darwin"), mock.patch.object(enroll.ctypes, "CDLL") as library:
+            library.return_value.sysctl.side_effect = sysctl
+            self.assertEqual(enroll.process_arguments(12345), ("/native/node", arguments))
 
     def test_native_providers_publish_private_exact_pid_generic_sources(self):
         for name, provider in (("codex", "codex"), ("agy", "agy"), ("omp", "omp-cli")):

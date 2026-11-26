@@ -56,7 +56,7 @@ class Launchers(unittest.TestCase):
 
     def test_native_argv_is_unchanged_for_all_providers(self):
         arguments = ["--model", "provider/model", "--", "prompt ; $(not-a-shell)", "line\nbreak", ""]
-        for provider in ("omp", "codex", "agy"):
+        for provider in ("omp", "codex", "agy", "pi"):
             with self.subTest(provider=provider):
                 call, _, _ = self.execute(provider, ["--", *arguments], tty=False)
                 self.assertEqual(call[:2], (BINARY, [BINARY, *arguments]))
@@ -67,7 +67,11 @@ class Launchers(unittest.TestCase):
                  ("codex", ["login"]), ("agy", ["--print=task"]), ("agy", ["-ptask"]),
                  ("agy", ["--prompt", "task"]), ("agy", ["acp"]), ("omp", ["-p", "task"]),
                  ("omp", ["--mode=rpc"]), ("omp", ["--export", "output.html"]),
-                 ("omp", ["--model", "rpc", "models", "list"]), ("omp", ["--version"])]
+                 ("omp", ["--model", "rpc", "models", "list"]), ("omp", ["--version"]),
+                 ("pi", ["--help"]), ("pi", ["-v"]), ("pi", ["--version"]), ("pi", ["--print", "task"]),
+                 ("pi", ["-ptask"]), ("pi", ["--export", "session.jsonl"]), ("pi", ["--list-models"]),
+                 ("pi", ["--mode", "rpc"]), ("pi", ["--mode=json"]), ("pi", ["--mode"]),
+                 *(("pi", [command]) for command in launcher.NONINTERACTIVE["pi"])]
         for provider, arguments in cases:
             with self.subTest(provider=provider, arguments=arguments):
                 _, own, probe = self.execute(provider, arguments)
@@ -86,7 +90,7 @@ class Launchers(unittest.TestCase):
         self.assertFalse(self.sources.exists())
 
     def test_generic_sources_have_exact_provider_and_no_fabricated_agents(self):
-        for provider in ("omp", "codex", "agy"):
+        for provider in ("omp", "codex", "agy", "pi"):
             with self.subTest(provider=provider):
                 call, _, _ = self.execute(provider, [], environment={"REX_BLOCK": ANCHOR})
                 path = self.source()
@@ -121,9 +125,32 @@ class Launchers(unittest.TestCase):
                 self.assertEqual(worker.read_json(self.source())["main"]["cwd"], os.path.abspath(relative))
 
     def test_model_option_values_are_not_treated_as_subcommands(self):
-        for provider in ("omp", "codex", "agy"):
+        for provider in ("omp", "codex", "agy", "pi"):
             self.assertTrue(launcher.invocation(provider, ["--model", "help", "task"])[0])
         self.assertTrue(launcher.invocation("agy", ["--mode", "plan", "-i", "task"])[0])
+
+    def test_pi_text_mode_and_extension_values_remain_interactive(self):
+        for arguments in (["--mode", "text"], ["--mode=text"], ["--extension", "help", "task"],
+                          ["-e", "install", "--model", "help"], ["--", "--print", "help"]):
+            with self.subTest(arguments=arguments):
+                self.assertTrue(launcher.invocation("pi", arguments)[0])
+
+    def test_pi_npm_symlink_and_node_path_are_not_rewritten(self):
+        package = self.directory / "node/lib/node_modules/@earendil-works/pi-coding-agent"
+        script = package / "dist/bundle/cli.js"
+        script.parent.mkdir(parents=True)
+        script.write_text("#!/usr/bin/env node\n")
+        script.chmod(0o700)
+        binary = self.directory / "node/bin/pi"
+        binary.parent.mkdir(parents=True)
+        binary.symlink_to(script)
+        environment = {"PATH": str(binary.parent) + ":/usr/bin", "REX_BLOCK": ANCHOR}
+        with mock.patch.dict(os.environ, environment, clear=True):
+            self.assertEqual(launcher.native_binary("pi"), str(binary))
+        call, _, probe = self.execute("pi", ["--no-extensions"], environment=environment)
+        self.assertEqual(call[2]["PATH"], environment["PATH"])
+        self.assertEqual(call[1], [BINARY, "--no-extensions"])
+        probe.assert_not_called()
 
     def test_explicit_link_overrides_and_provider_settings_are_preserved(self):
         environment = {"PI_LINK_SCHEME": "custom", "PI_LINK_HOST": "mine", "OMP_AGENT_DIR": "/profile",

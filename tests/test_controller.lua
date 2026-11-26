@@ -155,7 +155,9 @@ local function fixture(with_neighbor)
     display = { action = "show", seq = 1, width = 25 }, agents = {
       { key = "A:1", id = "A", generation = 1, status = "working" },
       { key = "B:1", id = "B", generation = 1, status = "working" } } }
-  local function update(saved) c:event { type = "source", root = "/private/root", source = clone(source), layout = saved } end
+  local function update(saved, auto_show)
+    c:event { type = "source", root = "/private/root", source = clone(source), layout = saved, auto_show = auto_show }
+  end
   local function request(kind, key, selected_view)
     c:event { type = "request", root = "/private/root", view = selected_view or "panel", request = { type = kind, key = key } }
   end
@@ -429,7 +431,7 @@ terminal.request("hide")
 check(terminal.locate(terminal_id) and terminal.locate("main"), "hiding the observer preserves the project terminal and conversation")
 terminal.c:gone("/private/root")
 check(terminal.locate(terminal_id), "retiring the conversation does not close its independent terminal")
-for _, provider in ipairs({"omp-cli", "codex", "agy"}) do
+for _, provider in ipairs({"omp-cli", "codex", "agy", "pi"}) do
   local generic = fixture(true)
   generic.source.provider = provider
   generic.source.ompExecutable, generic.source.sessionFile = nil, nil
@@ -465,6 +467,19 @@ for _, provider in ipairs({"omp-cli", "codex", "agy"}) do
   check(generic.locate("main") and generic.locate("unrelated") and generic.locate(state.project_terminal),
     provider .. " hide preserves the conversation and services")
 end
+
+local startup = fixture(false)
+startup.source.display.seq = 0
+startup.update(nil, false)
+check(startup.state().hidden and not startup.state().panel, "startup can leave an agent sidebar hidden")
+startup.update(nil, true)
+check(startup.state().hidden, "changing auto-show never reopens an existing conversation")
+startup.request("toggle")
+check(startup.state().panel and not startup.state().hidden, "manual toggle overrides startup preferences")
+startup.request("hide")
+startup.source.display.seq = 1
+startup.update(nil, false)
+check(startup.state().panel and not startup.state().hidden, "later native bridge requests bypass startup preferences")
 
 local toggle = fixture(false)
 toggle.update()

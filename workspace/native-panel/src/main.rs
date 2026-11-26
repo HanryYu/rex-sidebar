@@ -32,7 +32,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wait_timeout::ChildExt;
 
-const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task /snapshot/root [request|observer /command …]";
+const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task|settings /snapshot/root [request|observer /command …]";
 const SNAPSHOT_LIMIT: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
@@ -41,7 +41,7 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 enum Mode { Request, Observer }
 
 #[derive(Clone, Copy)]
-enum Kind { Panel, Diff, Task }
+enum Kind { Panel, Diff, Task, Settings }
 
 impl Kind {
     fn snapshot(self) -> &'static str {
@@ -49,6 +49,7 @@ impl Kind {
             Self::Panel => "view.json",
             Self::Diff => "preview.json",
             Self::Task => "task.json",
+            Self::Settings => "preferences.json",
         }
     }
 }
@@ -224,7 +225,10 @@ fn transport(mode: Mode, args: Vec<OsString>, events: Sender) -> io::Result<mpsc
     match mode {
         Mode::Request => { thread::spawn(move || {
             for (action, exit) in pending {
-                if events.send(Message::Request(run_request(&args, action), exit)).is_err() { break; }
+                // Drain pending writes before closing Settings; the close itself
+                // does not need a helper.
+                let result = if action["type"] == "close-settings" { Ok(()) } else { run_request(&args, action) };
+                if events.send(Message::Request(result, exit)).is_err() { break; }
             }
         }); }
         Mode::Observer => {
@@ -301,6 +305,7 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
             View::Diff(view)
         }
         Kind::Task => View::Task(detail::Detail::new()),
+        Kind::Settings => View::Panel(panel::Panel::settings()),
     };
     let mut snapshot = Snapshot { path: root.join(kind.snapshot()), version: None };
     let queued = Arc::new(AtomicBool::new(false));
@@ -344,7 +349,7 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
             }
             Message::Input(event) if !closing => {
                 if let Some(action) = view.event(event) {
-                    let exit = matches!(action["type"].as_str(), Some("hide" | "close-preview"));
+                    let exit = matches!(action["type"].as_str(), Some("hide" | "close-preview" | "close-settings"));
                     if let Some(actions) = &actions {
                         if action["type"].as_str() == Some("hide") && matches!(mode, Some(Mode::Observer)) { break; }
                         closing = exit;
@@ -361,7 +366,12 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
             Message::Input(_) => false,
             Message::Request(result, exit) => {
                 if exit { break; }
-                if let Err(error) = result { view.report(&error); true } else { false }
+                if let Err(error) = result {
+                    view.report(&error);
+                    true
+                } else if matches!(kind, Kind::Settings) {
+                    read_snapshot(&mut snapshot, &mut view, &mut last_error).0
+                } else { false }
             }
             Message::Observer(error) => {
                 if read_snapshot(&mut snapshot, &mut view, &mut last_error).1 { break; }
@@ -385,14 +395,15 @@ fn main() -> io::Result<()> {
         Some("panel") => Kind::Panel,
         Some("diff") => Kind::Diff,
         Some("task") => Kind::Task,
+        Some("settings") => Kind::Settings,
         _ => return Err(invalid()),
     };
     let root = args.next().map(PathBuf::from).filter(|path| path.is_absolute()).ok_or_else(invalid)?;
     let mode_arg = args.next();
     let mode = match mode_arg.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("request") => Some(Mode::Request),
-        Some("observer") => Some(Mode::Observer),
-        None if mode_arg.is_none() && !matches!(kind, Kind::Panel) => None,
+        Some("observer") if !matches!(kind, Kind::Settings) => Some(Mode::Observer),
+        None if mode_arg.is_none() && matches!(kind, Kind::Diff | Kind::Task) => None,
         _ => return Err(invalid()),
     };
     let helper_args: Vec<_> = args.collect();

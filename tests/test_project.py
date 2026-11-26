@@ -663,9 +663,22 @@ class ProjectTests(unittest.TestCase):
                 self.state.open_editor()
             run.assert_not_called()
         with mock.patch.object(project.shutil, "which", side_effect=lambda executable, **kwargs: "/tools/zed" if executable == "zed" else None), mock.patch.object(project.Path, "is_file", return_value=False), mock.patch.object(self.state, "_run") as run:
-            self.assertEqual(self.state.editor_info(), {"label": "Zed", "available": True})
+            self.assertEqual(self.state.editor_info(), {"id": "zed", "label": "Zed", "available": True})
             run.assert_not_called()
             self.state.open_editor()
+            run.assert_called_once_with(["/tools/zed", str(self.repo)])
+
+    def test_preferred_editor_is_used_without_falling_back(self):
+        def installed(executable, **kwargs):
+            return "/tools/" + executable if executable in ("cursor", "zed") else None
+
+        with mock.patch.object(project.shutil, "which", side_effect=installed), mock.patch.object(project.Path, "is_file", return_value=False), mock.patch.object(self.state, "_run") as run:
+            self.assertEqual(self.state.editor_info()["id"], "cursor")
+            self.assertEqual(self.state.editor_info("code"), {"id": "code", "label": "VS Code", "available": False})
+            with self.assertRaisesRegex(project.ProjectError, "VS Code is not installed"):
+                self.state.open_editor("code")
+            run.assert_not_called()
+            self.state.open_editor("zed")
             run.assert_called_once_with(["/tools/zed", str(self.repo)])
 
     def test_commit_includes_only_index_and_retains_hook_failures(self):

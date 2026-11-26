@@ -27,11 +27,16 @@ import uuid
 from project import PROJECT_EVENT_DELAY, PROJECT_REFRESH_INTERVAL, PathEvents, ProjectError, ProjectState
 
 FRAME_LIMIT = 1024 * 1024
-PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json", "curation-request.json"))
+PREFERENCES_NAME = "preferences.json"
+PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json", "curation-request.json", PREFERENCES_NAME))
 ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
 LEGACY_SOURCE_PARENT = Path("/private/tmp")
 ADOPTED_ROOTS_NAME = "adopted-roots.json"
+AGENTS = ("omp", "codex", "agy", "pi")
+EDITORS = ("auto", "cursor", "code", "zed")
+ENTRIES = ("editor", "terminal", "changes", "commit", "subagents", "scripts", "servers", "tasks")
+DEFAULT_PREFERENCES = {"v": 1, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
 
 
 def digest(value):
@@ -138,7 +143,7 @@ def validate_source(root, live=True):
     if digest(source["anchor"])[:10] != match[3]:
         raise ValueError("root anchor identity mismatch")
     provider = source.get("provider", "omp")
-    if provider not in ("omp", "omp-cli", "codex", "agy"):
+    if provider not in (*AGENTS, "omp-cli"):
         raise ValueError("unknown workspace provider")
     if provider != "omp" and (source.get("agents") != [] or source.get("capabilities")):
         raise ValueError("Only native OMP may publish subagents or capabilities")
@@ -294,6 +299,51 @@ def lock_file(state, name="watch.lock"):
     return open_private(state / name, os.O_RDWR | os.O_CREAT)
 
 
+def read_preferences(state):
+    try:
+        value = read_json(state / PREFERENCES_NAME)
+    except FileNotFoundError:
+        return DEFAULT_PREFERENCES
+    if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] != 1
+            or value["editor"] not in EDITORS
+            or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
+                   for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
+        raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
+    return value
+
+
+def settings(module, state, update=False):
+    state = state_directory(module, override=state)
+    lock = lock_file(state, "preferences.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        previous = read_preferences(state)
+        if update:
+            value = json.loads(sys.stdin.buffer.read(FRAME_LIMIT + 1))
+            if not isinstance(value, dict) or set(value) != {"type", "id"}:
+                raise ValueError("Invalid sidebar settings action")
+            kind, item = value["type"], value["id"]
+            if kind == "set-editor" and item in EDITORS:
+                current = dict(previous, editor=item)
+            elif ((kind == "toggle-auto" and item in AGENTS)
+                  or (kind == "toggle-entry" and item in ENTRIES)):
+                field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
+                chosen = set(previous[field]) ^ {item}
+                current = dict(previous, **{field: [key for key in choices if key in chosen]})
+            else:
+                raise ValueError("Unknown sidebar settings option")
+            if current != previous:
+                atomic_json(state, PREFERENCES_NAME, current)
+            return 0
+        if previous is DEFAULT_PREFERENCES:
+            atomic_json(state, PREFERENCES_NAME, previous)
+    finally:
+        os.close(lock)
+    renderer = str(Path(module).resolve() / "tui-entry")
+    os.execv(renderer, [renderer, "settings", str(state), "request", sys.executable, "-B",
+                       str(Path(__file__).resolve()), "settings", "--module", module, "--state-dir", str(state), "--update"])
+
+
 def locked(state):
     fd = lock_file(state)
     try:
@@ -366,6 +416,7 @@ class ProjectSlot:
         self.retired = False
         self.task = None
         self.task_at = 0
+        self.preferences = DEFAULT_PREFERENCES
 
     def enqueue(self, kind, request=None):
         if kind in ("refresh", "task-tail") and (self.kind == kind or any(item[0] == kind for item in self.pending)):
@@ -385,7 +436,10 @@ class ProjectSlot:
             return None
         project = self.project
         if kind == "refresh":
-            return project.refresh()
+            prefs = self.preferences
+            snapshot = project.refresh(prefs["editor"])
+            snapshot["entries"] = prefs["entries"]
+            return snapshot
         if kind == "diff":
             return project.diff()
         if kind == "commit":
@@ -415,7 +469,13 @@ class ProjectSlot:
                 self.task = None
             return None
         if kind == "open-editor":
-            return project.open_editor()
+            # Use the editor shown by this panel, not a newer choice that has
+            # not made it to the panel yet. Never fall back after an explicit choice.
+            editor = self.snapshot.get("editor") or {}
+            preference = editor.get("id") or self.preferences["editor"]
+            if request.get("id") is not None and request["id"] != preference:
+                raise ProjectError("The default editor changed. Select it again.")
+            return project.open_editor(preference)
         if kind == "open-url":
             server = next((row for row in self.snapshot.get("servers", []) if row.get("id") == request.get("id")), None)
             if not server:
@@ -439,6 +499,8 @@ class Watcher:
         self.module = Path(module).resolve()
         self.scan_dir = Path(scan_dir or os.environ.get("REX_WORKSPACE_SCAN_DIR") or self.module.parent / "sources").resolve()
         self.state = state_directory(self.module, override=state_dir)
+        self.preferences = DEFAULT_PREFERENCES
+        self.preferences_stamp = None
         self.selector = selectors.DefaultSelector()
         self.events = PathEvents()
         self.pending_sources = set()
@@ -515,9 +577,32 @@ class Watcher:
             self.retired.append(slot)
             entry["project"] = None
 
+    def refresh_preferences(self):
+        try:
+            info = (self.state / PREFERENCES_NAME).lstat()
+            stamp = (info.st_ino, info.st_mtime_ns, info.st_size, info.st_mode)
+        except FileNotFoundError:
+            stamp = ()
+        if self.preferences_stamp == stamp:
+            return
+        self.preferences_stamp = stamp
+        try:
+            value = read_preferences(self.state)
+        except (OSError, ValueError, RecursionError) as error:
+            print(text(error), file=sys.stderr, flush=True)
+            return  # Preserve the last valid preferences if the file is edited by hand.
+        if value == self.preferences:
+            return
+        self.preferences = value
+        for entry in self.roots.values():
+            if slot := entry["project"]:
+                slot.preferences = value
+                slot.refresh_soon()
+
     def sync_events(self):
         paths = {self.scan_dir} | self.pending_sources | self.adopted_roots
         paths.update(root / "root.json" for root in self.adopted_roots)
+        paths.add(self.state / PREFERENCES_NAME if (self.state / PREFERENCES_NAME).exists() else self.state)
         for entry in self.roots.values():
             if not entry["active"]:
                 continue
@@ -531,6 +616,8 @@ class Watcher:
         changed = self.events.drain()
         if not changed:
             return
+        if self.state in changed or self.state / PREFERENCES_NAME in changed:
+            self.refresh_preferences()
         source_paths = {path.parent for path in changed
                         if path.name == "root.json"
                         and (path.parent.parent == self.scan_dir or path.parent in self.adopted_roots)}
@@ -547,6 +634,7 @@ class Watcher:
         self.sync_events()  # Rearm files replaced by atomic rename.
 
     def scan(self, targets=None):
+        self.refresh_preferences()
         found = set()
         if targets is None:
             self.pending_sources.clear()
@@ -608,7 +696,9 @@ class Watcher:
                     if source != entry["source"] or not entry["active"]:
                         entry["source"] = source
                         entry["active"] = True
-                        self.emit({"type": "source", "root": key, "source": source, "layout": layout})
+                        provider = source.get("provider", "omp")
+                        self.emit({"type": "source", "root": key, "source": source, "layout": layout,
+                                   "auto_show": ("omp" if provider == "omp-cli" else provider) in self.preferences["autoShow"]})
                 except FileNotFoundError:
                     if path.is_dir() and alive(int(ROOT_PATTERN.fullmatch(path.name)[2])):
                         self.pending_sources.add(path)
@@ -649,8 +739,8 @@ class Watcher:
             return
         if self.shutdown_at is not None and kind not in ("publish", "forget"):
             raise ValueError("watcher is shutting down")
-        if kind == "publish" and command.get("name") == "root.json":
-            raise ValueError("source snapshots belong to the conversation")
+        if kind == "publish" and command.get("name") in ("root.json", PREFERENCES_NAME):
+            raise ValueError("this snapshot is not owned by the controller")
         entry = self.root_entry(command.get("root"), active=kind not in ("publish", "forget", "suspend"))
         root = str(entry["root"])
         if kind == "publish":
@@ -668,6 +758,7 @@ class Watcher:
             if entry["project"] is None:
                 self.generation += 1
                 entry["project"] = ProjectSlot(entry["source"], entry["root"], self.generation)
+                entry["project"].preferences = self.preferences
             slot = entry["project"]
             if not slot.visible:
                 slot.project.invalidate_git()
@@ -1018,8 +1109,12 @@ def main(argv=None):
     command.add_argument("--state-dir")
     command.add_argument("--session")
     command.add_argument("--anchor")
-    command.add_argument("--provider", choices=("omp", "omp-cli", "codex", "agy"))
+    command.add_argument("--provider", choices=(*AGENTS, "omp-cli"))
     command.add_argument("--view", choices=("panel", "detail", "preview"), required=True)
+    command = commands.add_parser("settings", help="Open Rex Sidebar settings")
+    command.add_argument("--module", default=str(Path(__file__).resolve().parent))
+    command.add_argument("--state-dir")
+    command.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
     command = commands.add_parser("scripts", help="Inspect candidates or replace curated commands without executing them")
     command.add_argument("--cwd", required=True)
     script_commands = command.add_subparsers(dest="script_action", required=True)
@@ -1037,6 +1132,8 @@ def main(argv=None):
             return stop(args.module, args.state_dir)
         if args.command == "adopt":
             return adopt(args.module, args.state_dir, args.scan_dir, args.roots)
+        if args.command == "settings":
+            return settings(args.module, args.state_dir, args.update)
         if args.command == "scripts":
             cwd = Path(args.cwd).expanduser().resolve(strict=True)
             if not cwd.is_dir():

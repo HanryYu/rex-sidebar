@@ -1032,33 +1032,39 @@ class ProjectState:
         task["_tail"] = (stamp, snapshot["text"], offset)
         return snapshot
 
-    def _editor(self):
-        for label, executable, bundle, binary in (
-                ("Cursor", "cursor", "Cursor.app", "Cursor"),
-                ("VS Code", "code", "Visual Studio Code.app", "Electron"),
-                ("Zed", "zed", "Zed.app", "zed")):
+    def _editor(self, preferred="auto"):
+        for key, label, executable, bundle, binary in (
+                ("cursor", "Cursor", "cursor", "Cursor.app", "Cursor"),
+                ("code", "VS Code", "code", "Visual Studio Code.app", "Electron"),
+                ("zed", "Zed", "zed", "Zed.app", "zed")):
+            if preferred not in ("auto", key):
+                continue
             command = shutil.which(executable, path=self._env.get("PATH", ""))
             if command:
-                return label, [command, self.cwd]
+                return key, label, [command, self.cwd]
             for directory in (Path("/Applications"), Path.home() / "Applications"):
                 app = directory / bundle
                 if (app / "Contents" / "MacOS" / binary).is_file() and os.access("/usr/bin/open", os.X_OK):
-                    return label, ["/usr/bin/open", "-a", str(app), self.cwd]
+                    return key, label, ["/usr/bin/open", "-a", str(app), self.cwd]
+            if preferred == key:
+                return key, label, None
         return None
 
-    def editor_info(self):
-        editor = self._editor()
-        return {"label": editor[0], "available": True} if editor else None
+    def editor_info(self, preferred="auto"):
+        editor = self._editor(preferred)
+        return {"id": editor[0], "label": editor[1], "available": editor[2] is not None} if editor else None
 
-    def open_editor(self):
+    def open_editor(self, preferred="auto"):
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
-            editor = self._editor()
+            editor = self._editor(preferred)
             if editor is None:
-                raise ProjectError("未检测到 Cursor、VS Code 或 Zed")
-            self._run(editor[1])
-            return "已打开 " + editor[0]
+                raise ProjectError("No supported editor found.")
+            if editor[2] is None:
+                raise ProjectError(editor[1] + " is not installed on this host.")
+            self._run(editor[2])
+            return "已打开 " + editor[1]
 
     def commit(self, message):
         if not isinstance(message, str) or not message.strip() or "\0" in message or len(message) > 65536:
@@ -1313,7 +1319,7 @@ class ProjectState:
             cache.checked_at, cache.expires_at = now, time.monotonic() + 1
             return cache.value
 
-    def refresh(self):
+    def refresh(self, preferred_editor="auto"):
         snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.cwd),
                     "git": False, "branch": "", "head": "",
                     "changes": {"added": 0, "removed": 0, "files": 0, "staged": 0,
@@ -1334,7 +1340,7 @@ class ProjectState:
         errors.extend(commands["errors"])
         snapshot["scripts"] = commands["scripts"]
         snapshot["scriptProject"] = commands["project"]
-        snapshot["editor"] = self.editor_info()
+        snapshot["editor"] = self.editor_info(preferred_editor)
         try:
             snapshot["servers"], server_errors = self._servers()
             errors.extend(server_errors)

@@ -146,6 +146,7 @@ struct Press {
 
 /// UI-only state. The observer remains the sole owner of processes and workspace state.
 pub struct Panel {
+    settings: bool,
     snapshot: Value,
     rows: Vec<Item>,
     dirty: bool,
@@ -171,11 +172,15 @@ pub struct Panel {
 
 impl Panel {
     pub fn new() -> Self {
-        Self { snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
+        Self { settings: false, snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
             pending_script: None, collapsed: HashSet::new(), keyboard: false, focus: None,
             press: None, curation_pending: false, curation_before: None }
+    }
+
+    pub fn settings() -> Self {
+        Self { settings: true, keyboard: true, ..Self::new() }
     }
 
     pub fn receive(&mut self, snapshot: Value) {
@@ -209,10 +214,39 @@ impl Panel {
         }
     }
 
+    fn settings_rows(&self) -> Vec<Item> {
+        let mut rows = Rows::default();
+        rows.plain("▌ Sidebar settings", Role::Project, "settings");
+        for (section, heading, action, choices) in [
+            ("autoShow", "Show automatically", "toggle-auto",
+                &[("omp", "oh-my-pi"), ("codex", "Codex"), ("agy", "Antigravity"), ("pi", "Pi")][..]),
+            ("editor", "Default editor", "set-editor",
+                &[("auto", "Automatic"), ("cursor", "Cursor"), ("code", "VS Code"), ("zed", "Zed")][..]),
+            ("entries", "Sidebar entries", "toggle-entry",
+                &[("editor", "Open in editor"), ("terminal", "Terminal"), ("changes", "Changes"),
+                  ("commit", "Commit staged"), ("subagents", "Subagents"), ("scripts", "Scripts"),
+                  ("servers", "Servers"), ("tasks", "Running tasks")][..]),
+        ] {
+            rows.plain("", Role::Text, format!("gap:{section}"));
+            rows.plain(heading, Role::Heading, section);
+            let value = &self.snapshot[section];
+            for &(id, label) in choices {
+                let checked = value.as_array().map_or_else(|| value == id, |values| values.iter().any(|v| v == id));
+                let marker = if section == "editor" { if checked { "●" } else { "○" } }
+                    else if checked { "☑" } else { "☐" };
+                rows.add(format!("{marker} {label}"), Role::Text, format!("{section}:{id}"),
+                    Some(Action::id(action, id)), None);
+            }
+        }
+        rows.0
+    }
+
     fn project_rows(&self) -> Vec<Item> {
+        if self.settings { return self.settings_rows(); }
         let s = &self.snapshot;
         let project = property(s, "project");
         let main = property(s, "main");
+        let show = |id| project["entries"].as_array().map_or(true, |entries| entries.iter().any(|entry| entry == id));
         let mut rows = Rows::default();
         if self.input_kind == Some(InputKind::RunScript) {
             if let Some(pending) = &self.pending_script {
@@ -250,11 +284,18 @@ impl Panel {
             rows.plain(format!("  ⎇ {}", field(project, "branch", &field(project, "head", "No commits", 256), 256)), Role::Muted, "branch");
         }
         let editor = property(project, "editor");
-        if editor["available"] == true {
-            rows.add(format!("Open in {}", field(editor, "label", "editor", 256)), Role::Accent, "editor", Some(Action::new("open-editor")), None);
+        if show("editor") {
+            if editor["available"] == true {
+                let action = editor["id"].as_str().map_or_else(|| Action::new("open-editor"), |id| Action::id("open-editor", id));
+                rows.add(format!("Open in {}", field(editor, "label", "editor", 256)), Role::Accent, "editor", Some(action), None);
+            } else if editor["available"] == false {
+                rows.plain(format!("  {} unavailable", field(editor, "label", "Editor", 256)), Role::Muted, "editor");
+            }
         }
-        rows.add("Terminal", Role::Accent, "terminal", Some(Action::new("open-terminal")), None);
-        if git {
+        if show("terminal") {
+            rows.add("Terminal", Role::Accent, "terminal", Some(Action::new("open-terminal")), None);
+        }
+        if git && (show("changes") || show("commit")) {
             rows.plain(format!("  {}", "─".repeat(self.width.saturating_sub(2))), Role::Muted, "gap:git");
             let changes = property(project, "changes");
             let files = match property(changes, "files") {
@@ -267,11 +308,15 @@ impl Panel {
             let mut detail = format!("+{} -{}", scalar(property(changes, "added")), scalar(property(changes, "removed")));
             if truthy(property(changes, "incomplete")) { summary = "Changes".to_owned(); detail = "incomplete".to_owned(); }
             else if changes["headExists"] == false { summary = "Changes · empty tree".to_owned(); }
-            rows.add(summary, Role::Text, "changes", Some(Action::new("diff")), Some(detail));
-            rows.add("Commit staged", Role::Accent, "commit", Some(Action::new("commit")), changes.get("staged").map(scalar));
+            if show("changes") {
+                rows.add(summary, Role::Text, "changes", Some(Action::new("diff")), Some(detail));
+            }
+            if show("commit") {
+                rows.add("Commit staged", Role::Accent, "commit", Some(Action::new("commit")), changes.get("staged").map(scalar));
+            }
         }
         let agent_count = records(property(s, "agents")).filter(|a| a["key"].is_string()).count();
-        if agent_count > 0 && rows.group("agents", "Subagents", Some(agent_count), &self.collapsed) {
+        if show("subagents") && agent_count > 0 && rows.group("agents", "Subagents", Some(agent_count), &self.collapsed) {
             for agent in records(property(s, "agents")) {
                 let Some(key) = agent["key"].as_str() else { continue; };
                 let status = field(agent, "status", "unknown", 64);
@@ -295,7 +340,7 @@ impl Panel {
         let task_ids: HashSet<&str> = tasks.iter().filter_map(|t| t["id"].as_str()).collect();
         let is_script = |v: &&Value| v["id"].as_str().is_some_and(|id| !task_ids.contains(id));
         let script_count = records(property(project, "scripts")).filter(is_script).count();
-        if rows.group("scripts", "Scripts", (script_count > 0).then_some(script_count), &self.collapsed) {
+        if show("scripts") && rows.group("scripts", "Scripts", (script_count > 0).then_some(script_count), &self.collapsed) {
             for entry in records(property(project, "scripts")).filter(is_script) {
                 let id = entry["id"].as_str().unwrap();
                 rows.add(format!("Run {}", field(entry, "label", id, 256)), if entry["state"] == "failed" { Role::Error } else { Role::Text }, format!("script:{id}"), Some(Action::id("run-script", id)), truthy(property(entry, "state")).then(|| field(entry, "state", "", 256)));
@@ -305,7 +350,7 @@ impl Panel {
                 rows.plain("Selecting scripts…", Role::Muted, "curate-scripts");
             } else if s["capabilities"]["scriptCuration"] == true {
                 rows.add("Add script", Role::Accent, "curate-scripts", Some(Action::new("curate-scripts")), None);
-            } else if s["provider"] != "codex" {
+            } else if s["provider"].is_null() || s["provider"] == "omp" || s["provider"] == "omp-cli" {
                 rows.wrapped("Start a new OMP session to add scripts", self.width, Role::Muted, "curate-scripts");
             }
             if curation["phase"] == "error" {
@@ -315,14 +360,16 @@ impl Panel {
             }
         }
         let server_count = records(property(project, "servers")).filter(|s| s["id"].is_string()).count();
-        if server_count > 0 && rows.group("servers", "Servers", Some(server_count), &self.collapsed) {
+        if show("servers") && server_count > 0 && rows.group("servers", "Servers", Some(server_count), &self.collapsed) {
             for server in records(property(project, "servers")) {
                 let Some(id) = server["id"].as_str() else { continue; };
                 rows.add(field(server, "label", &field(server, "url", id, 256), 256), Role::Accent, format!("server:{id}"), Some(Action::id("open-url", id)), truthy(property(server, "port")).then(|| format!(":{}", scalar(property(server, "port")))));
             }
         }
-        if let Some(diagnostics) = s["diagnostics"].as_array().filter(|d| !d.is_empty()) {
-            rows.add("Unlinked agents", Role::Error, "diagnostics", Some(Action::new("diagnostics")), Some(diagnostics.len().to_string()));
+        if show("subagents") {
+            if let Some(diagnostics) = s["diagnostics"].as_array().filter(|d| !d.is_empty()) {
+                rows.add("Unlinked agents", Role::Error, "diagnostics", Some(Action::new("diagnostics")), Some(diagnostics.len().to_string()));
+            }
         }
         if let Some(error) = project["error"].as_str().filter(|e| !e.is_empty()) {
             rows.plain("", Role::Text, "gap:error");
@@ -330,7 +377,7 @@ impl Panel {
                 rows.plain(format!("  {line}"), Role::Error, format!("error:{i}"));
             }
         }
-        if !tasks.is_empty() {
+        if show("tasks") && !tasks.is_empty() {
             let gap = self.available.saturating_sub(rows.0.len() + tasks.len() + 1).max(1);
             for i in 0..gap { rows.plain("", Role::Text, format!("gap:running:{i}")); }
             rows.plain(format!("Running · {}", tasks.len()), Role::Heading, "running");
@@ -437,6 +484,7 @@ impl Panel {
     fn footer(&self) -> String {
         if !self.notice.is_empty() { return self.notice.clone(); }
         if self.input_kind.is_some() { return String::new(); }
+        if self.settings { return "↑↓ Move   ↵ Change   Esc Close".into(); }
         let script = self.focus.as_ref().filter(|a| a.kind == "run-script")
             .and_then(|a| a.id.as_deref()).and_then(|id| script(&self.snapshot, id));
         let main = property(&self.snapshot, "main");
@@ -548,12 +596,16 @@ impl Panel {
         self.dirty = true;
     }
 
+    fn close_action(&self) -> Option<Value> {
+        Some(Action::new(if self.settings { "close-settings" } else { "hide" }).json())
+    }
+
     fn key(&mut self, event: KeyEvent) -> Option<Value> {
         if event.kind == KeyEventKind::Release { return None; }
         let ctrl = event.modifiers.contains(KeyModifiers::CONTROL);
         let foreign = event.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META);
         self.press = None;
-        if ctrl && matches!(event.code, KeyCode::Char('c' | 'd')) { return Some(Action::new("hide").json()); }
+        if ctrl && matches!(event.code, KeyCode::Char('c' | 'd')) { return self.close_action(); }
         if event.kind == KeyEventKind::Repeat && matches!(event.code, KeyCode::Enter) { return None; }
         if let Some(kind) = self.input_kind {
             match event.code {
@@ -579,7 +631,8 @@ impl Panel {
         if ctrl || foreign { return None; }
         self.keyboard = true;
         match event.code {
-            KeyCode::Char('q') => return Some(Action::new("hide").json()),
+            KeyCode::Char('q') => return self.close_action(),
+            KeyCode::Esc if self.settings => return self.close_action(),
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_focus(-1),
             KeyCode::Tab if event.modifiers.contains(KeyModifiers::SHIFT) => self.move_focus(-1),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_focus(1),
