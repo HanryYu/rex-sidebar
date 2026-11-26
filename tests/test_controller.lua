@@ -1,0 +1,425 @@
+-- Observable workspace transitions; no server calls or model requests.
+local path = debug.getinfo(1, "S").source:gsub("^@", "")
+local base = path:match("^(.*)/test/rex%-workspace/[^/]+$") or "."
+local Controller = dofile(base .. "/packages/coding-agent/rex-workspace/lua/controller.lua")
+local encode = rex.json.encode
+local checks = 0
+local function check(value, message)
+  assert(value, message)
+  checks = checks + 1
+end
+local function block(id) return { block_id = id } end
+local function clone(value)
+  if type(value) ~= "table" then return value end
+  local out = {}; for k, v in pairs(value) do out[k] = clone(v) end; return out
+end
+local function has(node, id)
+  return node and ((node.block_id == id) or
+    (node.split and (has(node.split.before, id) or has(node.split.after, id))))
+end
+local function remove(node, id)
+  if not node then return nil end
+  if node.block_id then return node.block_id ~= id and node or nil end
+  local s = node.split
+  s.before, s.after = remove(s.before, id), remove(s.after, id)
+  if not s.before then return s.after end
+  if not s.after then return s.before end
+  return node
+end
+local function insert(node, id, fresh, args)
+  if node.block_id then
+    if node.block_id ~= id then return node end
+    return { split = { direction = args.direction, ratio = args.ratio,
+      before = args.side == "before" and fresh or node,
+      after = args.side == "before" and node or fresh } }
+  end
+  node.split.before = insert(node.split.before, id, fresh, args)
+  node.split.after = insert(node.split.after, id, fresh, args)
+  return node
+end
+local function fixture(with_neighbor)
+  local serial = 0
+  local view = { active_window_id = "work", windows = {
+    { window_id = "work", label = "Window 12345678", focused_block_id = "main", layers = {
+      { layer_id = "tiled", blocks = { { block_id = "main", owner = "app-owner" } },
+        layout = with_neighbor and { split = {
+        direction = "horizontal", ratio = 0.5, before = block("main"), after = block("unrelated") } } or block("main") }
+    } }
+  } }
+  local function next_id() serial = serial + 1; return "observer-" .. serial end
+  local client = { window_id = "work", switches = 0 }
+  local function locate(id)
+    for _, w in ipairs(view.windows) do for _, l in ipairs(w.layers) do
+      if has(l.layout, id) then return w, l end
+    end end
+  end
+  local api = { json = { encode = encode }, layout = { block = function(args) return { block = args } end },
+    log = function() end, block = {} }
+  local process_pid = 101
+  api.block.call = function() return { foreground = { pid = process_pid } } end
+  api.call = function(method, args)
+    if method == "session.attach" or method == "session.disown_block" then return {} end
+    if method == "session.view" then return clone(view) end
+    if method == "session.set_window_label" then
+      for _, w in ipairs(view.windows) do
+        if w.window_id == args.window_id then w.label = args.label:match("^%s*(.-)%s*$"); return {} end
+      end
+      error("missing label target")
+    end
+    if method == "client.inspect" then
+      return { client = { info = { kind = args.client_id == "app-owner" and "app" or "cli" } } }
+    end
+    if method == "client.perform" then
+      assert(args.client_id == "app-owner", "only the source pane's app may be switched")
+      client.switches = client.switches + 1
+      if client.refused then return nil, "Remote Control is disabled" end
+      client.window_id = args.args.window_id
+      return { performed_by = args.client_id }
+    end
+    if method == "session.resize_pane" then
+      local w, layer = locate(args.before_block_id)
+      local other, other_layer = locate(args.after_block_id)
+      assert(w and w == other and layer == other_layer, "resize cannot cross windows or layers")
+      local function resize(node)
+        local split = node and node.split
+        if not split then return false end
+        if split.direction == args.direction and has(split.before, args.before_block_id) and has(split.after, args.after_block_id) then
+          split.ratio = args.ratio
+          return true
+        end
+        return resize(split.before) or resize(split.after)
+      end
+      assert(resize(layer.layout), "missing border")
+      return {}
+    end
+    if method == "session.new_split" then
+      local w, l = locate(args.anchor_id); assert(w, "missing anchor")
+      local id = next_id(); l.layout = insert(l.layout, args.anchor_id, block(id), args)
+      if args.focus then view.active_window_id, w.focused_block_id = w.window_id, id end
+      return { block_ids = { id } }
+    end
+    if method == "session.new_window" then
+      local id = next_id()
+      local w = { window_id = "window-" .. id, label = args.window_label, focused_block_id = id,
+        layers = { { layer_id = "tiled-" .. id, layout = block(id) } } }
+      view.windows[#view.windows + 1] = w
+      if args.focus then view.active_window_id = w.window_id end
+      return { window_id = w.window_id, block_ids = { id } }
+    end
+    if method == "session.move_block" then
+      local _, previous = locate(args.block_id); assert(previous)
+      previous.layout = remove(previous.layout, args.block_id)
+      local _, target = locate(args.anchor_block_id); assert(target)
+      target.layout = insert(target.layout, args.anchor_block_id, block(args.block_id), args)
+      return {}
+    end
+    if method == "block.close" then
+      local _, l = locate(args.block_id)
+      if l then l.layout = remove(l.layout, args.block_id) end
+      return {}
+    end
+    if method == "session.focus_block" then
+      local w = locate(args.block_id); assert(w)
+      w.focused_block_id, view.active_window_id = args.block_id, w.window_id
+      return {}
+    end
+    if method == "session.new_layer" then
+      local target
+      for _, w in ipairs(view.windows) do if w.window_id == args.window_id then target = w end end
+      assert(target)
+      local id = next_id(); local layer_id = "float-" .. id
+      target.layers[#target.layers + 1] = { layer_id = layer_id, layout = block(id) }
+      if args.focus then target.focused_block_id, view.active_window_id = id, target.window_id end
+      return { block_ids = { id }, layer_id = layer_id }
+    end
+    if method == "session.close_layer" then
+      for _, w in ipairs(view.windows) do for i = #w.layers, 1, -1 do
+        if w.layers[i].layer_id == args.layer_id then table.remove(w.layers, i) end
+      end end
+      return {}
+    end
+    error("unexpected API " .. method)
+  end
+  local messages = {}
+  local c = Controller.new(api, function(event) messages[#messages + 1] = clone(event) end, "/module", 202)
+  local source = { v = 3, pid = 101, session = "session", anchor = "main", sessionId = "chat",
+    taskId = "task-1", sessionFile = "/sessions/main.jsonl", ompExecutable = "/bin/omp",
+    main = { state = "working", cwd = "/project" }, closed = false,
+    display = { action = "show", seq = 1, width = 25 }, agents = {
+      { key = "A:1", id = "A", generation = 1, status = "working" },
+      { key = "B:1", id = "B", generation = 1, status = "working" } } }
+  local function update(saved) c:event { type = "source", root = "/private/root", source = clone(source), layout = saved } end
+  local function request(kind, key, selected_view)
+    c:event { type = "request", root = "/private/root", view = selected_view or "panel", request = { type = kind, key = key } }
+  end
+  return { c = c, source = source, update = update, request = request, view = view, client = client,
+    locate = locate, api = api, messages = messages, wrong_pid = function() process_pid = 999 end,
+    state = function() return c.roots["/private/root"] end }
+end
+
+local f = fixture(false)
+f.update()
+local s = f.state()
+check(s.panel ~= nil and not s.hidden, "show opens the panel")
+check(f.view.windows[1].layers[1].layout.split.ratio == 0.75, "conversation keeps its proportional width")
+check(f.view.windows[1].focused_block_id == "main", "opening observer preserves focus")
+local panel = s.panel
+check(f.view.windows[1].label == "project", "a reused terminal tab gets a project label")
+f.source.main.title = "Fix workspace selection"
+f.update()
+check(f.view.windows[1].label == "Fix workspace selection", "native session title replaces the project fallback")
+f.view.windows[1].label = "My workspace"
+f.source.main.title = "A later native title"
+f.update()
+check(f.view.windows[1].label == "My workspace", "manual tab names survive later automatic title updates")
+f.update()
+check(s.panel == panel, "duplicate snapshots do not create another panel")
+f.request("select", "A:1")
+local detail = s.detail
+local native_command = f.c:layout("detail", s, "Detail").block.options.command
+check(native_command[1] == s.source.ompExecutable and native_command[2] == "rex-view",
+  "details launch the source runtime's native readonly command, not a separate viewer")
+f.request("select", "B:1")
+check(s.detail == detail and s.selected == "B:1", "switches content in the same detail pane")
+f.source.agents[2].status = "parked"
+f.update()
+check(s.detail == detail, "parking does not destroy a view")
+f.source.agents[2].status = "done"
+f.update()
+check(s.detail == detail, "completion does not destroy a view")
+f.source.agents[2] = { key = "B:2", id = "B", generation = 2, status = "working" }
+f.update()
+check(s.detail == nil and s.selected == nil and not f.locate(detail), "replacement generation removes old selected identity")
+f.request("select", "B:1")
+check(s.detail == nil, "stale selection does not open a pane")
+f.request("select", "B:2", "detail")
+check(s.detail == nil, "detail view cannot select or issue project actions")
+f.request("select", "B:2")
+check(s.detail ~= nil, "current generation remains selectable")
+f.api.call("block.close", { block_id = panel })
+f.c:block_closed("session", panel)
+check(s.hidden and not s.detail, "manual panel close closes only its own detail")
+f.update()
+check(not s.panel, "ordinary state updates respect manual dismissal")
+f.source.display.seq = 2
+f.update()
+check(s.panel ~= nil and s.panel ~= panel, "new show request can reopen dismissed workspace")
+f.request("select", "A:1")
+f.source.taskId = "task-2"
+f.update()
+check(not s.detail and not s.selected, "new task closes the previous selection even if a registry key survives")
+f.request("select", "A:1")
+f.source.sessionId = "another-chat"
+f.source.agents = {}
+f.update()
+check(not s.detail and not s.selected, "chat cutover drops previous selected history")
+
+local neighbors = fixture(true)
+neighbors.update()
+local ns = neighbors.state()
+local main_window = neighbors.locate("main")
+local other_window = neighbors.locate("unrelated")
+check(main_window.window_id ~= other_window.window_id, "moves only own conversation into a workspace tab")
+check(other_window.window_id == "work", "unrelated pane remains in its original tab")
+check(neighbors.view.active_window_id == main_window.window_id and main_window.focused_block_id == "main",
+  "the moved conversation, not the observer, has server focus")
+check(neighbors.client.window_id == main_window.window_id, "the source app selects the new workspace tab")
+neighbors.client.window_id = "another-tab"
+neighbors.source.main.title = "Updated session title"
+neighbors.update()
+check(main_window.label == "Updated session title" and neighbors.client.window_id == "another-tab"
+  and neighbors.client.switches == 1, "title and progress updates never pull the client back")
+neighbors.c:shutdown()
+check(neighbors.locate("unrelated") ~= nil and neighbors.locate("main") ~= nil, "shutdown never closes main or unrelated programs")
+
+local background = fixture(true)
+background.view.active_window_id = "another-server-window"
+background.update()
+check(background.client.window_id == background.state().window,
+  "another server-active window cannot leave the source app on the old tab")
+background.c:shutdown()
+
+local refused = fixture(true)
+refused.client.refused = true
+refused.update()
+check(refused.state().panel and refused.locate("main") and refused.state().notice_error
+  and refused.client.window_id == "work", "denied client control is reported without destroying the workspace")
+refused.c:shutdown()
+
+local trimmed = fixture(false)
+trimmed.source.main.title = string.rep("abcdefg ", 9)
+trimmed.update()
+trimmed.source.main.title = "A newer native title"
+trimmed.update()
+check(trimmed.view.windows[1].label == "A newer native title",
+  "server whitespace trimming is not mistaken for a manual rename")
+trimmed.c:shutdown()
+
+local manual_restart = fixture(false)
+manual_restart.update()
+manual_restart.view.windows[1].label = "Pinned workspace"
+manual_restart.source.main.title = "First native title"
+manual_restart.update()
+manual_restart.c:shutdown()
+local manual_saved
+for _, message in ipairs(manual_restart.messages) do
+  if message.type == "publish" and message.name == "workspace.json" then manual_saved = message.data end
+end
+local manual_recovery = Controller.new(manual_restart.api, function() end, "/module", 505)
+manual_restart.source.main.title = "Title after watcher restart"
+manual_recovery:event { type = "source", root = "/private/root",
+  source = clone(manual_restart.source), layout = manual_saved }
+check(manual_restart.view.windows[1].label == "Pinned workspace",
+  "an orderly watcher restart retains the user's tab name when recreating its panel")
+manual_recovery:shutdown()
+
+local denied = fixture(false)
+denied.wrong_pid(); denied.update()
+check(not denied.state().panel, "mismatched process identity cannot alter layout")
+
+local restore = fixture(false)
+restore.update(); restore.request("select", "A:1")
+local before = restore.state()
+local saved = { v = 2, controller = "lua", renderer = "ratatui", ompPid = 101, session = "session", anchor = "main",
+  sessionId = "chat", panel = before.panel, detail = before.detail, selected = "A:1", requestSeq = 1, hidden = false }
+saved.taskId = restore.source.taskId
+local recovered = Controller.new(restore.api, function() end, "/module", 303)
+recovered:event { type = "source", root = "/private/root", source = clone(restore.source), layout = saved }
+local after = recovered.roots["/private/root"]
+check(after.panel == saved.panel and after.detail == saved.detail and after.selected == "A:1", "watcher restart adopts exact live pane associations")
+restore.c:event { type = "response", root = "/private/root", event = { type = "diff", text = "+one" } }
+local preview = before.preview
+restore.c:event { type = "response", root = "/private/root", event = { type = "diff", text = "+two" } }
+check(before.preview == preview, "subsequent previews reuse one floating pane")
+restore.request("close-preview", nil, "preview")
+check(not before.preview and restore.view.windows[1].focused_block_id == before.panel, "closing preview returns focus to its panel")
+local orphan = fixture(false)
+orphan.update(); orphan.request("select", "A:1")
+local osaved = { v = 2, controller = "lua", ompPid = 101, session = "session", anchor = "main",
+  sessionId = "chat", panel = orphan.state().panel, detail = orphan.state().detail,
+  selected = "A:1", requestSeq = 1, hidden = false }
+orphan.api.call("block.close", { block_id = osaved.panel })
+local recovery = Controller.new(orphan.api, function() end, "/module", 404)
+recovery:event { type = "source", root = "/private/root", source = clone(orphan.source), layout = osaved }
+check(not orphan.locate(osaved.detail) and orphan.locate("main"), "restart retires orphaned details without touching the conversation")
+local legacy = fixture(false)
+legacy.update(); legacy.request("select", "A:1")
+local previous = legacy.state()
+local previous_panel, previous_detail = previous.panel, previous.detail
+local migrated = Controller.new(legacy.api, function() end, "/module", 406)
+migrated:event { type = "source", root = "/private/root", source = clone(legacy.source), layout = {
+  v = 2, controller = "lua", ompPid = 101, session = "session", anchor = "main",
+  sessionId = "chat", panel = previous_panel, detail = previous_detail, requestSeq = 1, hidden = false } }
+migrated:tick(10)
+local new_panel = migrated.roots["/private/root"].panel
+check(new_panel and new_panel ~= previous_panel and not legacy.locate(previous_detail) and legacy.locate("main"),
+  "OpenTUI replaces only the validated legacy workspace panes")
+local handoff = fixture(false)
+handoff.source.display.width = 20
+handoff.update()
+local handoff_state = handoff.state()
+local handoff_layer = handoff.view.windows[1].layers[1]
+handoff.c:layout_changed("session")
+handoff_layer.blocks[#handoff_layer.blocks + 1] = { block_id = handoff_state.panel, owner = "app-owner" }
+handoff.c:layout_changed("session")
+-- The GUI restores its cached even split after taking the terminal, later
+-- than the initial server-side ratio assignment.
+handoff_layer.layout.split.ratio = 0.5
+handoff.c:layout_changed("session")
+handoff.c:tick(0); handoff.c:tick(1)
+check(handoff_layer.layout.split.ratio == 0.8,
+  "client mount cannot leave a newly created sidebar at its cached 50/50 width")
+handoff_layer.layout.split.ratio = 0.7
+handoff.c:layout_changed("session")
+handoff.c:tick(2); handoff.c:tick(3)
+check(handoff_layer.layout.split.ratio == 0.7,
+  "the post-mount correction runs once instead of continuously overriding border dragging")
+handoff_layer.layout.split.ratio = 0.499
+handoff.c:layout_changed("session")
+check(handoff_layer.layout.split.ratio == 0.8,
+  "a delayed equal split from the same client is repaired without a new owner handoff")
+handoff.request("select", "A:1")
+handoff_layer.blocks[#handoff_layer.blocks + 1] = { block_id = handoff_state.detail, owner = "app-owner" }
+handoff_layer.layout.split.ratio = 0.5
+handoff.c:layout_changed("session")
+handoff.c:tick(4); handoff.c:tick(5)
+check(handoff_layer.layout.split.ratio == 0.8 and handoff_state.detail ~= nil,
+  "mounting an agent detail preserves the outer 80/20 workspace split")
+handoff.c:shutdown()
+
+for _, neighbor in ipairs { false, true } do
+  local proportional = fixture(neighbor)
+  proportional.source.display.width = 20
+  proportional.update()
+  local window = proportional.locate("main")
+  check(window.layers[1].layout.split.ratio == 0.8,
+    "the requested 80/20 split applies to both reused and newly created workspace tabs")
+  proportional.source.display.width = 35
+  proportional.update()
+  check(window.layers[1].layout.split.ratio == 0.65,
+    "changing configured width resizes an existing workspace without replacing panes")
+  proportional.c:shutdown()
+end
+
+local width_restart = fixture(false)
+width_restart.update()
+width_restart.request("select", "A:1")
+width_restart.c:event { type = "request", root = "/private/root", view = "panel",
+  request = { type = "set-width", width = 20 } }
+local width_window = width_restart.locate("main")
+check(width_window.layers[1].layout.split.ratio == 0.8,
+  "a running conversation can change width without restarting its agents")
+local width_saved
+for _, message in ipairs(width_restart.messages) do
+  if message.type == "publish" and message.name == "workspace.json" then width_saved = clone(message.data) end
+end
+width_window.layers[1].layout.split.ratio = 0.5
+local width_recovered = Controller.new(width_restart.api, function() end, "/module", 606)
+width_recovered:event { type = "source", root = "/private/root",
+  source = clone(width_restart.source), layout = width_saved }
+local width_after = width_recovered.roots["/private/root"]
+check(width_window.layers[1].layout.split.ratio == 0.8 and width_after.panel == width_saved.panel
+  and width_after.detail == width_saved.detail,
+  "restart corrects a restored 50/50 layout while preserving the live panel and agent detail")
+width_window.layers[1].layout.split.ratio = 0.7
+width_recovered:event { type = "source", root = "/private/root", source = clone(width_restart.source) }
+check(width_window.layers[1].layout.split.ratio == 0.7,
+  "ordinary status updates do not fight a subsequent manual border drag")
+width_recovered:request { root = "/private/root", view = "panel", request = { type = "show" } }
+check(width_window.layers[1].layout.split.ratio == 0.8,
+  "explicit show reapplies the saved width rather than keeping an old even split")
+width_recovered:request { root = "/private/root", view = "panel", request = { type = "set-width", width = 12 } }
+check(width_window.layers[1].layout.split.ratio == 0.8 and width_after.notice_error,
+  "invalid widths cannot alter the current split")
+width_recovered:shutdown()
+
+local terminal = fixture(false)
+terminal.update()
+terminal.request("open-terminal")
+local terminal_id = terminal.state().project_terminal
+local terminal_window = terminal.locate(terminal_id)
+check(terminal_id and terminal_window == terminal.view.windows[1] and #terminal.view.windows == 1
+  and terminal_window.focused_block_id == terminal_id, "project terminal focuses without opening a new tab")
+local layout = terminal_window.layers[1].layout.split
+local bottom = layout.before.split
+check(layout.direction == "horizontal" and layout.after.block_id == terminal.state().panel and
+  bottom.direction == "vertical" and bottom.before.block_id == "main" and bottom.after.block_id == terminal_id and
+  math.abs(bottom.ratio - 5 / 6) < 0.00001, "terminal takes one sixth below the conversation, not below the sidebar")
+local during_mount = terminal.state().terminal_settle_until - 1
+bottom.ratio = 0.501
+terminal.c:layout_changed("session", during_mount)
+check(math.abs(bottom.ratio - 5 / 6) < 0.00001, "repairs the app's equal split during mount")
+bottom.ratio = 0.7
+terminal.c:layout_changed("session", during_mount)
+check(bottom.ratio == 0.7, "respects a manual non-default height even during mount")
+bottom.ratio = 0.5
+terminal.c:layout_changed("session", during_mount + 2)
+check(bottom.ratio == 0.5, "allows a manual equal split after mount")
+terminal.request("open-terminal")
+check(terminal.state().project_terminal == terminal_id and #terminal.view.windows == 1,
+  "opening the project terminal again reuses its pane")
+terminal.request("hide")
+check(terminal.locate(terminal_id) and terminal.locate("main"), "hiding the observer preserves the project terminal and conversation")
+terminal.c:gone("/private/root")
+check(terminal.locate(terminal_id), "retiring the conversation does not close its independent terminal")
+print("Lua controller behavior checks passed")
