@@ -47,6 +47,8 @@ The sidebar opens on the right. Use **Toggle Sidebar** in Rex's command palette 
 
 ## Use the project pane
 
+Click an action row, or select it with the arrow keys and press Enter. Dragging across a row does not activate it.
+
 **Changes** compares staged and unstaged changes against `HEAD`. It lists untracked paths without expanding their contents. Use `[` and `]` for files, `n` and `N` for diff hunks, and the keyboard or mouse wheel to scroll. A wide pane shows a file rail; a narrow one keeps the same navigation without the rail.
 
 **Project commands** come from your saved selection. Discover candidates without running them:

@@ -21,9 +21,9 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crossterm::event::{self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-                       EnableMouseCapture, Event, KeyEventKind, MouseEventKind};
+use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind, MouseEventKind};
 use crossterm::execute;
+use crossterm::style::Print;
 use crossterm::terminal::{self, EnterAlternateScreen, LeaveAlternateScreen};
 use notify::{Event as FileEvent, RecursiveMode, Watcher};
 use ratatui::{backend::CrosstermBackend, Terminal};
@@ -140,9 +140,9 @@ impl Screen {
         terminal::enable_raw_mode()?;
         let result = (|| {
             let mut out = io::stdout();
-            // Report actual clicks/drags, not every unpressed mouse movement.
-            execute!(out, EnterAlternateScreen, EnableMouseCapture, EnableBracketedPaste,
-                     crossterm::style::Print("\x1b[?1003l"))?;
+            // Select button-event tracking directly. On Ghostty, resetting 1003 after
+            // Crossterm enables every tracking mode disables mouse input altogether.
+            execute!(out, EnterAlternateScreen, EnableBracketedPaste, Print("\x1b[?1002h\x1b[?1006h"))?;
             Terminal::new(CrosstermBackend::new(out)).map(Self)
         })();
         if result.is_err() { restore(); }
@@ -151,8 +151,8 @@ impl Screen {
 }
 
 fn restore() {
-    let _ = execute!(io::stdout(), DisableBracketedPaste, DisableMouseCapture, LeaveAlternateScreen,
-                     crossterm::cursor::Show);
+    let _ = execute!(io::stdout(), Print("\x1b[?1006l\x1b[?1002l"), DisableBracketedPaste,
+                     LeaveAlternateScreen, crossterm::cursor::Show);
     let _ = terminal::disable_raw_mode();
 }
 
