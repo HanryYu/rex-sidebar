@@ -410,6 +410,47 @@ function Controller:open_task(state, id)
   self:emit(state, "project", { request = { type = "open-task", id = id, taskToken = state.task_token } })
 end
 
+local SCRIPT_REQUEST = 'Please configure project scripts for this Rex sidebar. Read the rex-sidebar skill if available. ' ..
+  'Start with rex-sidebar scripts --cwd "$PWD" discover and inspect the relevant project files. ' ..
+  'Choose useful commands and compose an existing workflow only if needed. Preserve saved scripts. ' ..
+  'Save the full list with rex-sidebar scripts --cwd "$PWD" set --revision REVISION, using the discovered revision ' ..
+  'and JSON {"scripts":[{"name":"…","command":"…","cwd":"."}]}. Use checkout-relative paths; rediscover on a conflict. ' ..
+  'Do not run, build, test, or start any of the commands. Tell me what you saved.'
+
+function Controller:draft_scripts(state)
+  if not state.panel or state.hidden then error("The sidebar is closed", 0) end
+  local view, window = self:valid_anchor(state)
+  if window_of(view, state.panel) ~= window or view.active_window_id ~= window.window_id then
+    error("Open this agent's tab to add scripts", 0)
+  end
+  local target = {session_id = state.source.session, block_id = state.source.anchor}
+  local function terminal_call(method)
+    local value, err = self.api.block.call(terminal, method, target)
+    if not value then error(tostring(err or "The agent terminal is unavailable"), 0) end
+    return value
+  end
+  local input = terminal_call("input_mode")
+  local modes = terminal_call("modes")
+  local paste_ready = false
+  for _, mode in ipairs(modes.modes or {}) do
+    if mode.number == 2004 and not mode.ansi and mode.set == true then paste_ready = true; break end
+  end
+  local process = terminal_call("process")
+  -- Layout can use an ancestor, but never send input to a foreground shell,
+  -- subprocess or replacement session. Text only: no Return or control bytes.
+  if not process.foreground or process.foreground.pid ~= state.source.pid
+      or (type(process.last_exit) == "table" and process.last_exit.exit_code ~= nil)
+      or input.canonical ~= false or input.echo ~= false or not paste_ready then
+    error("Return to the agent prompt, or pick a script manually", 0)
+  end
+  self:call("block.event", {session_id = target.session_id, block_id = target.block_id,
+    event = {type = "paste", payload = {text = SCRIPT_REQUEST}}})
+  self:notice(state, "Review in agent, then press Enter")
+  if self:view(state).active_window_id == window.window_id then
+    self:call("session.focus_block", target)
+  end
+end
+
 function Controller:open_scripts(state)
   if not state.panel or state.hidden then error("The workspace panel is closed", 0) end
   local view, window = self:valid_anchor(state)
@@ -574,6 +615,7 @@ function Controller:request(event)
       self:publish(state)
     elseif kind == "select" then self:select(state, request.key)
     elseif kind == "open-task" then self:open_task(state, request.id)
+    elseif kind == "draft-scripts" then self:draft_scripts(state)
     elseif kind == "open-scripts" then self:open_scripts(state)
     elseif kind == "curate-scripts" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end

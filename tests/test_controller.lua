@@ -468,6 +468,58 @@ for _, provider in ipairs({"omp-cli", "codex", "agy", "pi"}) do
     provider .. " hide preserves the conversation and services")
 end
 
+local handoff = fixture(false)
+handoff.source.provider, handoff.source.agents = "codex", {}
+handoff.update()
+local input, modes, proc = {canonical = false, echo = false}, {modes = {{number = 2004, set = true}}},
+  {foreground = {pid = 101}}
+local delivered = {}
+handoff.api.block.call = function(_, method)
+  if method == "process" then return clone(proc) end
+  if method == "input_mode" then return clone(input) end
+  if method == "modes" then return clone(modes) end
+  error("Unexpected terminal request " .. method)
+end
+local original_api = handoff.api.call
+handoff.api.call = function(method, args)
+  if method == "block.event" then
+    delivered[#delivered + 1] = clone(args)
+    return {}
+  end
+  return original_api(method, args)
+end
+handoff.c:request {root = "/private/root", view = "panel",
+  request = {type = "draft-scripts", text = "This must not be forwarded\r"}}
+local draft = delivered[1]
+check(#delivered == 1 and draft.session_id == "session" and draft.block_id == "main"
+    and draft.event.type == "paste" and not draft.event.payload.text:find("[%c]")
+    and draft.event.payload.text:find("set --revision", 1, true)
+    and draft.event.payload.text:find("Do not run", 1, true)
+    and not draft.event.payload.text:find("must not be forwarded", 1, true),
+  "one fixed, unsubmitted draft goes only to the current conversation pane")
+check(handoff.view.windows[1].focused_block_id == "main" and not handoff.state().notice_error,
+  "an accepted draft returns focus to the agent")
+handoff.view.active_window_id = "unrelated-tab"
+handoff.request("draft-scripts")
+check(#delivered == 1 and handoff.state().notice_error, "never paste or switch to a background tab")
+handoff.view.active_window_id = "work"
+modes.modes[1].set = false
+handoff.request("draft-scripts")
+check(#delivered == 1 and handoff.state().notice_error, "paste mode is required without blocking the manual picker")
+modes.modes[1].set = true
+input.canonical = true
+handoff.request("draft-scripts")
+check(#delivered == 1 and handoff.state().notice_error, "no input to a terminal in line mode")
+input.canonical = false
+proc = {foreground = {pid = 202}, ancestors = {{pid = 101}}}
+handoff.request("draft-scripts")
+check(#delivered == 1 and handoff.state().notice_error, "agent ancestry does not authorize input to a subprocess")
+proc = {foreground = {pid = 101}, last_exit = {exit_code = 0}}
+handoff.request("draft-scripts")
+check(#delivered == 1 and handoff.state().notice_error, "no input after an agent exits")
+handoff.request("open-scripts")
+check(handoff.messages[#handoff.messages].request.type == "open-scripts", "manual selection still works independently")
+
 local picker = fixture(false)
 picker.source.provider, picker.source.agents = "codex", {}
 picker.update()

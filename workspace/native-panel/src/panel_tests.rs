@@ -251,12 +251,13 @@ fn scripts_add_action_is_available_without_native_curation() {
         f.snapshot["capabilities"] = json!({});
         f.snapshot["scriptCuration"]["phase"] = json!("running");
         f.refresh();
-        assert_eq!(f.click("Add script"), Some(json!({"type":"open-scripts"})));
+        assert_eq!(f.click("Add script"), Some(json!({"type":"draft-scripts"})));
+        assert_eq!(f.click("Pick existing script"), Some(json!({"type":"open-scripts"})));
     }
     f.click("Scripts");
     assert!(!f.screen().contains("Add script"));
     f.key(KeyCode::Right);
-    assert_eq!(f.click("Add script"), Some(json!({"type":"open-scripts"})));
+    assert_eq!(f.click("Add script"), Some(json!({"type":"draft-scripts"})));
     f.snapshot["project"]["entries"] = json!([]);
     f.refresh();
     assert!(!f.screen().contains("Add script"));

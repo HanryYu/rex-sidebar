@@ -457,8 +457,9 @@ impl Panel {
                     rows.add("Add script", Role::Accent, "curate-scripts", Some(Action::new("curate-scripts")), None);
                 }
             } else {
-                rows.add("Add script", Role::Accent, "open-scripts", Some(Action::new("open-scripts")), None);
+                rows.add("Add script", Role::Accent, "draft-scripts", Some(Action::new("draft-scripts")), None);
             }
+            rows.add("Pick existing script", Role::Text, "open-scripts", Some(Action::new("open-scripts")), None);
             if curation["phase"] == "error" {
                 if let Some(error) = curation["error"].as_str() {
                     rows.wrapped(&clean(error, true), self.width, Role::Error, "curation-error");
