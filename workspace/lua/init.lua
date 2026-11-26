@@ -81,7 +81,8 @@ return function(options)
             local created, failure_message = rex.call("session.new_layer", {
                 session_id = ctx.session_id, window_id = window, bounds = {0.19, 0.08, 0.62, 0.84}, focus = true,
                 layout = rex.layout.block {flavor = "com.superlogical.terminal.shell", label = "Sidebar Settings",
-                    options = {shell = "none", command = command("settings", "--module", module, "--state-dir", state_dir)}},
+                    options = {shell = "none", exit = {on_completion = true, quick_exit_threshold_ms = 0},
+                        command = command("settings", "--module", module, "--state-dir", state_dir)}},
             })
             if not created then error(failure_message or "Could not open Sidebar Settings.", 0) end
             return created
