@@ -466,6 +466,25 @@ for _, provider in ipairs({"omp-cli", "codex", "agy"}) do
     provider .. " hide preserves the conversation and services")
 end
 
+local toggle = fixture(false)
+toggle.update()
+toggle.request("open-terminal")
+local toggle_state = toggle.state()
+local project_terminal, original_panel = toggle_state.project_terminal, toggle_state.panel
+check(original_panel and toggle.locate(original_panel), "toggle starts with a visible sidebar")
+toggle.request("toggle")
+check(not toggle.locate(original_panel) and toggle.locate("main") and toggle.locate(project_terminal),
+  "toggle hides only the sidebar")
+toggle.request("toggle")
+local reopened = toggle_state.panel
+check(reopened and reopened ~= original_panel and toggle.locate(reopened) and
+  toggle.locate("main") == toggle.locate(project_terminal) and #toggle.view.windows == 1,
+  "toggle reopens the native OMP sidebar in the same tab as the conversation and project terminal")
+toggle.api.call("block.close", {block_id = reopened}) -- No close event delivered yet.
+toggle.request("toggle")
+check(toggle_state.panel ~= reopened and toggle.locate(toggle_state.panel),
+  "toggle opens when the tracked pane has already disappeared")
+
 local helper = fixture(false)
 helper.c.python, helper.c.state_dir = "/custom/python3", "/independent/state"
 helper.update()
@@ -491,7 +510,8 @@ rex = {json = {encode = encode}, exec = exec, action = function(action) actions[
 local init = dofile(base .. "/workspace/lua/init.lua")
 init({module = "/installed/workspace", python = "/custom/python3", rex = "/custom/rex",
   scan_dir = "/installed/sources", state_dir = "/installed/state"})
-check(actions.rex_sidebar_show.title == "Show Sidebar" and
+check(actions.rex_sidebar_toggle.title == "Toggle Sidebar" and
+  actions.rex_sidebar_show.title == "Show Sidebar" and
   actions.rex_sidebar_hide.title == "Hide Sidebar" and not actions.rex_sidebar_omp_show,
   "stable palette actions are provider independent")
 actions.rex_sidebar_show.run({session_id = "session", block_id = "main"})
@@ -513,6 +533,12 @@ actions.rex_sidebar_show.run({session_id = "session", block_id = "main"})
 check(#calls == before_calls + 2 and contains(requested, "/installed/workspace/enroll.py") and
   contains(requested, "--scan-dir") and contains(requested, "session") and contains(requested, "main"),
   "show enrolls an unregistered pane only after the specific no-unique-workspace error")
+responses = {{result = {ok = false, stderr = no_workspace}}}
+before_calls = #calls
+actions.rex_sidebar_toggle.run({session_id = "session", block_id = "main"})
+check(#calls == before_calls + 2 and calls[before_calls + 1].options.stdin == encode({type = "toggle"})
+  and contains(requested, "/installed/workspace/enroll.py"),
+  "toggle sends one stateful request and uses show enrollment for an unregistered agent")
 responses = {{result = {ok = false, stderr = no_workspace}}}
 before_calls = #calls
 local ok, message = pcall(actions.rex_sidebar_hide.run, {session_id = "session", block_id = "main"})

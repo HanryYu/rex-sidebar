@@ -44,7 +44,7 @@ return function(options)
         ), {stdin = rex.json.encode({type = action}), timeout = 4})
         if not result or not result.ok then
             local message = failure(result, err)
-            if action == "show" and message:match("^%s*(.-)%s*$") ==
+            if action ~= "hide" and message:match("^%s*(.-)%s*$") ==
                     "no unique workspace matches this session/block" then
                 result, err = rex.exec(command_for(module .. "/enroll.py",
                     "--module", module, "--rex", rex_binary, "--state-dir", state_dir,
@@ -58,8 +58,8 @@ return function(options)
         return {action = action}
     end
 
-    for _, action in ipairs({ "show", "hide" }) do
-        local verb = action == "show" and "Show" or "Hide"
+    for _, action in ipairs({ "toggle", "show", "hide" }) do
+        local verb = action:sub(1, 1):upper() .. action:sub(2)
         rex.action({
             name = "rex_sidebar_" .. action,
             title = verb .. " Sidebar",

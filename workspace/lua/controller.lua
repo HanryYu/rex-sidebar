@@ -325,7 +325,7 @@ function Controller:layout_changed(session, now)
   end
 end
 
-function Controller:show(state)
+function Controller:show(state, keep_window)
   local view, window = self:valid_anchor(state)
   state.validated = true
   if state.panel and window_of(view, state.panel) then
@@ -336,13 +336,18 @@ function Controller:show(state)
     return
   end
   local ratio = 1 - state.width / 100
-  local neighbors = {}
-  for _, layer in ipairs(window.layers or {}) do
-    for _, id in ipairs(blocks(layer.layout)) do neighbors[#neighbors + 1] = id end
+  local has_neighbor = false
+  if not keep_window then
+    for _, layer in ipairs(window.layers or {}) do
+      for _, id in ipairs(blocks(layer.layout)) do
+        if id ~= state.source.anchor then has_neighbor = true; break end
+      end
+      if has_neighbor then break end
+    end
   end
   local source = state.source
   local moved, owner = false, ui.anchor_owner(window, source.anchor)
-  if #neighbors > 1 and (source.provider or "omp") == "omp" then
+  if has_neighbor and (source.provider or "omp") == "omp" then
     local label = window_label(state)
     local created = self:call("session.new_window", { session_id = source.session,
       window_label = label, focus = false, layout = self:layout("panel", state, "Workspace") })
@@ -513,6 +518,12 @@ function Controller:request(event)
     elseif view ~= "panel" then error("This view is read-only", 0)
     elseif kind == "show" then self:show(state)
     elseif kind == "hide" then self:hide(state)
+    elseif kind == "toggle" then
+      if state.panel and window_of(self:view(state), state.panel) then
+        self:hide(state)
+      else
+        self:show(state, true)
+      end
     elseif kind == "set-width" then
       local width = request.width
       if type(width) ~= "number" or width % 1 ~= 0 or width < 15 or width > 35 then
