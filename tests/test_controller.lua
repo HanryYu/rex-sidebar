@@ -478,18 +478,23 @@ end
 check(found_python and found_state, "renderer request helper carries the installation Python and state directory")
 
 local native_rex = rex
-local actions, started, requested = {}, nil, nil
+local actions, started, requested, calls, responses = {}, nil, nil, {}, {}
 local exec = setmetatable({start = function(command) started = command; return {} end},
-  {__call = function(_, command) requested = command; return {ok = true} end})
+  {__call = function(_, command, options)
+    requested = command; calls[#calls + 1] = {command = command, options = options}
+    local response = table.remove(responses, 1)
+    if response then return response.result, response.err end
+    return {ok = true}
+  end})
 rex = {json = {encode = encode}, exec = exec, action = function(action) actions[action.name] = action end,
   log = function() end}
 local init = dofile(base .. "/workspace/lua/init.lua")
 init({module = "/installed/workspace", python = "/custom/python3", rex = "/custom/rex",
   scan_dir = "/installed/sources", state_dir = "/installed/state"})
-check(actions.rex_sidebar_omp_show.title == "Show OMP Sidebar" and
-  actions.rex_sidebar_codex_hide.title == "Hide Codex Sidebar" and
-  actions.rex_sidebar_agy_show.title == "Show AGY Sidebar", "standalone palette actions have independent names")
-actions.rex_sidebar_omp_show.run({session_id = "session", block_id = "main"})
+check(actions.rex_sidebar_show.title == "Show Sidebar" and
+  actions.rex_sidebar_hide.title == "Hide Sidebar" and not actions.rex_sidebar_omp_show,
+  "stable palette actions are provider independent")
+actions.rex_sidebar_show.run({session_id = "session", block_id = "main"})
 local function contains(argv, item)
   for _, arg in ipairs(argv) do if arg == item then return true end end
   return false
@@ -498,7 +503,33 @@ check(contains(started, "REX_WORKSPACE_STATE_DIR=/installed/state") and
   contains(started, "REX_WORKSPACE_SCAN_DIR=/installed/sources") and
   contains(started, "/custom/python3") and contains(started, "/custom/rex"),
   "bootstrap supplies the installation environment")
-check(contains(requested, "/installed/state") and contains(requested, "--provider") and contains(requested, "omp"),
-  "OMP palette action routes by provider within the independent state directory")
+check(contains(requested, "/installed/state") and not contains(requested, "--provider") and
+  contains(requested, "session") and contains(requested, "main"),
+  "palette action routes by the exact session and original owner without provider selection")
+local no_workspace = "no unique workspace matches this session/block\n"
+responses = {{result = {ok = false, stderr = no_workspace}}}
+local before_calls = #calls
+actions.rex_sidebar_show.run({session_id = "session", block_id = "main"})
+check(#calls == before_calls + 2 and contains(requested, "/installed/workspace/enroll.py") and
+  contains(requested, "--scan-dir") and contains(requested, "session") and contains(requested, "main"),
+  "show enrolls an unregistered pane only after the specific no-unique-workspace error")
+responses = {{result = {ok = false, stderr = no_workspace}}}
+before_calls = #calls
+local ok, message = pcall(actions.rex_sidebar_hide.run, {session_id = "session", block_id = "main"})
+check(not ok and message == no_workspace and #calls == before_calls + 1,
+  "hide never enrolls or masks an unavailable workspace")
+responses = {{result = {ok = false, stderr = "unsafe control socket"}, err = "exit status 1"}}
+before_calls = #calls
+ok, message = pcall(actions.rex_sidebar_show.run, {session_id = "session", block_id = "main"})
+check(not ok and message == "unsafe control socket" and #calls == before_calls + 1,
+  "other request failures retain their concrete error without enrollment")
+responses = {{result = {ok = false, stderr = no_workspace}},
+  {result = {ok = false, stderr = "foreground is not a recognized agent"}}}
+ok, message = pcall(actions.rex_sidebar_show.run, {session_id = "session", block_id = "main"})
+check(not ok and message == "foreground is not a recognized agent",
+  "ordinary terminal enrollment failures are visible")
+before_calls = #calls
+ok = pcall(actions.rex_sidebar_show.run, {session_id = "session"})
+check(not ok and #calls == before_calls, "missing exact anchor never requests another window's workspace")
 rex = native_rex
 print("Lua controller behavior checks passed")

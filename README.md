@@ -37,7 +37,7 @@ python3 install.py install --omp-bin "$(command -v rex-omp)"
 rex-sidebar omp
 ```
 
-The sidebar opens on the right. Use **Show … Sidebar** or **Hide … Sidebar** in Rex's command palette from the corresponding conversation pane. The `q` key also hides the sidebar. Hiding it does not stop running project commands.
+The sidebar opens on the right. Use **Show Sidebar** or **Hide Sidebar** in Rex's command palette. **Show Sidebar** can also attach to a supported agent already running in the current Rex pane. The `q` key hides the sidebar without stopping project commands.
 
 ### Optional agent setup
 

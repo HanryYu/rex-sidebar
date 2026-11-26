@@ -18,39 +18,54 @@ return function(options)
         end
     end
     local worker = module .. "/worker.py"
-    local function command(...)
+    local function command_for(script, ...)
         local argv = {"/usr/bin/env", "REX_WORKSPACE_STATE_DIR=" .. state_dir,
             "REX_WORKSPACE_SCAN_DIR=" .. scan_dir, "REX_WORKSPACE_REX=" .. rex_binary,
-            "PYTHONDONTWRITEBYTECODE=1", python, "-B", worker}
+            "PYTHONDONTWRITEBYTECODE=1", python, "-B", script}
         for _, arg in ipairs({...}) do argv[#argv + 1] = arg end
         return argv
     end
+    local function command(...) return command_for(worker, ...) end
 
-    local function request(ctx, action, provider, name)
+    local function failure(result, err)
+        if result and type(result.stderr) == "string" and result.stderr:match("%S") then
+            return result.stderr
+        end
+        return err or "Workspace request failed"
+    end
+
+    local function request(ctx, action)
         if not ctx.session_id or not ctx.block_id then
-            error("Focus a " .. name .. " workspace pane first.", 0)
+            error("Focus an agent conversation pane first.", 0)
         end
         local result, err = rex.exec(command(
             "request", "--module", module, "--state-dir", state_dir,
-            "--session", ctx.session_id, "--anchor", ctx.block_id, "--view", "panel", "--provider", provider
-        ), {stdin = rex.json.encode({type = action}), timeout = 3})
+            "--session", ctx.session_id, "--anchor", ctx.block_id, "--view", "panel"
+        ), {stdin = rex.json.encode({type = action}), timeout = 4})
         if not result or not result.ok then
-            error(err or (result and result.stderr) or "Workspace request failed", 0)
+            local message = failure(result, err)
+            if action == "show" and message:match("^%s*(.-)%s*$") ==
+                    "no unique workspace matches this session/block" then
+                result, err = rex.exec(command_for(module .. "/enroll.py",
+                    "--module", module, "--rex", rex_binary, "--state-dir", state_dir,
+                    "--scan-dir", scan_dir, "--session", ctx.session_id, "--anchor", ctx.block_id
+                ), {timeout = 25})
+                if not result or not result.ok then error(failure(result, err), 0) end
+            else
+                error(message, 0)
+            end
         end
         return {action = action}
     end
 
-    for _, agent in ipairs({ { "omp", "OMP" }, { "codex", "Codex" }, { "agy", "AGY" } }) do
-        local provider, name = agent[1], agent[2]
-        for _, action in ipairs({ "show", "hide" }) do
-            local verb = action == "show" and "Show" or "Hide"
-            rex.action({
-                name = "rex_sidebar_" .. provider .. "_" .. action,
-                title = verb .. " " .. name .. " Sidebar",
-                category = name,
-                run = function(ctx) return request(ctx, action, provider, name) end,
-            })
-        end
+    for _, action in ipairs({ "show", "hide" }) do
+        local verb = action == "show" and "Show" or "Hide"
+        rex.action({
+            name = "rex_sidebar_" .. action,
+            title = verb .. " Sidebar",
+            category = "Sidebar",
+            run = function(ctx) return request(ctx, action) end,
+        })
     end
 
     -- The worker launches the all-session watcher under its singleton lock.

@@ -30,6 +30,8 @@ FRAME_LIMIT = 1024 * 1024
 PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json", "curation-request.json"))
 ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
+LEGACY_SOURCE_PARENT = Path("/private/tmp")
+ADOPTED_ROOTS_NAME = "adopted-roots.json"
 
 
 def digest(value):
@@ -191,6 +193,74 @@ def validate_source(root, live=True):
     if live and (source["closed"] or not alive(pid)):
         raise ValueError("source has ended")
     return root, source
+
+
+def adoption_path(value):
+    path = Path(value)
+    if not path.is_absolute():
+        raise ValueError("adopted root must be absolute")
+    root = private_directory(path)
+    if path != root or path.resolve(strict=True) != root or root.parent != LEGACY_SOURCE_PARENT:
+        raise ValueError("adopted root must be canonical and directly inside " + str(LEGACY_SOURCE_PARENT))
+    return root
+
+
+def validate_adopted_source(value):
+    root, source = validate_source(adoption_path(value))
+    provider = source.get("provider", "omp")
+    if provider not in ("omp", "codex") or "nativeExecutable" in source:
+        raise ValueError("only native legacy OMP or Codex roots may be adopted")
+    if provider == "codex":
+        for field in ("ompExecutable", "agentDir"):
+            value = source.get(field)
+            if not isinstance(value, str) or not os.path.isabs(value) or "\0" in value:
+                raise ValueError("legacy Codex " + field + " must be absolute")
+    return root, source
+
+
+def read_adopted_roots(state):
+    try:
+        value = read_json(state / ADOPTED_ROOTS_NAME)
+    except FileNotFoundError:
+        return set()
+    if value.get("v") != 1 or not isinstance(value.get("roots"), list):
+        raise ValueError("invalid adopted root allowlist")
+    roots = set()
+    for value in value["roots"]:
+        try:
+            if isinstance(value, str):
+                roots.add(adoption_path(value))
+        except (OSError, ValueError, RuntimeError):
+            continue  # One removed or unsafe root never hides other sessions.
+    return roots
+
+
+def adopt(module, state_dir, scan_dir, roots):
+    for value in (module, state_dir, scan_dir):
+        if not Path(value).is_absolute():
+            raise ValueError("module, state and scan directories must be absolute")
+    private_directory(scan_dir)
+    accepted = {validate_adopted_source(value)[0] for value in roots}
+    state = state_directory(module, override=state_dir)
+    fd = lock_file(state, "adopt.lock")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        accepted.update(read_adopted_roots(state))
+        # This only records opt-in. The new watcher must acquire each existing
+        # workspace.lock after its old observer exits; never steal that lock.
+        raw = encode({"v": 1, "roots": sorted(str(root) for root in accepted)})
+        output, temporary = tempfile.mkstemp(prefix=".adopt-", dir=state)
+        try:
+            with os.fdopen(output, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(raw)
+            os.replace(temporary, state / ADOPTED_ROOTS_NAME)
+        finally:
+            if os.path.lexists(temporary):
+                os.unlink(temporary)
+    finally:
+        os.close(fd)
+    return 0
 
 
 def request_script_curation(root):
@@ -372,6 +442,7 @@ class Watcher:
         self.selector = selectors.DefaultSelector()
         self.events = PathEvents()
         self.pending_sources = set()
+        self.adopted_roots = set()
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-project")
         self.emit = emit or self.stdout
         self.roots = {}
@@ -445,7 +516,8 @@ class Watcher:
             entry["project"] = None
 
     def sync_events(self):
-        paths = {self.scan_dir} | self.pending_sources
+        paths = {self.scan_dir} | self.pending_sources | self.adopted_roots
+        paths.update(root / "root.json" for root in self.adopted_roots)
         for entry in self.roots.values():
             if not entry["active"]:
                 continue
@@ -460,8 +532,9 @@ class Watcher:
         if not changed:
             return
         source_paths = {path.parent for path in changed
-                        if path.name == "root.json" and path.parent.parent == self.scan_dir}
-        source_paths.update(changed & self.pending_sources)
+                        if path.name == "root.json"
+                        and (path.parent.parent == self.scan_dir or path.parent in self.adopted_roots)}
+        source_paths.update(changed & (self.pending_sources | self.adopted_roots))
         if self.scan_dir in changed:
             self.scan()
         elif source_paths:
@@ -477,15 +550,29 @@ class Watcher:
         found = set()
         if targets is None:
             self.pending_sources.clear()
+            try:
+                self.adopted_roots = read_adopted_roots(self.state)
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                self.adopted_roots = set()
+            paths = set(self.adopted_roots)
+            try:
+                paths.update(self.scan_dir.iterdir())
+            except OSError:
+                pass
         else:
+            targets = {Path(path) for path in targets
+                       if Path(path).parent == self.scan_dir or Path(path) in self.adopted_roots}
             self.pending_sources.difference_update(targets)
+            paths = targets
         try:
-            paths = self.scan_dir.iterdir() if targets is None else targets
             for path in paths:
                 if not ROOT_PATTERN.fullmatch(path.name):
                     continue
                 try:
-                    root, source = validate_source(path)
+                    if path in self.adopted_roots:
+                        root, source = validate_adopted_source(path)
+                    else:
+                        root, source = validate_source(path)
                     key = str(root)
                     found.add(key)
                     entry = self.roots.get(key)
@@ -544,7 +631,10 @@ class Watcher:
         if entry is None or (active and not entry["active"]):
             raise ValueError("unknown or inactive source")
         if active:
-            _, source = validate_source(root)
+            if root in self.adopted_roots:
+                _, source = validate_adopted_source(root)
+            else:
+                _, source = validate_source(root)
             identity = source_identity(source)
             if identity != entry["identity"]:
                 raise ValueError("source changed; wait for fresh snapshot")
@@ -680,6 +770,10 @@ class Watcher:
                 source_provider = entry["source"].get("provider", "omp")
                 if provider and source_provider != provider and not (provider == "omp" and source_provider == "omp-cli"):
                     continue
+                try:
+                    self.root_entry(key)
+                except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                    continue
                 blocks = [entry["source"]["anchor"]]
                 try:
                     layout = read_json(entry["root"] / "workspace.json")
@@ -692,7 +786,9 @@ class Watcher:
                     pass
                 if anchor in blocks:
                     matches.append(key)
-            if len(matches) != 1:
+            if len(matches) > 1:
+                raise ValueError("multiple workspace sources match this session/block")
+            if not matches:
                 raise ValueError("no unique workspace matches this session/block")
             socket_root = matches[0]
         self.root_entry(socket_root)
@@ -911,6 +1007,11 @@ def main(argv=None):
         if name == "start":
             command.add_argument("--rex", required=True)
             command.add_argument("--python", default=sys.executable)
+    command = commands.add_parser("adopt", help="Opt in live native legacy roots without starting an observer")
+    command.add_argument("--module", required=True)
+    command.add_argument("--state-dir", required=True)
+    command.add_argument("--scan-dir", required=True)
+    command.add_argument("roots", nargs="+")
     command = commands.add_parser("request")
     command.add_argument("--root")
     command.add_argument("--module", default=str(Path(__file__).resolve().parent))
@@ -934,6 +1035,8 @@ def main(argv=None):
             return start(args.module, args.rex, args.state_dir, args.scan_dir, args.python)
         if args.command == "stop":
             return stop(args.module, args.state_dir)
+        if args.command == "adopt":
+            return adopt(args.module, args.state_dir, args.scan_dir, args.roots)
         if args.command == "scripts":
             cwd = Path(args.cwd).expanduser().resolve(strict=True)
             if not cwd.is_dir():

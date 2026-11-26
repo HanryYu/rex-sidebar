@@ -24,7 +24,7 @@ BEGIN = b"-- BEGIN rex-sidebar (managed)\n"
 END = b"-- END rex-sidebar (managed)\n"
 PYTHON_PAYLOAD = (
     "worker.py", "project.py", "path_links.py", "path_opener.py",
-    "launcher.py", "agy_title.py",
+    "launcher.py", "enroll.py", "agy_title.py",
 )
 LUA_PAYLOAD = ("init.lua", "controller.lua", "watcher.lua", "ui.lua", "unicode.lua", "open-path.lua")
 NOTICE_PAYLOAD = ("LICENSE", "NOTICE.md", "LICENSES/Unicode-3.0.txt")

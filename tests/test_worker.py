@@ -63,8 +63,8 @@ class Fixture(unittest.TestCase):
         self.watcher = worker.Watcher(HERE, emit=self.events.append)
         self.addCleanup(self.watcher.close)
 
-    def make_source(self, anchor="anchor", cwd=None, agents=None):
-        root = self.scan / ("rsv-%s-%s-%s" % (os.getuid(), os.getpid(), worker.digest(anchor)[:10]))
+    def make_source(self, anchor="anchor", cwd=None, agents=None, parent=None):
+        root = (parent or self.scan) / ("rsv-%s-%s-%s" % (os.getuid(), os.getpid(), worker.digest(anchor)[:10]))
         root.mkdir(mode=0o700)
         source = {"v": 3, "pid": os.getpid(), "session": "session", "anchor": anchor, "sessionId": "main-session",
                   "sessionFile": str(self.base / "main.jsonl"), "ompExecutable": sys.executable,
@@ -473,6 +473,190 @@ class SecurityTests(Fixture):
         private_write(self.root / "workspace.json", {"v": 2, "controller": "lua", "panel": "previous"})
         self.watcher.scan()
         self.assertEqual(self.events[0]["layout"]["panel"], "previous")
+
+
+class AdoptionTests(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.legacy = self.base / "legacy"
+        self.legacy.mkdir(mode=0o700)
+        patch = mock.patch.object(worker, "LEGACY_SOURCE_PARENT", self.legacy)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def legacy_source(self, anchor="legacy", provider="omp"):
+        root, source = self.make_source(anchor, parent=self.legacy)
+        if provider != "omp":
+            source["provider"] = provider
+            source["agentDir"] = str(self.base / "agents")
+            self.save(source, root)
+        return root, source
+
+    def adopt(self, *roots):
+        return worker.main(["adopt", "--module", str(HERE), "--state-dir", str(self.watcher.state),
+                            "--scan-dir", str(self.scan), *(str(root) for root in roots)])
+
+    def test_only_explicit_native_roots_merge_with_prefix_sources_and_persist(self):
+        native, _ = self.legacy_source()
+        codex, _ = self.legacy_source("legacy-codex", "codex")
+        ignored, _ = self.legacy_source("not-opted-in")
+        self.watcher.scan()
+        self.assertEqual(set(self.watcher.roots), {str(self.root)})
+        self.assertEqual(self.adopt(native), 0)
+        self.assertEqual(self.adopt(codex, native), 0)
+        manifest = self.watcher.state / worker.ADOPTED_ROOTS_NAME
+        self.assertEqual(worker.read_json(manifest), {"v": 1, "roots": sorted((str(native), str(codex)))})
+        self.assertEqual(stat.S_IMODE(manifest.stat().st_mode), 0o600)
+        self.assertEqual(manifest.stat().st_nlink, 1)
+        self.assertEqual(list(manifest.parent.glob(".adopt-*")), [])
+        iterdir = Path.iterdir
+        with mock.patch.object(Path, "iterdir", autospec=True, side_effect=iterdir) as listing:
+            self.watcher.scan()
+        self.assertEqual([call.args[0] for call in listing.call_args_list], [self.scan])
+        self.assertEqual(set(self.watcher.roots), {str(self.root), str(native), str(codex)})
+        self.assertNotIn(str(ignored), self.watcher.roots)
+        self.watcher.scan({ignored})
+        self.assertNotIn(str(ignored), self.watcher.roots)
+
+    def test_restart_reloads_allowlist_and_the_same_native_workspace_layout(self):
+        root, _ = self.legacy_source()
+        layout = {"v": 2, "controller": "lua", "panel": "previous", "width": 31, "hidden": True}
+        private_write(root / "workspace.json", layout)
+        self.assertEqual(self.adopt(root), 0)
+        for _ in range(2):
+            events = []
+            watcher = worker.Watcher(HERE, emit=events.append)
+            try:
+                watcher.scan()
+                event = next(event for event in events if event.get("root") == str(root))
+                self.assertEqual(event["layout"], layout)
+                self.assertTrue((root / "control.sock").exists())
+            finally:
+                watcher.close()
+            self.assertFalse((root / "control.sock").exists())
+            self.assertEqual(worker.read_json(root / "workspace.json"), layout)
+
+    def test_external_root_json_events_refresh_incrementally_and_rearm(self):
+        root, source = self.legacy_source()
+        ignored, _ = self.legacy_source("not-opted-in")
+        self.assertEqual(self.adopt(root), 0)
+        self.watcher.scan()
+        source["display"]["seq"] += 1
+        worker.atomic_json(root, "root.json", source)
+        with mock.patch.object(self.watcher.events, "drain", return_value={root / "root.json"}):
+            with mock.patch.object(self.watcher, "scan", wraps=self.watcher.scan) as scan:
+                with mock.patch.object(self.watcher.events, "sync") as sync:
+                    self.watcher.file_events()
+        scan.assert_called_once_with({root})
+        self.assertEqual(self.events[-1]["source"]["display"]["seq"], source["display"]["seq"])
+        self.assertIn(root / "root.json", sync.call_args.args[0])
+        self.assertNotIn(ignored, sync.call_args.args[0])
+
+    def test_adopt_records_only_and_obeys_the_existing_workspace_lock(self):
+        root, source = self.legacy_source()
+        lock = worker.lock_file(root, "workspace.lock")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with mock.patch.object(worker, "connect_request", side_effect=AssertionError("no daemon adoption")):
+                with mock.patch.object(worker.subprocess, "Popen", side_effect=AssertionError("must not start")):
+                    self.assertEqual(self.adopt(root), 0)
+            self.watcher.scan()
+            self.assertNotIn(str(root), self.watcher.roots)
+            self.assertFalse((root / "control.sock").exists())
+        finally:
+            os.close(lock)
+        self.watcher.scan()
+        self.assertTrue(self.watcher.roots[str(root)]["active"])
+        contender = worker.Watcher(HERE, emit=lambda event: None, state_dir=self.base / "other-state")
+        try:
+            private_write(contender.state / worker.ADOPTED_ROOTS_NAME, {"v": 1, "roots": [str(root)]})
+            contender.scan()
+            self.assertNotIn(str(root), contender.roots)
+        finally:
+            contender.close()
+        source["closed"] = True
+        self.save(source, root)
+        self.watcher.scan({root})
+        self.assertFalse(self.watcher.roots[str(root)]["active"])
+        self.assertFalse((root / "control.sock").exists())
+        self.assertEqual(self.events[-1], {"type": "gone", "root": str(root)})
+
+    def test_dead_sources_are_not_adopted_or_mounted_after_restart(self):
+        root, _ = self.legacy_source()
+        self.assertEqual(self.adopt(root), 0)
+        with mock.patch.object(worker, "alive", return_value=False):
+            with self.assertRaisesRegex(ValueError, "ended"):
+                worker.adopt(HERE, self.watcher.state, self.scan, [root])
+            self.watcher.scan()
+        self.assertNotIn(str(root), self.watcher.roots)
+        self.assertFalse((root / "control.sock").exists())
+
+    def test_adopt_rejects_legacy_versions_standalone_and_closed_snapshots_atomically(self):
+        good, _ = self.legacy_source()
+        root, original = self.legacy_source("invalid")
+        invalid = [dict(original, v=version) for version in (1, 2)]
+        invalid.extend(dict(original, provider=provider) for provider in ("omp-cli", "agy"))
+        invalid.extend((dict(original, provider="codex", nativeExecutable=sys.executable),
+                        dict(original, provider="codex"),
+                        dict(original, closed=True),
+                        dict(original, anchor="wrong")))
+        for source in invalid:
+            with self.subTest(source=source):
+                self.save(source, root)
+                with self.assertRaises(ValueError):
+                    worker.adopt(HERE, self.watcher.state, self.scan, [good, root])
+                self.assertFalse((self.watcher.state / worker.ADOPTED_ROOTS_NAME).exists())
+        self.assertFalse((good / "control.sock").exists())
+
+    def test_adopt_requires_canonical_private_direct_roots_and_absolute_options(self):
+        root, _ = self.legacy_source()
+        alias = self.legacy / "alias"
+        alias.symlink_to(root, target_is_directory=True)
+        parent_alias = self.base / "legacy-alias"
+        parent_alias.symlink_to(self.legacy, target_is_directory=True)
+        nested = self.legacy / "nested"
+        nested.mkdir(mode=0o700)
+        nested_root, _ = self.make_source("nested", parent=nested)
+        for invalid in (root.name, alias, parent_alias / root.name, nested_root, self.root):
+            with self.subTest(root=invalid), self.assertRaises((OSError, ValueError)):
+                worker.adopt(HERE, self.watcher.state, self.scan, [invalid])
+        for index in range(3):
+            values = [HERE, self.watcher.state, self.scan]
+            values[index] = "relative"
+            with self.subTest(option=index), self.assertRaisesRegex(ValueError, "absolute"):
+                worker.adopt(*values, [root])
+        root.chmod(0o755)
+        with self.assertRaises(ValueError):
+            worker.adopt(HERE, self.watcher.state, self.scan, [root])
+        root.chmod(0o700)
+        lstat = Path.lstat
+        def foreign_owner(path, **kwargs):
+            if path == root:
+                return mock.Mock(st_mode=stat.S_IFDIR | 0o700, st_uid=os.getuid() + 1)
+            return lstat(path, **kwargs)
+        with mock.patch.object(Path, "lstat", autospec=True, side_effect=foreign_owner):
+            with self.assertRaisesRegex(ValueError, "owned"):
+                worker.adopt(HERE, self.watcher.state, self.scan, [root])
+        (root / "root.json").chmod(0o644)
+        with self.assertRaises(ValueError):
+            worker.adopt(HERE, self.watcher.state, self.scan, [root])
+
+    def test_bad_allowlisted_roots_do_not_register_or_poison_matching(self):
+        duplicate, _ = self.legacy_source("anchor")
+        invalid, source = self.legacy_source("invalid", "codex")
+        source["nativeExecutable"] = sys.executable
+        self.save(source, invalid)
+        self.assertEqual(self.adopt(duplicate), 0)
+        private_write(self.watcher.state / worker.ADOPTED_ROOTS_NAME,
+                      {"v": 1, "roots": [str(duplicate), str(invalid), str(self.scan), "relative", None]})
+        self.watcher.scan()
+        self.assertNotIn(str(invalid), self.watcher.roots)
+        self.assertIn(str(duplicate), self.watcher.roots)
+        private_write(duplicate / "root.json", {"v": 2})
+        self.watcher.target_request({"type": "request", "session": "session", "anchor": "anchor",
+                                     "view": "panel", "request": {"type": "show"}}, None)
+        self.assertEqual(self.events[-1]["root"], str(self.root))
+        self.assertEqual(self.events[-1]["type"], "request")
 
 
 class ProjectWorkerTests(Fixture):
