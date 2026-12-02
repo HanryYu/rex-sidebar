@@ -12,7 +12,7 @@ cd rex-sidebar
 python3 install.py install
 ```
 
-Access to the GitHub repository is required while it is private. The installer adds `rex-sidebar` to `~/.local/bin` and a managed block to Rex's `init.lua`. Add `~/.local/bin` to your `PATH` if needed. Run the installer again to update; use `python3 install.py status` to see the installation. `python3 install.py install --help` lists custom configuration paths and binary overrides.
+The installer adds `rex-sidebar` to `~/.local/bin` and a managed block to Rex's `init.lua`. Add `~/.local/bin` to your `PATH` if needed. Run the installer again to update; use `python3 install.py status` to see the installation. `python3 install.py install --help` lists custom configuration paths and binary overrides.
 
 Run the installer with `--no-reload` if the server is stopped. Rex will pick up the configuration when it next starts, or when you run `rex config reload` on the running server.
 
