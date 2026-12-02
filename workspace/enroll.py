@@ -39,12 +39,13 @@ def automatic_provider(owner):
         return None
     if path.name == "codex":
         if (path.is_relative_to(home / ".codex/packages/standalone")
-                or any(path.is_relative_to(prefix / family / "codex")
-                       for prefix in BREW_PREFIXES for family in ("Cellar", "Caskroom"))
+                or any(path.parent == prefix / "bin" or path.is_relative_to(prefix / "Cellar/codex")
+                       or path.is_relative_to(prefix / "Caskroom/codex") for prefix in BREW_PREFIXES)
                 or re.search(r"/node_modules/@openai/codex(?:-[^/]+)?/", str(path))):
             return "codex"
     if path.name in ("agy", "antigravity") and any(
-            path.is_relative_to(prefix / "Caskroom/antigravity-cli") for prefix in BREW_PREFIXES):
+            path.parent == prefix / "bin" or path.is_relative_to(prefix / "Caskroom/antigravity-cli")
+            for prefix in BREW_PREFIXES):
         return "agy"
     return None
 

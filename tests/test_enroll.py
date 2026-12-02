@@ -616,6 +616,14 @@ class Enrollment(unittest.TestCase):
         self.assertEqual(list(self.scan.iterdir()), [])
         show.assert_not_called()
 
+    def test_agy_can_update_the_executable_in_place_without_a_cask_symlink(self):
+        binary = self.directory / "brew/bin/agy"
+        binary.parent.mkdir(parents=True)
+        binary.write_text("updated executable")
+        with mock.patch.object(enroll, "BREW_PREFIXES", (self.directory / "brew",)):
+            self.assertEqual(enroll.automatic_provider(dict(self.owner, path=str(binary))), "agy")
+            self.assertIsNone(enroll.automatic_provider(dict(self.owner, path=str(self.directory / "agy"))))
+
     def test_watcher_failure_preserves_detail_and_discovery_timeout_explains_retry(self):
         identity = (WINDOW, self.owner, "codex")
         with mock.patch.object(enroll, "foreground", return_value=identity), \
