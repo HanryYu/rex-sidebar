@@ -96,7 +96,7 @@ rex.on("terminal.process_changed", function(ctx, ev)
   local attempt, err = rex.exec.start({python, "-B", module .. "/enroll.py",
     "--module", module, "--state-dir", state_dir, "--scan-dir", scan_dir,
     "--rex", rex.args.rex_binary or "rex", "--session", session, "--anchor", anchor,
-    "--auto-pid", tostring(owner.pid)}, {stdout = false, stderr = false, timeout = 14})
+    "--auto-pid", tostring(owner.pid)}, {detach = true, stdout = false, stderr = false, timeout = 14})
   if attempt then candidates[anchor] = owner.pid else log(err) end
 end)
 rex.on("block_closed", function(_, ev) candidates[ev.block_id] = nil end)
