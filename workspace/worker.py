@@ -150,11 +150,13 @@ def validate_source(root, live=True):
     if provider != "omp" and (source.get("agents") != [] or source.get("capabilities")):
         raise ValueError("Only native OMP may publish subagents or capabilities")
     if provider == "omp":
-        for field in ("ompExecutable", "sessionFile"):
-            value = source.get(field)
-            if not isinstance(value, str) or not os.path.isabs(value) or "\0" in value:
-                raise ValueError("source " + field + " must be absolute")
-        executable = Path(source["ompExecutable"])
+        executable = source.get("ompExecutable")
+        if not isinstance(executable, str) or not os.path.isabs(executable) or "\0" in executable:
+            raise ValueError("source ompExecutable must be absolute")
+        session_file = source.get("sessionFile")
+        if session_file is not None and (not isinstance(session_file, str) or not os.path.isabs(session_file) or "\0" in session_file):
+            raise ValueError("source sessionFile must be absolute when present")
+        executable = Path(executable)
         if not executable.is_file() or not os.access(executable, os.X_OK):
             raise ValueError("source OMP executable is no longer available")
     if not isinstance(source.get("taskId"), str) or not source["taskId"]:

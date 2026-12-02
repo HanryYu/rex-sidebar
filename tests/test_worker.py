@@ -301,12 +301,17 @@ class SecurityTests(Fixture):
         with self.assertRaisesRegex(ValueError, "task ownership"):
             worker.validate_source(self.root)
 
-    def test_source_without_native_session_metadata_is_not_adopted(self):
+    def test_native_omp_without_a_transcript_still_offers_project_controls(self):
         del self.source[1]["sessionFile"]
+        self.source[1]["capabilities"] = {"scriptCuration": True}
         self.save()
         self.watcher.scan()
-        self.assertNotIn(str(self.root), self.watcher.roots)
-        self.assertFalse((self.root / "control.sock").exists())
+        self.assertEqual(self.events[-1]["source"]["capabilities"], {"scriptCuration": True})
+        self.assertTrue((self.root / "control.sock").exists())
+        self.source[1]["sessionFile"] = "relative-transcript.jsonl"
+        self.save()
+        self.watcher.scan()
+        self.assertEqual(self.events[-1]["type"], "gone")
 
 
     def test_curation_mailbox_binds_live_source_and_is_private_exclusive_atomic(self):

@@ -31,7 +31,7 @@ In a Rex terminal, change to your project and run one of these commands:
 | oh-my-pi (OMP) | `rex-sidebar omp` | Standard OMP gets project controls. OMP builds with the native `rex-view` bridge also show subagents and read-only transcript panes. |
 | Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; automatic tab naming is opt-in. |
 
-Arguments after the agent name are for the native CLI. For example, `rex-sidebar claude -- --help` shows Claude Code's help. Use the installer's `--<agent>-bin` option to pin a particular executable, such as `--claude-bin` or `--opencode-bin`. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
+Arguments after the agent name are for the native CLI. For example, `rex-sidebar claude -- --help` shows Claude Code's help. By default, wrappers resolve the agent on `PATH` at launch, so switching versions does not require a sidebar reinstall. Use `--<agent>-bin PATH` when installing to pin a particular executable, or `--<agent>-bin auto` to clear an existing pin. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
 
 If you already have a `rex-omp` distribution with the native bridge, reuse its executable:
 
@@ -40,7 +40,7 @@ python3 install.py install --omp-bin "$(command -v rex-omp)"
 rex-sidebar omp
 ```
 
-The sidebar opens on the right. Use **Toggle Sidebar** in Rex's command palette to open or hide it. **Show Sidebar** and **Hide Sidebar** are also available. Showing the sidebar can attach to a supported agent already running in the current Rex pane. Pressing `q` hides the sidebar without stopping project commands.
+The sidebar opens on the right. Known native Codex and AGY installations can also open it when launched directly in Rex. A managed `rex-omp` launch that publishes its native workspace outside the standalone sidebar can be attached automatically. Use **Toggle Sidebar** in Rex's command palette to open or hide it. **Show Sidebar** and **Hide Sidebar** are also available. Showing the sidebar can attach to a supported agent already running in the current Rex pane. Pressing `q` hides the sidebar without stopping project commands.
 
 For Claude Code and OpenCode, **Show Sidebar** also attaches to a verified, already-running local native session. Headless modes and sessions attached to another server do not get a project sidebar. To use the sidebar with a Claude worktree, enter that checkout first, then run `rex-sidebar claude` without `--worktree`; the wrapper cannot infer where Claude will create a new checkout.
 
@@ -52,7 +52,7 @@ Use `rex-sidebar pi` when starting Pi. Some Pi releases replace their process ar
 
 Open **Sidebar Settings** from the Rex command palette, or run `rex-sidebar settings` in a terminal. Settings are saved on the Rex host and shared across its tabs:
 
-- **Show automatically:** choose which wrapped agents open the sidebar on launch. All supported agents are enabled by default. Upgrades enable new agents without resetting previous choices. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
+- **Show automatically:** choose which agents open the sidebar on launch. All supported agents are enabled by default. Upgrades enable new agents without resetting previous choices. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
 - **Default editor:** choose Cursor, VS Code, Zed, or **Automatic**, which uses the first available editor in that order. Editors run on the project host. If your chosen editor is unavailable, the sidebar says so rather than opening a different app.
 - **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
 

@@ -349,6 +349,9 @@ function Controller:show(state, keep_window)
   end
   local source = state.source
   local moved, owner = false, ui.anchor_owner(window, source.anchor)
+  if keep_window and (source.provider or "omp") == "omp" and not state.window_label then
+    state.custom_label = true
+  end
   if has_neighbor and (source.provider or "omp") == "omp" then
     local label = window_label(state)
     local created = self:call("session.new_window", { session_id = source.session,

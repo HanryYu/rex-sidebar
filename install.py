@@ -284,6 +284,12 @@ def hook_node(prefix, paths):
             for event, action in (("SessionStart", "start"), ("PreInvocation", "prompt"))}
 
 
+def owns_hook(actual, expected):
+    if isinstance(actual, dict) and type(actual.get("enabled")) is bool:
+        actual = {key: value for key, value in actual.items() if key != "enabled"}
+    return actual == expected
+
+
 def check_owned_file(path, expected):
     data = read_file(path)
     if data is not None and (expected is None or digest(data) != expected):
@@ -306,7 +312,7 @@ def locations(args, current):
     for name in ("rex", *AGENTS):
         value = getattr(args, "rex" if name == "rex" else name + "_bin") or previous.get(name)
         if args.action == "install":
-            paths[name] = executable(value, name, required=name == "rex")
+            paths[name] = executable(value, name) if name == "rex" or value not in (None, "auto") else None
         else:
             paths[name] = value
     value = getattr(args, "agy_hooks", None)
@@ -363,9 +369,12 @@ def install(args, prefix, current, paths):
         hook_path = Path(paths["agy_hooks"])
         hooks = read_json(hook_path)
         expected = current.get("hook_node") if current else None
-        if hooks.get(OWNER) != expected:
+        actual = hooks.get(OWNER)
+        if not owns_hook(actual, expected):
             raise InstallError("Refusing an unowned or modified rex-sidebar AGY hook node")
         hooks[OWNER] = hook_node(prefix, paths)
+        if actual is not None and "enabled" in actual:
+            hooks[OWNER]["enabled"] = actual["enabled"]
         edits[hook_path] = (json_bytes(hooks), None)
     for skill_dir in paths["skills"]:
         skill = Path(skill_dir) / "SKILL.md"
@@ -383,7 +392,7 @@ def install(args, prefix, current, paths):
         payload(stage, prefix / "workspace")
         manifest = {"owner": OWNER, "schema": 1, "prefix": str(prefix), "paths": paths,
                     "workspace": tree_hashes(stage), "files": new_files,
-                    "config_block": block.decode(), "hook_node": hooks[OWNER] if hooks else None,
+                    "config_block": block.decode(), "hook_node": hook_node(prefix, paths) if hooks else None,
                     "config_created": current.get("config_created", False) if current else not config.exists(),
                     "config_separator": current.get("config_separator", False) if current else bool(original and not original.endswith(b"\n"))}
         edits[prefix / MARKER] = (json_bytes(manifest), 0o600)
@@ -480,7 +489,7 @@ def uninstall(args, prefix, current, paths):
     if paths["agy_hooks"]:
         hook_path = Path(paths["agy_hooks"])
         hooks = read_json(hook_path)
-        if hooks.get(OWNER) != current.get("hook_node"):
+        if not owns_hook(hooks.get(OWNER), current.get("hook_node")):
             raise InstallError("Refusing to remove a modified AGY hook node")
         del hooks[OWNER]
         edits[hook_path] = (json_bytes(hooks), None)
@@ -505,7 +514,8 @@ def status(prefix, current):
             check_owned_file(safe_path(name), expected)
         config = read_file(Path(current["paths"]["config"])) or b""
         merge_block(config, current["config_block"].encode(), current["config_block"].encode())
-        if current["paths"]["agy_hooks"] and read_json(Path(current["paths"]["agy_hooks"])).get(OWNER) != current["hook_node"]:
+        if current["paths"]["agy_hooks"] and not owns_hook(
+                read_json(Path(current["paths"]["agy_hooks"])).get(OWNER), current["hook_node"]):
             raise InstallError("AGY hook node is missing or modified")
     except InstallError as error:
         problems.append(str(error))
@@ -523,7 +533,7 @@ def parser():
         command.add_argument("--rex-config", help="Rex init.lua file (default: REX_CONFIG or XDG_CONFIG_HOME/rex/init.lua)")
         command.add_argument("--rex", help="Rex executable")
         for name in AGENTS:
-            command.add_argument("--" + name + "-bin", help="Native " + name + " executable")
+            command.add_argument("--" + name + "-bin", help="Native " + name + " executable, or 'auto' to use PATH")
         command.add_argument("--no-reload", action="store_true", help="Do not contact a Rex server")
         if action == "install":
             command.add_argument("--agy-hooks", nargs="?", const=str(Path.home() / ".gemini/config/hooks.json"),

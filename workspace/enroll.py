@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Enroll only the exact, already-running agent foreground of a Rex pane."""
+"""Enroll only the verified coding-agent foreground of a Rex pane."""
 
 import argparse
 import ctypes
@@ -14,14 +14,51 @@ import tempfile
 import time
 import uuid
 
-from worker import (LEGACY_SOURCE_PARENT, ROOT_PATTERN, adopt, digest, private_directory,
-                    read_json, validate_adopted_source, validate_source)
+from worker import (LEGACY_SOURCE_PARENT, ROOT_PATTERN, adopt, alive, digest, private_directory,
+                    read_json, read_preferences, validate_adopted_source, validate_source)
 from launcher import invocation
 
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 NO_WORKSPACE = "no unique workspace matches this session/block"
 PI_PACKAGES = {"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}
 PI_SCRIPTS = ("dist/cli.js", "dist/bundle/cli.js", "dist/bun/cli.js")
+BREW_PREFIXES = (Path("/opt/homebrew"), Path("/usr/local"))
+OMP_CLI = "source/packages/coding-agent/src/cli.ts"
+
+
+def automatic_provider(owner):
+    """Recognize release families without depending on their version directory."""
+    path = Path(owner["path"]).resolve()
+    home = Path.home()
+    script = owner.get("script")
+    if script is not None:
+        runtimes = home / ".local/share/rex-omp/runtimes"
+        if path.name == "bun" and absolute(script) and Path(script).is_relative_to(runtimes):
+            if Path(script).relative_to(runtimes).parts[1:] == Path(OMP_CLI).parts:
+                return "omp-cli"
+        return None
+    if path.name == "codex":
+        if (path.is_relative_to(home / ".codex/packages/standalone")
+                or any(path.is_relative_to(prefix / family / "codex")
+                       for prefix in BREW_PREFIXES for family in ("Cellar", "Caskroom"))
+                or re.search(r"/node_modules/@openai/codex(?:-[^/]+)?/", str(path))):
+            return "codex"
+    if path.name in ("agy", "antigravity") and any(
+            path.is_relative_to(prefix / "Caskroom/antigravity-cli") for prefix in BREW_PREFIXES):
+        return "agy"
+    return None
+
+
+def verified_interactive(owner, provider):
+    executable, argv = process_arguments(owner["pid"])
+    if not absolute(executable) or not os.path.samefile(executable, owner["path"]) or not argv or not argv[0]:
+        raise ValueError("Agent foreground arguments changed during inspection")
+    arguments = argv[1:]
+    if provider == "codex" and any(arg.partition("=")[0] in ("--remote", "--worktree", "-w") for arg in arguments):
+        raise ValueError("Codex invocation does not own a verified local checkout")
+    if not invocation(provider, arguments, observed_cwd=owner.get("cwd"))[0]:
+        raise ValueError("This invocation is not interactive")
+    return dict(owner, _arguments=digest(json.dumps(argv, ensure_ascii=True)))
 
 
 def absolute(value):
@@ -198,7 +235,7 @@ def native_source(session, anchor, owner, provider):
     return dict(owner, _native_root=root, _native_identity=identity), native_provider
 
 
-def foreground(binary, session, anchor, environment):
+def foreground(binary, session, anchor, environment, *, auto=False):
     info = rex_call(binary, environment, "block", "inspect", "-s", session, anchor, "--json")
     block = info.get("block", {})
     if (info.get("session_id") != session or block.get("block_id") != anchor
@@ -215,9 +252,12 @@ def foreground(binary, session, anchor, environment):
     if not absolute(path) or not Path(path).is_file() or not os.access(path, os.X_OK):
         raise ValueError("foreground executable is not an available absolute path")
     name = Path(path).name.lower()
-    provider = {"codex": "codex", "agy": "agy", "antigravity": "agy", "omp": "omp-cli"}.get(name)
+    candidates = {"codex": "codex", "agy": "agy", "antigravity": "agy", "omp": "omp-cli"}
+    provider = automatic_provider(owner) if auto else candidates.get(name)
+    if auto and provider is None:
+        raise ValueError("foreground is not an installed coding agent")
     script = owner.get("script")
-    if script is not None:
+    if not auto and script is not None:
         # A script named like a CLI is not evidence when a shell is running it.
         provider = None
         if absolute(script):
@@ -235,6 +275,8 @@ def foreground(binary, session, anchor, environment):
     native = native_source(session, anchor, owner, provider)
     if native is not None:
         owner, provider = native
+    elif auto and provider != "omp-cli":
+        owner = verified_interactive(owner, provider)
     if provider is None:
         native = native_agent_foreground(owner)
         if native is not None:
@@ -322,13 +364,41 @@ def show(module, state, session, anchor, environment):
         raise ValueError(result.stderr.strip() or "Workspace request failed")
 
 
-def enroll(module, binary, state, scan, session, anchor, environment):
+def enroll(module, binary, state, scan, session, anchor, environment, *, auto_pid=None):
     if not re.fullmatch("session:" + UUID, session) or not re.fullmatch("block:" + UUID, anchor):
         raise ValueError("exact Rex session and anchor IDs are required")
     if environment.get("REX_SERVER") and not environment["REX_SERVER"].startswith("unix:///"):
         raise ValueError("enrollment requires the local Unix Rex server")
     state = local_directory(state)
     scan = local_directory(scan, create=True)
+    if auto_pid is not None:
+        first = foreground(binary, session, anchor, environment, auto=True)
+        if first[1]["pid"] != auto_pid or matching_sources(scan, session, anchor):
+            return
+        if first[2].removesuffix("-cli") not in read_preferences(state)["autoShow"]:
+            return
+        if first[2] == "omp-cli":
+            # A native bridge initializes after the foreground event. Wait only
+            # for this PID/anchor, and never create a competing OMP source.
+            name = f"rsv-{os.getuid()}-{auto_pid}-{digest(anchor)[:10]}"
+            root = LEGACY_SOURCE_PARENT / name
+            deadline = time.monotonic() + 6
+            while not os.path.lexists(root / "root.json"):
+                if (scan / name).exists() or not alive(auto_pid) or time.monotonic() >= deadline:
+                    return
+                time.sleep(0.1)
+            native = native_source(session, anchor, first[1], first[2])
+            if native is None:
+                return
+            first = (first[0], *native)
+        current = foreground(binary, session, anchor, environment, auto=True)
+        if not same_owner(first, current) or matching_sources(scan, session, anchor):
+            return
+        if native_root := current[1].get("_native_root"):
+            adopt(module, state, scan, [native_root])
+        else:
+            publish(scan, session, anchor, current[1], current[2], environment)
+        return
     first = foreground(binary, session, anchor, environment)
     sources = matching_sources(scan, session, anchor)
     if len(sources) > 1:
@@ -371,13 +441,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("module", "rex", "state-dir", "scan-dir", "session", "anchor"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--auto-pid", type=int)
     args = parser.parse_args(argv)
     try:
         if not absolute(args.module) or not args.rex or "\0" in args.rex:
             raise ValueError("module must be absolute and Rex command must be nonempty")
-        enroll(Path(args.module), args.rex, Path(args.state_dir), Path(args.scan_dir), args.session, args.anchor, dict(os.environ))
+        enroll(Path(args.module), args.rex, Path(args.state_dir), Path(args.scan_dir), args.session, args.anchor,
+               dict(os.environ), auto_pid=args.auto_pid)
         return 0
     except (OSError, ValueError, TypeError, subprocess.SubprocessError) as error:
+        if args.auto_pid is not None:
+            return 0  # A foreground change or unsupported invocation is not a user action.
         print(str(error), file=sys.stderr)
         return 1
 

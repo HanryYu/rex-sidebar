@@ -561,6 +561,61 @@ class Enrollment(unittest.TestCase):
                 self.register()
         publish.assert_not_called()
 
+    def test_automatic_enrollment_tracks_native_releases_but_not_headless_or_opted_out(self):
+        paths = {
+            "codex": self.directory / ".codex/packages/standalone/releases/new/bin/codex",
+            "agy": self.directory / "brew/Caskroom/antigravity-cli/new/antigravity",
+        }
+        for path in paths.values():
+            path.parent.mkdir(parents=True)
+            path.write_text("native fixture")
+            path.chmod(0o700)
+        with mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "BREW_PREFIXES", (self.directory / "brew",)), \
+                mock.patch.object(enroll, "show") as show:
+            for provider, path in paths.items():
+                owner = dict(self.owner, path=str(path))
+                for argv in (["exec", "fixture"] if provider == "codex" else ["--print", "fixture"],
+                             ["--remote", "wss://outside.invalid"] if provider == "codex" else ["--version"]):
+                    with self.inspect(self.process(owner)), \
+                            mock.patch.object(enroll, "process_arguments", return_value=(str(path), [str(path), *argv])):
+                        with self.assertRaisesRegex(ValueError, "not interactive|local checkout"):
+                            self.register(auto_pid=owner["pid"])
+                with self.inspect(self.process(owner)), \
+                        mock.patch.object(enroll, "process_arguments", return_value=(str(path), [str(path)])):
+                    self.register(auto_pid=owner["pid"] + 1)
+                    self.assertEqual(list(self.scan.iterdir()), [])
+                with self.inspect(self.process(owner)), \
+                        mock.patch.object(enroll, "process_arguments", return_value=(str(path), [str(path)])), \
+                        mock.patch.object(enroll, "read_preferences", return_value={"autoShow": []}):
+                    self.register(auto_pid=owner["pid"])
+                    self.assertEqual(list(self.scan.iterdir()), [])
+                with self.native_inspection(owner), \
+                        mock.patch.object(enroll, "process_arguments", return_value=(str(path), [str(path)])):
+                    self.register(auto_pid=owner["pid"])
+                root, = self.scan.iterdir()
+                source = worker.validate_source(root)[1]
+                self.assertEqual(source["provider"], provider)
+                self.assertEqual(source["display"], {"action": "show", "seq": 0, "width": 20})
+                (root / "root.json").unlink()
+                root.rmdir()
+        show.assert_not_called()
+
+    def test_automatic_native_omp_uses_bridge_and_keeps_its_identity(self):
+        bun = self.directory / "bun"
+        bun.write_text("native fixture")
+        bun.chmod(0o700)
+        script = self.directory / ".local/share/rex-omp/runtimes/new/source/packages/coding-agent/src/cli.ts"
+        owner = dict(self.owner, path=str(bun), script=str(script))
+        root, source = self.native_root(sessionFile=None, capabilities={"scriptCuration": True})
+        with self.native_inspection(owner), mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "show") as show:
+            self.register(auto_pid=owner["pid"])
+        self.assertEqual(worker.read_adopted_roots(self.state), {root})
+        self.assertEqual(worker.read_json(root / "root.json"), source)
+        self.assertEqual(list(self.scan.iterdir()), [])
+        show.assert_not_called()
+
     def test_watcher_failure_preserves_detail_and_discovery_timeout_explains_retry(self):
         identity = (WINDOW, self.owner, "codex")
         with mock.patch.object(enroll, "foreground", return_value=identity), \

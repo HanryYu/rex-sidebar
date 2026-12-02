@@ -523,6 +523,7 @@ local adopted = fixture(true)
 adopted.c:event {type = "source", root = "/private/root", source = clone(adopted.source), preserve_window = true}
 check(adopted.state().panel and adopted.locate("main") == adopted.locate("unrelated") and #adopted.view.windows == 1,
   "adoption shows the OMP sidebar without moving the owning conversation")
+check(adopted.view.windows[1].label == "Window 12345678", "adoption does not rename the existing tab")
 
 local startup = fixture(false)
 startup.source.display.seq = 0

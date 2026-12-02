@@ -127,18 +127,21 @@ class InstallerTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--pi-bin") + 1], str(pi))
         self.assertEqual(self.installed()["paths"]["pi"], str(pi))
 
-    def test_pi_is_discovered_without_resolving_away_its_npm_bin_symlink(self):
-        npm = self.root / "npm bin"
-        npm.mkdir()
-        script = self.root / "installed package/cli.js"
-        script.parent.mkdir()
-        script.write_text("#!/usr/bin/env node\n")
-        script.chmod(0o700)
-        pi = npm / "pi"
-        pi.symlink_to(script)
-        with mock.patch.dict(os.environ, {"PATH": str(npm)}):
-            installed = self.installed()
-        self.assertEqual(installed["paths"]["pi"], str(pi))
+    def test_default_follows_path_and_auto_clears_an_existing_pin(self):
+        bin_dir = self.root / "old bin"
+        bin_dir.mkdir()
+        binary = bin_dir / "codex"
+        binary.write_text("#!/bin/sh\n")
+        binary.chmod(0o700)
+        with mock.patch.dict(os.environ, {"PATH": str(bin_dir)}):
+            state = self.installed()
+        self.assertIsNone(state["paths"]["codex"])
+        self.assertNotIn("--codex-bin", (self.bin_dir / "rex-sidebar").read_text())
+        self.installed("--codex-bin", str(binary))
+        self.assertEqual(self.installed()["paths"]["codex"], str(binary))
+        binary.unlink()
+        self.assertIsNone(self.installed("--codex-bin", "auto")["paths"]["codex"])
+        self.assertNotIn("--codex-bin", (self.bin_dir / "rex-sidebar").read_text())
 
     def test_claude_and_opencode_are_added_to_an_existing_installation(self):
         legacy = self.installed()
@@ -224,6 +227,21 @@ class InstallerTests(unittest.TestCase):
         self.installed()
         self.perform(self.arguments("uninstall"))
         self.assertEqual(json.loads(hooks.read_bytes()), legacy)
+
+    def test_agy_hook_toggle_survives_install_without_allowing_command_changes(self):
+        hooks = self.home / ".gemini/config/hooks.json"
+        hooks.parent.mkdir(parents=True)
+        state = self.installed("--agy-hooks")
+        saved = json.loads(hooks.read_text())
+        saved["rex-sidebar"]["enabled"] = False
+        hooks.write_text(json.dumps(saved))
+        self.assertTrue(installer.status(self.prefix, state)["healthy"])
+        self.installed()
+        self.assertEqual(json.loads(hooks.read_text()), saved)
+        saved["rex-sidebar"]["SessionStart"][0]["command"] = "unmanaged"
+        hooks.write_text(json.dumps(saved))
+        with self.assertRaisesRegex(installer.InstallError, "modified"):
+            self.installed()
 
     def test_unowned_hook_node_is_never_overwritten(self):
         hooks = self.root / "hooks.json"
