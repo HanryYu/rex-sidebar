@@ -14,39 +14,137 @@ import tempfile
 import time
 import uuid
 
-from worker import (LEGACY_SOURCE_PARENT, ROOT_PATTERN, adopt, alive, digest, private_directory,
-                    read_json, read_preferences, validate_adopted_source, validate_source)
+from worker import (LEGACY_SOURCE_PARENT, ROOT_PATTERN, adopt, adoption_path, alive, digest,
+                    private_directory, read_json, read_preferences, register_pending_native,
+                    validate_adopted_source, validate_source)
 from launcher import invocation
 
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 NO_WORKSPACE = "no unique workspace matches this session/block"
 PI_PACKAGES = {"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}
+OMP_PACKAGES = {"@oh-my-pi/pi-coding-agent"}
 PI_SCRIPTS = ("dist/cli.js", "dist/bundle/cli.js", "dist/bun/cli.js")
 BREW_PREFIXES = (Path("/opt/homebrew"), Path("/usr/local"))
 OMP_CLI = "source/packages/coding-agent/src/cli.ts"
+
+
+def _under_brew(path, *families):
+    for prefix in BREW_PREFIXES:
+        resolved_prefix = prefix.resolve() if prefix.exists() else prefix
+        if path.parent == resolved_prefix / "bin" or path.parent == prefix / "bin":
+            return True
+        for family in families:
+            if path.is_relative_to(resolved_prefix / family) or path.is_relative_to(prefix / family):
+                return True
+    return False
+
+
+def is_rex_omp_runtime(owner):
+    script = owner.get("script")
+    if not absolute(script):
+        return False
+    path = Path(owner["path"]).resolve()
+    if path.name != "bun":
+        return False
+    runtimes = Path.home() / ".local/share/rex-omp/runtimes"
+    resolved_runtimes = runtimes.resolve() if runtimes.exists() else runtimes
+    resolved_script = Path(script).resolve()
+    for base in (runtimes, resolved_runtimes):
+        if resolved_script.is_relative_to(base) and resolved_script.relative_to(base).parts[1:] == Path(OMP_CLI).parts:
+            return True
+    return False
+
+
+def omp_package_entry(path):
+    """Recognize installed official @oh-my-pi/pi-coding-agent JS/TS scripts."""
+    try:
+        resolved = Path(path).resolve()
+        if not resolved.is_file():
+            return False
+    except OSError:
+        return False
+    for ancestor in resolved.parents:
+        metadata = ancestor / "package.json"
+        if not metadata.is_file():
+            continue
+        try:
+            if metadata.stat().st_size > 1024 * 1024:
+                return False
+            package = json.loads(metadata.read_text())
+            if isinstance(package, dict) and package.get("name") in OMP_PACKAGES:
+                return True
+        except (OSError, ValueError, TypeError):
+            return False
+        return False
+    return False
 
 
 def automatic_provider(owner):
     """Recognize release families without depending on their version directory."""
     path = Path(owner["path"]).resolve()
     home = Path.home()
+    resolved_home = home.resolve() if home.exists() else home
     script = owner.get("script")
+    if is_rex_omp_runtime(owner):
+        return "omp-cli"
     if script is not None:
-        runtimes = home / ".local/share/rex-omp/runtimes"
-        if path.name == "bun" and absolute(script) and Path(script).is_relative_to(runtimes):
-            if Path(script).relative_to(runtimes).parts[1:] == Path(OMP_CLI).parts:
+        if not absolute(script):
+            return None
+        resolved_script = Path(script).resolve()
+        name = path.name.lower()
+        if re.fullmatch(r"python(?:[0-9]+(?:\.[0-9]+)*)?", name):
+            allowed = {base / rel for base in (home, resolved_home)
+                       for rel in (".local/bin/agy", ".gemini/antigravity-cli/omp-theme.py")}
+            if Path(script) in allowed or resolved_script in {item.resolve() for item in allowed}:
+                return "agy"
+        if name in {"node", "nodejs", "bun"}:
+            if pi_entry(script):
+                return "pi"
+            if omp_package_entry(script):
                 return "omp-cli"
         return None
     if path.name == "codex":
-        if (path.is_relative_to(home / ".codex/packages/standalone")
-                or any(path.parent == prefix / "bin" or path.is_relative_to(prefix / "Cellar/codex")
-                       or path.is_relative_to(prefix / "Caskroom/codex") for prefix in BREW_PREFIXES)
+        if (any(path.is_relative_to(base / ".codex/packages/standalone") or path.parent == base / ".local/bin"
+                for base in (home, resolved_home))
+                or _under_brew(path, "Cellar/codex", "Caskroom/codex")
                 or re.search(r"/node_modules/@openai/codex(?:-[^/]+)?/", str(path))):
             return "codex"
-    if path.name in ("agy", "antigravity") and any(
-            path.parent == prefix / "bin" or path.is_relative_to(prefix / "Caskroom/antigravity-cli")
-            for prefix in BREW_PREFIXES):
-        return "agy"
+    if path.name in ("agy", "antigravity"):
+        if (_under_brew(path, "Cellar/antigravity-cli", "Caskroom/antigravity-cli", "Caskroom/agy")
+                or any(path.parent == base / ".local/bin"
+                       or path.is_relative_to(base / ".antigravity")
+                       or path.is_relative_to(base / ".gemini/antigravity-cli")
+                       for base in (home, resolved_home))):
+            return "agy"
+    if path.name in ("claude", "claude.exe"):
+        if (_under_brew(path, "Cellar/claude", "Cellar/claude-code", "Caskroom/claude", "Caskroom/claude-code")
+                or any(path.parent == base / ".local/bin"
+                       or path.is_relative_to(base / ".claude")
+                       or path.is_relative_to(base / ".local/share/claude")
+                       for base in (home, resolved_home))
+                or "/node_modules/@anthropic-ai/claude-code/" in str(path)):
+            return "claude"
+    if re.fullmatch(r"\d+\.\d+\.\d+", path.name) and any(
+            path.parent == base / ".local/share/claude/versions" for base in (home, resolved_home)):
+        return "claude"
+    if path.name == "opencode":
+        if (_under_brew(path, "Cellar/opencode", "Caskroom/opencode")
+                or any(path.parent in (base / ".opencode/bin", base / ".local/bin", base / ".bun/bin")
+                       or path.is_relative_to(base / ".opencode")
+                       for base in (home, resolved_home))
+                or re.search(r"/node_modules/opencode(?:-[^/]+)?/", str(path))):
+            return "opencode"
+    if path.name == "omp":
+        if (_under_brew(path, "Cellar/omp", "Caskroom/omp", "Cellar/oh-my-pi", "Caskroom/oh-my-pi")
+                or any(path.parent in (base / ".local/bin", base / ".bun/bin")
+                       or path.is_relative_to(base / ".omp")
+                       for base in (home, resolved_home))
+                or "/node_modules/@oh-my-pi/pi-coding-agent/" in str(path)):
+            return "omp-cli"
+    if pi_entry(path, compiled=True):
+        return "pi"
+    if path.name.lower() in {"node", "nodejs", "bun"} and owner.get("argv0") == "pi":
+        return "pi"
     return None
 
 
@@ -54,10 +152,23 @@ def verified_interactive(owner, provider):
     executable, argv = process_arguments(owner["pid"])
     if not absolute(executable) or not os.path.samefile(executable, owner["path"]) or not argv or not argv[0]:
         raise ValueError("Agent foreground arguments changed during inspection")
-    arguments = argv[1:]
-    if provider == "codex" and any(arg.partition("=")[0] in ("--remote", "--worktree", "-w") for arg in arguments):
+    if owner.get("script") is not None:
+        if len(argv) < 2 or not argv[1]:
+            raise ValueError("Agent foreground script arguments cannot be verified")
+        script = Path(argv[1])
+        if not script.is_absolute():
+            if not absolute(owner.get("cwd")):
+                raise ValueError("Agent foreground cwd is unavailable")
+            script = Path(owner["cwd"]) / script
+        if not os.path.samefile(script, owner["script"]):
+            raise ValueError("Agent foreground script changed during inspection")
+        arguments = argv[2:]
+    else:
+        arguments = argv[1:]
+    cli_provider = "omp" if provider == "omp-cli" else provider
+    if cli_provider == "codex" and any(arg.partition("=")[0] in ("--remote", "--worktree", "-w") for arg in arguments):
         raise ValueError("Codex invocation does not own a verified local checkout")
-    if not invocation(provider, arguments, observed_cwd=owner.get("cwd"))[0]:
+    if not invocation(cli_provider, arguments, observed_cwd=owner.get("cwd"))[0]:
         raise ValueError("This invocation is not interactive")
     return dict(owner, _arguments=digest(json.dumps(argv, ensure_ascii=True)))
 
@@ -208,14 +319,21 @@ def native_agent_foreground(owner):
         raise ValueError("This " + provider + " invocation does not own a local interactive workspace")
     return dict(owner, _arguments=digest(json.dumps(arguments, ensure_ascii=True))), provider
 
-def native_source(session, anchor, owner, provider):
+def native_source(session, anchor, owner, provider, *, allow_incomplete=False):
     # The exact Rex foreground determines the sole legacy candidate. Never scan
     # /private/tmp or infer ownership from an ancestor, argv0 or a process title.
     root = LEGACY_SOURCE_PARENT / f"rsv-{os.getuid()}-{owner['pid']}-{digest(anchor)[:10]}"
     if not os.path.lexists(root):
         return None
     try:
-        root, source = validate_adopted_source(root)
+        canonical_root = adoption_path(root)
+        if allow_incomplete and not os.path.lexists(canonical_root / "root.json"):
+            return None
+        root, source = validate_adopted_source(canonical_root)
+    except FileNotFoundError:
+        if allow_incomplete:
+            return None
+        raise ValueError("native workspace candidate is unsafe or incomplete: root.json is missing") from None
     except (OSError, ValueError, RuntimeError) as error:
         raise ValueError("native workspace candidate is unsafe or incomplete: " + str(error)) from error
     native_provider = source.get("provider", "omp")
@@ -273,11 +391,17 @@ def foreground(binary, session, anchor, environment, *, auto=False):
                             "omp": "omp-cli", "omp.js": "omp-cli"}.get(script_path.name)
                 if str(script_path).endswith("/packages/coding-agent/src/cli.ts"):
                     provider = "omp-cli"
-    native = native_source(session, anchor, owner, provider)
+    native = native_source(session, anchor, owner, provider, allow_incomplete=auto and is_rex_omp_runtime(owner))
     if native is not None:
         owner, provider = native
-    elif auto and provider != "omp-cli":
-        owner = verified_interactive(owner, provider)
+    elif auto:
+        if provider == "pi":
+            pi_owner = pi_foreground(owner)
+            if pi_owner is None:
+                raise ValueError("foreground is not an installed coding agent")
+            owner = pi_owner
+        else:
+            owner = verified_interactive(owner, provider)
     if provider is None:
         native = native_agent_foreground(owner)
         if native is not None:
@@ -294,11 +418,15 @@ def foreground(binary, session, anchor, environment, *, auto=False):
     return block["window_id"], owner, provider
 
 
-def same_owner(first, second):
+def same_owner(first, second, *, allow_session_switch=False):
     def identity(item):
         window, owner, provider = item
+        native_id = owner.get("_native_identity")
+        if allow_session_switch and isinstance(native_id, tuple) and len(native_id) == 6:
+            # Native OMP may switch sessionId during startup (-c / -r) for the same PID.
+            native_id = (*native_id[:4], native_id[5])
         return window, provider, tuple(owner.get(key) for key in (
-            "pid", "user_id", "path", "script", "cwd", "_arguments", "_native_root", "_native_identity"))
+            "pid", "user_id", "path", "script", "cwd", "_arguments", "_native_root")), native_id
 
     return identity(first) == identity(second)
 
@@ -378,22 +506,25 @@ def enroll(module, binary, state, scan, session, anchor, environment, *, auto_pi
             return
         if first[2].removesuffix("-cli") not in read_preferences(state)["autoShow"]:
             return
-        if first[2] == "omp-cli":
-            # A native bridge initializes after the foreground event. Wait only
-            # for this PID/anchor, and never create a competing OMP source.
+        if first[2] == "omp-cli" and is_rex_omp_runtime(first[1]):
+            # A native bridge initializes after the foreground event (and may
+            # wait arbitrarily long in an interactive session picker like -r).
+            # Never create a competing OMP source; verify ownership and either
+            # adopt immediately or hand off to the persistent watcher.
             name = f"rsv-{os.getuid()}-{auto_pid}-{digest(anchor)[:10]}"
-            root = LEGACY_SOURCE_PARENT / name
-            deadline = time.monotonic() + 6
-            while not os.path.lexists(root / "root.json"):
-                if (scan / name).exists() or not alive(auto_pid) or time.monotonic() >= deadline:
-                    return
-                time.sleep(0.1)
-            native = native_source(session, anchor, first[1], first[2])
-            if native is None:
+            if (scan / name).exists() or not alive(auto_pid):
                 return
-            first = (first[0], *native)
+            current = foreground(binary, session, anchor, environment, auto=True)
+            if current[1]["pid"] != auto_pid or current[0] != first[0] or matching_sources(scan, session, anchor):
+                return
+            if native_root := current[1].get("_native_root"):
+                adopt(module, state, scan, [native_root])
+            elif same_owner(first, current) and not (scan / name).exists():
+                register_pending_native(module, state, scan, session, anchor, auto_pid)
+            return
         current = foreground(binary, session, anchor, environment, auto=True)
-        if not same_owner(first, current) or matching_sources(scan, session, anchor):
+        allow_switch = bool(first[1].get("_native_root"))
+        if not same_owner(first, current, allow_session_switch=allow_switch) or matching_sources(scan, session, anchor):
             return
         if native_root := current[1].get("_native_root"):
             adopt(module, state, scan, [native_root])

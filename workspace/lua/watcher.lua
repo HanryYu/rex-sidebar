@@ -85,13 +85,48 @@ assert(python:sub(1, 1) == "/", "python must be absolute")
 assert(state_dir:sub(1, 1) == "/", "state_dir must be absolute")
 assert(scan_dir:sub(1, 1) == "/", "scan_dir must be absolute")
 local candidates = {}
+local function is_auto_candidate(owner)
+  local name = owner.path:match("([^/]+)$")
+  if not name then return false end
+  local lower = name:lower()
+  local script = owner.script
+  if script == nil then
+    if name == "agy" or name == "antigravity" or name == "codex"
+        or name == "claude" or name == "claude.exe"
+        or name == "opencode" or name == "omp" or name == "pi" then
+      return true
+    end
+    if owner.path:find("/.local/share/claude/versions/", 1, true) and name:match("^%d+%.%d+%.%d+$") then
+      return true
+    end
+    if (lower == "node" or lower == "nodejs" or lower == "bun") and owner.argv0 == "pi" then
+      return true
+    end
+    return false
+  end
+  if type(script) ~= "string" then return false end
+  if lower == "bun" and script:match("/packages/coding%-agent/src/cli%.ts$") then return true end
+  if (lower == "node" or lower == "nodejs" or lower == "bun")
+      and (script:find("pi-coding-agent", 1, true) or script:match("/omp%.js$") or script:match("/omp$")) then
+    return true
+  end
+  if lower:match("^python") and (script:match("/%.gemini/antigravity%-cli/omp%-theme%.py$")
+      or script:match("/%.local/bin/agy$")) then
+    return true
+  end
+  return false
+end
 rex.on("terminal.process_changed", function(ctx, ev)
   local owner, anchor, session = ev.foreground, ctx.block_id, ctx.session_id
-  if stopping or not anchor or not session or type(owner) ~= "table"
-      or type(owner.path) ~= "string" or type(owner.pid) ~= "number" then return end
-  local name = owner.path:match("([^/]+)$")
-  if not (owner.script == nil and (name == "agy" or name == "antigravity" or name == "codex")
-      or name == "bun" and type(owner.script) == "string" and owner.script:match("/packages/coding%-agent/src/cli%.ts$")) then return end
+  if stopping or not anchor or not session then return end
+  if type(owner) ~= "table" or type(owner.path) ~= "string" or type(owner.pid) ~= "number" then
+    candidates[anchor] = nil
+    return
+  end
+  if not is_auto_candidate(owner) then
+    if candidates[anchor] ~= owner.pid then candidates[anchor] = nil end
+    return
+  end
   if candidates[anchor] == owner.pid then return end
   local attempt, err = rex.exec.start({python, "-B", module .. "/enroll.py",
     "--module", module, "--state-dir", state_dir, "--scan-dir", scan_dir,

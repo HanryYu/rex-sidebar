@@ -525,6 +525,26 @@ check(adopted.state().panel and adopted.locate("main") == adopted.locate("unrela
   "adoption shows the OMP sidebar without moving the owning conversation")
 check(adopted.view.windows[1].label == "Window 12345678", "adoption does not rename the existing tab")
 
+local retry_adopted = fixture(true)
+local logged = {}
+retry_adopted.api.log = function(msg) logged[#logged + 1] = msg end
+local fail_calls = 0
+local orig_block_call = retry_adopted.api.block.call
+retry_adopted.api.block.call = function(...)
+  fail_calls = fail_calls + 1
+  if fail_calls <= 3 then
+    return nil, 'stream response "control-' .. tostring(100 + fail_calls) .. '" failed: block not found'
+  end
+  return orig_block_call(...)
+end
+retry_adopted.c:event {type = "source", root = "/private/root", source = clone(retry_adopted.source), preserve_window = true}
+retry_adopted.c:tick(1)
+retry_adopted.c:tick(10)
+check(#logged == 1, "identical control-id errors are deduplicated instead of flooding the watcher log")
+retry_adopted.c:tick(40)
+check(retry_adopted.state().panel and retry_adopted.locate("main") == retry_adopted.locate("unrelated")
+  and #retry_adopted.view.windows == 1, "retried adoption still preserves the original tab")
+
 local startup = fixture(false)
 startup.source.display.seq = 0
 startup.update(nil, false)

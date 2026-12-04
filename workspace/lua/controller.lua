@@ -490,13 +490,17 @@ function Controller:preview(state, event)
   self:publish(state)
 end
 
+local function normalize_error(err)
+  return (tostring(err):gsub('stream response "control%-%d+"', 'stream response "control"'))
+end
+
 function Controller:source(event)
   local source = event.source
   if type(source) ~= "table" or source.v ~= 3 then return end
   local state = self.roots[event.root]
   if not state then
     state = { root = event.root, source = source, hidden = true, request_seq = -1,
-      width = 20, project = {}, retry_at = 0 }
+      width = 20, project = {}, retry_at = 0, retry_delay = 2, preserve_window = event.preserve_window == true }
     self.roots[event.root] = state
     if event.layout then
       local ok, err = pcall(self.adopt, self, state, event.layout)
@@ -520,6 +524,7 @@ function Controller:source(event)
     end
     if source.taskId ~= previous.taskId then self:close_detail(state) end
     state.source = source
+    if event.preserve_window ~= nil then state.preserve_window = event.preserve_window == true end
   end
   local display = source.display or {}
   local width = tonumber(display.width)
@@ -538,9 +543,9 @@ function Controller:source(event)
     -- restored layouts have their own intent; do not apply a startup setting.
     local suppress_startup = sequence == 0 and not state.validated and event.auto_show == false
     if display.action == "show" and not suppress_startup then
-      state.hidden = false
-      local ok, err = pcall(self.show, self, state, event.preserve_window == true)
-      if not ok then state.last_error = tostring(err); self:log(err) end
+      state.hidden, state.retry_at, state.retry_delay = false, 0, 2
+      local ok, err = pcall(self.show, self, state, state.preserve_window)
+      if not ok then state.last_error = normalize_error(err); self:log(err) end
     else self:hide(state) end
   elseif not state.hidden and not state.observed then
     self:observe(state)
@@ -648,9 +653,16 @@ end
 function Controller:tick(now)
   for _, state in pairs(self.roots) do
     if not state.hidden and not state.panel and now >= state.retry_at then
-      state.retry_at = now + 2
-      local ok, err = pcall(self.show, self, state)
-      if not ok and tostring(err) ~= state.last_error then state.last_error = tostring(err); self:log(err) end
+      local delay = state.retry_delay or 2
+      state.retry_at = now + delay
+      local ok, err = pcall(self.show, self, state, state.preserve_window)
+      if ok then
+        state.retry_delay, state.last_error = 2, nil
+      else
+        state.retry_delay = math.min(delay * 2, 30)
+        local normalized = normalize_error(err)
+        if normalized ~= state.last_error then state.last_error = normalized; self:log(err) end
+      end
     end
   end
 end

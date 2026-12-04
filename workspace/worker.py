@@ -34,6 +34,7 @@ ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
 LEGACY_SOURCE_PARENT = Path("/private/tmp")
 ADOPTED_ROOTS_NAME = "adopted-roots.json"
+PENDING_NATIVE_NAME = "pending-native.json"
 AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
 EDITORS = ("auto", "cursor", "code", "zed")
@@ -244,6 +245,91 @@ def read_adopted_roots(state):
     return roots
 
 
+def expected_legacy_root(pid, anchor):
+    return LEGACY_SOURCE_PARENT / f"rsv-{os.getuid()}-{pid}-{digest(anchor)[:10]}"
+
+
+def read_pending_native(state):
+    try:
+        value = read_json(state / PENDING_NATIVE_NAME)
+    except FileNotFoundError:
+        return {}
+    if value.get("v") != 1 or not isinstance(value.get("entries"), list):
+        raise ValueError("invalid pending native allowlist")
+    entries = {}
+    for item in value["entries"]:
+        if not isinstance(item, dict):
+            continue
+        session, anchor, pid = item.get("session"), item.get("anchor"), item.get("pid")
+        raw_root = item.get("root")
+        if (not isinstance(session, str) or not session or len(session) > 1024
+                or not isinstance(anchor, str) or not anchor or len(anchor) > 1024
+                or type(pid) is not int or pid <= 0 or not alive(pid)):
+            continue
+        expected = expected_legacy_root(pid, anchor)
+        if raw_root != str(expected):
+            continue
+        entries[expected] = {"root": str(expected), "session": session, "anchor": anchor, "pid": pid}
+    return entries
+
+
+def _write_state_manifest(state, name, prefix, payload):
+    raw = encode(payload)
+    output, temporary = tempfile.mkstemp(prefix=prefix, dir=state)
+    try:
+        with os.fdopen(output, "wb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(raw)
+        os.replace(temporary, state / name)
+    finally:
+        if os.path.lexists(temporary):
+            os.unlink(temporary)
+
+
+def register_pending_native(module, state_dir, scan_dir, session, anchor, pid):
+    for value in (module, state_dir, scan_dir):
+        if not Path(value).is_absolute():
+            raise ValueError("module, state and scan directories must be absolute")
+    private_directory(scan_dir)
+    if (not isinstance(session, str) or not session or len(session) > 1024
+            or not isinstance(anchor, str) or not anchor or len(anchor) > 1024
+            or type(pid) is not int or pid <= 0 or not alive(pid)):
+        raise ValueError("invalid pending native workspace identity")
+    root = expected_legacy_root(pid, anchor)
+    state = state_directory(module, override=state_dir)
+    fd = lock_file(state, "adopt.lock")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            entries = read_pending_native(state)
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            entries = {}
+        entries[root] = {"root": str(root), "session": session, "anchor": anchor, "pid": pid}
+        ordered = [entries[key] for key in sorted(entries, key=str)]
+        _write_state_manifest(state, PENDING_NATIVE_NAME, ".pending-", {"v": 1, "entries": ordered})
+    finally:
+        os.close(fd)
+    return root
+
+
+def _prune_pending_native(state, drop_roots):
+    if not drop_roots:
+        return
+    fd = lock_file(state, "adopt.lock")
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            entries = read_pending_native(state)
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            entries = {}
+        for root in drop_roots:
+            entries.pop(root, None)
+        ordered = [entries[key] for key in sorted(entries, key=str)]
+        _write_state_manifest(state, PENDING_NATIVE_NAME, ".pending-", {"v": 1, "entries": ordered})
+    finally:
+        os.close(fd)
+
+
 def adopt(module, state_dir, scan_dir, roots):
     for value in (module, state_dir, scan_dir):
         if not Path(value).is_absolute():
@@ -254,19 +340,13 @@ def adopt(module, state_dir, scan_dir, roots):
     fd = lock_file(state, "adopt.lock")
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        accepted.update(read_adopted_roots(state))
+        for existing in read_adopted_roots(state):
+            match = ROOT_PATTERN.fullmatch(existing.name)
+            if match and alive(int(match[2])):
+                accepted.add(existing)
         # This only records opt-in. The new watcher must acquire each existing
         # workspace.lock after its old observer exits; never steal that lock.
-        raw = encode({"v": 1, "roots": sorted(str(root) for root in accepted)})
-        output, temporary = tempfile.mkstemp(prefix=".adopt-", dir=state)
-        try:
-            with os.fdopen(output, "wb") as stream:
-                os.fchmod(stream.fileno(), 0o600)
-                stream.write(raw)
-            os.replace(temporary, state / ADOPTED_ROOTS_NAME)
-        finally:
-            if os.path.lexists(temporary):
-                os.unlink(temporary)
+        _write_state_manifest(state, ADOPTED_ROOTS_NAME, ".adopt-", {"v": 1, "roots": sorted(str(root) for root in accepted)})
     finally:
         os.close(fd)
     return 0
@@ -517,6 +597,7 @@ class Watcher:
         self.events = PathEvents()
         self.pending_sources = set()
         self.adopted_roots = set()
+        self.pending_native = {}
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-project")
         self.emit = emit or self.stdout
         self.roots = {}
@@ -612,9 +693,15 @@ class Watcher:
                 slot.refresh_soon()
 
     def sync_events(self):
-        paths = {self.scan_dir} | self.pending_sources | self.adopted_roots
+        paths = {self.scan_dir, self.state} | self.pending_sources | self.adopted_roots
         paths.update(root / "root.json" for root in self.adopted_roots)
-        paths.add(self.state / PREFERENCES_NAME if (self.state / PREFERENCES_NAME).exists() else self.state)
+        for name in (PREFERENCES_NAME, ADOPTED_ROOTS_NAME, PENDING_NATIVE_NAME):
+            candidate = self.state / name
+            if candidate.exists():
+                paths.add(candidate)
+        for root in self.pending_native:
+            if root.is_dir():
+                paths.add(root)
         for entry in self.roots.values():
             if not entry["active"]:
                 continue
@@ -628,13 +715,15 @@ class Watcher:
         changed = self.events.drain()
         if not changed:
             return
+        state_changed = bool(changed & {self.state, self.state / ADOPTED_ROOTS_NAME, self.state / PENDING_NATIVE_NAME})
         if self.state in changed or self.state / PREFERENCES_NAME in changed:
             self.refresh_preferences()
+        pending_ready = changed & set(self.pending_native)
         source_paths = {path.parent for path in changed
                         if path.name == "root.json"
                         and (path.parent.parent == self.scan_dir or path.parent in self.adopted_roots)}
         source_paths.update(changed & (self.pending_sources | self.adopted_roots))
-        if self.scan_dir in changed:
+        if self.scan_dir in changed or state_changed or pending_ready:
             self.scan()
         elif source_paths:
             self.scan(source_paths)
@@ -645,6 +734,83 @@ class Watcher:
                 slot.refresh_soon(PROJECT_EVENT_DELAY)
         self.sync_events()  # Rearm files replaced by atomic rename.
 
+    def _has_scan_conflict(self, session, anchor):
+        for entry in self.roots.values():
+            if entry["active"] and entry["root"].parent == self.scan_dir:
+                source = entry.get("source") or {}
+                if source.get("session") == session and source.get("anchor") == anchor:
+                    return True
+        try:
+            candidates = list(self.scan_dir.iterdir())
+        except OSError:
+            return False
+        for candidate in candidates:
+            if not ROOT_PATTERN.fullmatch(candidate.name):
+                continue
+            try:
+                source = read_json(private_directory(candidate) / "root.json")
+                if (source.get("session") == session and source.get("anchor") == anchor
+                        and not source.get("closed") and type(source.get("pid")) is int
+                        and source["pid"] > 0 and alive(source["pid"])):
+                    return True
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                continue
+        return False
+
+    def promote_pending_native(self):
+        try:
+            pending = read_pending_native(self.state)
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            pending = {}
+        drop = set()
+        to_adopt = []
+        for root, item in pending.items():
+            if root in self.adopted_roots or (self.scan_dir / root.name).exists() or not alive(item["pid"]):
+                drop.add(root)
+                continue
+            if not os.path.lexists(root / "root.json"):
+                continue
+            try:
+                validated_root, source = validate_adopted_source(root)
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                drop.add(root)
+                continue
+            drop.add(root)
+            if (source.get("provider", "omp") == "omp"
+                    and source["session"] == item["session"]
+                    and source["anchor"] == item["anchor"]
+                    and source["pid"] == item["pid"]
+                    and "omp" in self.preferences["autoShow"]
+                    and not self._has_scan_conflict(item["session"], item["anchor"])):
+                to_adopt.append(validated_root)
+        if to_adopt:
+            try:
+                adopt(self.module, self.state, self.scan_dir, to_adopt)
+                self.adopted_roots.update(to_adopt)
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                pass
+        if drop:
+            try:
+                _prune_pending_native(self.state, drop)
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                pass
+            for root in drop:
+                pending.pop(root, None)
+        self.pending_native = pending
+
+    def check_pending_native(self):
+        if self.shutdown_at is not None or not self.pending_native:
+            return
+        for root, item in self.pending_native.items():
+            if (not alive(item["pid"])
+                    or (self.scan_dir / root.name).exists()
+                    or os.path.lexists(root / "root.json")):
+                self.scan()
+                self.sync_events()
+                return
+
     def scan(self, targets=None):
         self.refresh_preferences()
         found = set()
@@ -654,6 +820,7 @@ class Watcher:
                 self.adopted_roots = read_adopted_roots(self.state)
             except (OSError, ValueError, UnicodeError, RecursionError):
                 self.adopted_roots = set()
+            self.promote_pending_native()
             paths = set(self.adopted_roots)
             try:
                 paths.update(self.scan_dir.iterdir())
@@ -977,6 +1144,8 @@ class Watcher:
                     self.scan()
                     self.sync_events()
                     next_scan = now + SOURCE_REFRESH_INTERVAL
+                else:
+                    self.check_pending_native()
                 self.project_tick()
                 busy = any(entry["project"] and entry["project"].future for entry in self.roots.values())
                 for key, mask in self.selector.select(0.05 if busy else 0.25):

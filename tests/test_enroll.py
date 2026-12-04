@@ -624,6 +624,95 @@ class Enrollment(unittest.TestCase):
             self.assertEqual(enroll.automatic_provider(dict(self.owner, path=str(binary))), "agy")
             self.assertIsNone(enroll.automatic_provider(dict(self.owner, path=str(self.directory / "agy"))))
 
+    def test_automatic_native_omp_registers_pending_when_bridge_not_ready_or_incomplete(self):
+        bun = self.directory / "bun"
+        bun.write_text("native fixture")
+        bun.chmod(0o700)
+        script = self.directory / ".local/share/rex-omp/runtimes/new/source/packages/coding-agent/src/cli.ts"
+        script.parent.mkdir(parents=True)
+        script.write_text("// cli")
+        owner = dict(self.owner, path=str(bun), script=str(script))
+        # Case 1: legacy root does not exist yet (e.g., slow cold boot or -r session picker).
+        with self.native_inspection(owner), mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "process_arguments", return_value=(str(bun), [str(bun), str(script), "-r"])):
+            self.register(auto_pid=owner["pid"])
+        pending = worker.read_pending_native(self.state)
+        expected_root = worker.expected_legacy_root(owner["pid"], ANCHOR)
+        self.assertIn(expected_root, pending)
+        self.assertEqual(pending[expected_root]["session"], SESSION)
+        self.assertEqual(list(self.scan.iterdir()), [])
+        self.assertFalse((self.state / worker.ADOPTED_ROOTS_NAME).exists())
+
+        # Case 2: legacy directory exists (mkdirSync happened) but root.json is not renamed yet.
+        expected_root.mkdir(mode=0o700)
+        with self.native_inspection(owner), mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "process_arguments", return_value=(str(bun), [str(bun), str(script)])):
+            self.register(auto_pid=owner["pid"])
+        self.assertIn(expected_root, worker.read_pending_native(self.state))
+
+        # Case 3: noninteractive rex-omp invocation is rejected and never registered.
+        (self.state / worker.PENDING_NATIVE_NAME).unlink()
+        expected_root.rmdir()
+        for flags in (["--version"], ["update"], ["-p", "task"]):
+            with self.subTest(flags=flags), self.inspect(self.process(owner)), \
+                    mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                    mock.patch.object(enroll, "process_arguments", return_value=(str(bun), [str(bun), str(script), *flags])):
+                with self.assertRaisesRegex(ValueError, "not interactive"):
+                    self.register(auto_pid=owner["pid"])
+        self.assertEqual(worker.read_pending_native(self.state), {})
+
+    def test_automatic_native_omp_tolerates_startup_session_switch(self):
+        bun = self.directory / "bun"
+        bun.write_text("native fixture")
+        bun.chmod(0o700)
+        script = self.directory / ".local/share/rex-omp/runtimes/new/source/packages/coding-agent/src/cli.ts"
+        owner = dict(self.owner, path=str(bun), script=str(script))
+        root, source = self.native_root(capabilities={"scriptCuration": True})
+        calls = 0
+
+        def inspect(*arguments):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                worker.atomic_json(root, "root.json", dict(source, sessionId="resumed-session"))
+            return self.info if calls % 2 else self.process(owner)
+
+        with mock.patch.object(enroll, "rex_call", side_effect=inspect), \
+                mock.patch.object(enroll.Path, "home", return_value=self.directory):
+            self.register(auto_pid=owner["pid"])
+        self.assertEqual(worker.read_adopted_roots(self.state), {root})
+
+    def test_automatic_enrollment_supports_claude_opencode_pi_and_stock_omp(self):
+        brew = self.directory / "brew"
+        claude = brew / "Caskroom/claude-code/2.1.332/claude"
+        opencode = self.directory / ".opencode/bin/opencode"
+        stock_omp = brew / "bin/omp"
+        for binary in (claude, opencode, stock_omp):
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("native fixture")
+            binary.chmod(0o700)
+        pi_script = self.pi_package()
+        node = self.directory / "node"
+        node.write_text("native fixture")
+        node.chmod(0o700)
+        cases = [
+            ("claude", dict(self.owner, path=str(claude)), [str(claude)]),
+            ("opencode", dict(self.owner, path=str(opencode)), [str(opencode)]),
+            ("omp-cli", dict(self.owner, path=str(stock_omp)), [str(stock_omp)]),
+            ("pi", dict(self.owner, path=str(node), script=str(pi_script)), [str(node), str(pi_script)]),
+        ]
+        with mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "BREW_PREFIXES", (brew,)):
+            for expected_provider, owner, argv in cases:
+                with self.subTest(provider=expected_provider), self.native_inspection(owner), \
+                        mock.patch.object(enroll, "process_arguments", return_value=(owner["path"], argv)):
+                    self.register(auto_pid=owner["pid"])
+                root, = self.scan.iterdir()
+                source = worker.validate_source(root)[1]
+                self.assertEqual(source["provider"], expected_provider)
+                (root / "root.json").unlink()
+                root.rmdir()
+
     def test_watcher_failure_preserves_detail_and_discovery_timeout_explains_retry(self):
         identity = (WINDOW, self.owner, "codex")
         with mock.patch.object(enroll, "foreground", return_value=identity), \

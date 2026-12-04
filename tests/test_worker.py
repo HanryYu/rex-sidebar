@@ -677,6 +677,53 @@ class AdoptionTests(Fixture):
         self.assertEqual(self.events[-1]["root"], str(self.root))
         self.assertEqual(self.events[-1]["type"], "request")
 
+    def test_state_manifest_events_trigger_immediate_scan_and_pending_native_promotion(self):
+        pending_root = worker.register_pending_native(
+            HERE, self.watcher.state, self.scan, "session", "delayed-anchor", os.getpid())
+        self.watcher.scan()
+        self.assertIn(pending_root, self.watcher.pending_native)
+        self.assertNotIn(str(pending_root), self.watcher.roots)
+        with mock.patch.object(self.watcher.events, "sync") as sync:
+            self.watcher.sync_events()
+        self.assertIn(self.watcher.state, sync.call_args.args[0])
+
+        # Bridge writes root.json later (e.g., after -r session picker).
+        created, _ = self.legacy_source("delayed-anchor")
+        self.assertEqual(created, pending_root)
+        self.watcher.check_pending_native()
+        self.assertIn(str(pending_root), self.watcher.roots)
+        self.assertIn(pending_root, worker.read_adopted_roots(self.watcher.state))
+        self.assertNotIn(pending_root, self.watcher.pending_native)
+        self.assertTrue(any(event.get("type") == "source" and event.get("root") == str(pending_root)
+                            and event.get("preserve_window") is True for event in self.events))
+
+        # Updating adopted-roots.json wakes watcher via state directory event without waiting for 4s poll.
+        direct, _ = self.legacy_source("immediate-adopted")
+        self.assertEqual(self.adopt(direct), 0)
+        with mock.patch.object(self.watcher.events, "drain", return_value={self.watcher.state}), \
+                mock.patch.object(self.watcher.events, "sync"):
+            self.watcher.file_events()
+        self.assertIn(str(direct), self.watcher.roots)
+
+    def test_pending_native_rejects_mismatched_identity_and_scan_conflicts(self):
+        bad_root = worker.register_pending_native(
+            HERE, self.watcher.state, self.scan, "other-session", "mismatch-anchor", os.getpid())
+        created, _ = self.legacy_source("mismatch-anchor")
+        self.assertEqual(created, bad_root)
+        self.watcher.scan()
+        self.assertNotIn(str(bad_root), self.watcher.roots)
+        self.assertNotIn(bad_root, worker.read_adopted_roots(self.watcher.state))
+        self.assertNotIn(bad_root, self.watcher.pending_native)
+
+        # Anchor already has a managed scan_dir source ("anchor" from setUp).
+        conflict_root = worker.register_pending_native(
+            HERE, self.watcher.state, self.scan, "session", "anchor", os.getpid())
+        self.legacy_source("anchor")
+        self.watcher.scan()
+        self.assertNotIn(str(conflict_root), self.watcher.roots)
+        self.assertNotIn(conflict_root, worker.read_adopted_roots(self.watcher.state))
+        self.assertNotIn(conflict_root, self.watcher.pending_native)
+
 
 class ProjectWorkerTests(Fixture):
     def test_model_config_home_keeps_curated_commands_visible_to_a_different_observer_environment(self):
