@@ -251,3 +251,72 @@ fn scripts_add_action_is_available_without_native_curation() {
     f.refresh();
     assert!(!f.screen().contains("Add script"));
 }
+
+#[test]
+fn settings_entry_and_comma_shortcut_open_settings() {
+    let mut f = Fixture::new(40, 26);
+    assert!(f.screen().contains("Settings"));
+    assert!(f.screen().contains(", Settings"));
+    assert_eq!(f.click("Settings"), Some(json!({"type":"open-settings"})));
+    assert_eq!(f.key(KeyCode::Char(',')), Some(json!({"type":"open-settings"})));
+    // Settings stays reachable even when all optional entries are hidden.
+    f.snapshot["project"]["entries"] = json!([]);
+    f.refresh();
+    assert_eq!(f.click("Settings"), Some(json!({"type":"open-settings"})));
+}
+
+#[test]
+fn companions_views_and_interactive_script_panes_dispatch_exact_actions() {
+    let mut f = Fixture::new(40, 30);
+    f.snapshot["companions"] = json!([
+        {"id": "block:browser-1", "kind": "browser", "label": "Browser", "detail": "browser", "blockId": "block:browser-1"},
+        {"id": "block:phone-1", "kind": "phone", "label": "Phone · iPhone", "detail": "phone", "blockId": "block:phone-1"}
+    ]);
+    f.snapshot["project"]["scripts"] = json!([
+        {"id": "dev", "label": "Dev", "command": "bun run dev", "cwd": ".", "executionCwd": "/project", "state": ""},
+        {"id": "menu", "label": "Menu", "command": "./scripts/menu.sh", "cwd": ".", "executionCwd": "/project", "interactive": true, "state": ""}
+    ]);
+    f.refresh();
+    assert!(f.screen().contains("Views"));
+    assert_eq!(f.click("Browser"), Some(json!({"type":"focus-companion","id":"block:browser-1"})));
+    assert_eq!(f.click("Phone · iPhone"), Some(json!({"type":"focus-companion","id":"block:phone-1"})));
+    // Non-interactive script: 't' runs in interactive pane.
+    assert_eq!(f.click("Run Dev"), None);
+    assert!(f.screen().contains("t In pane"));
+    assert_eq!(f.key(KeyCode::Char('t')), Some(json!({"type":"run-script-terminal","id":"dev"})));
+    // Interactive script: Enter runs in pane, 'b' runs in background.
+    assert_eq!(f.click("Run Menu"), None);
+    assert!(f.screen().contains("interactive pane"));
+    assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"run-script-terminal","id":"menu"})));
+    assert_eq!(f.click("Run Menu"), None);
+    assert_eq!(f.key(KeyCode::Char('b')), Some(json!({"type":"run-script","id":"menu"})));
+    // Running script pane appears in Running and focuses on click.
+    f.snapshot["scriptPanes"] = json!([{"id": "menu", "blockId": "block:pane-1", "label": "Menu"}]);
+    f.refresh();
+    assert!(!f.screen().contains("Run Menu"));
+    assert_eq!(f.click("Menu"), Some(json!({"type":"focus-script-pane","id":"menu"})));
+}
+
+#[test]
+fn agy_tasks_shortcut_and_process_task_management_require_confirmation() {
+    let mut f = Fixture::new(40, 30);
+    f.snapshot["provider"] = json!("agy");
+    f.snapshot["project"]["agentTasks"] = json!([
+        {"id": "proc-123", "label": "bun jobright-dev", "command": "bun src/index.ts", "cwd": "/project",
+         "pid": 4242, "started": "Fri Dec 5 01:00:00 2026", "elapsed": "05:12", "state": "running", "kind": "process", "stoppable": true}
+    ]);
+    f.refresh();
+    assert_eq!(f.click("AGY /tasks"), Some(json!({"type":"draft-tasks"})));
+    assert_eq!(f.click("bun jobright-dev"), None);
+    assert!(f.screen().contains("PID 4242"));
+    assert!(f.screen().contains("x Stop"));
+    // Enter alone does not stop the process; explicit 'x' does.
+    assert_eq!(f.key(KeyCode::Enter), None);
+    assert_eq!(f.key(KeyCode::Char('x')), Some(json!({"type":"stop-task","id":"proc-123"})));
+    // If process PID changed while viewing, stop is refused.
+    assert_eq!(f.click("bun jobright-dev"), None);
+    f.snapshot["project"]["agentTasks"][0]["pid"] = json!(9999);
+    f.refresh();
+    assert_eq!(f.key(KeyCode::Char('x')), None);
+    assert!(f.screen().contains("already stopped or changed"));
+}

@@ -822,6 +822,87 @@ class ServerOwnershipTests(unittest.TestCase):
             self.assertEqual({row["status"] for row in servers}, {"listening"})
             self.assertNotIn(102, state._owned_pids)
 
+    def test_agent_executables_are_excluded_from_project_servers_while_children_remain(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary).resolve())
+            state = project.ProjectState(root, 100, str(Path(root) / "state"), provider="agy")
+            self.addCleanup(state.close)
+            process_table = (
+                "100 1 Fri Dec 5 01:00:00 2026 /usr/bin/python3\n"
+                "101 100 Fri Dec 5 01:00:01 2026 /opt/homebrew/bin/agy\n"
+                "102 101 Fri Dec 5 01:00:02 2026 /opt/homebrew/bin/node\n"
+            ).encode()
+
+            def command(args, **kwargs):
+                if args[0] == "ps":
+                    return subprocess.CompletedProcess(args, 0, process_table, b"")
+                pids = set(args[args.index("-p") + 1].split(","))
+                self.assertNotIn("101", pids)
+                if "-d" in args:
+                    output = "p102\nfcwd\nn%s\n" % root
+                else:
+                    output = "p102\nn127.0.0.1:3000\nTST=LISTEN\n"
+                return subprocess.CompletedProcess(args, 0, output.encode(), b"")
+
+            with mock.patch.object(state, "_run", side_effect=command):
+                servers, errors = state._servers()
+            self.assertEqual(errors, [])
+            self.assertEqual([(row["pid"], row["port"]) for row in servers], [(102, 3000)])
+
+    def test_interactive_script_flag_persists_and_builds_launch_spec(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            state = project.ProjectState(str(root), os.getpid(), str(root / "state"), config_home=str(root / "config"))
+            self.addCleanup(state.close)
+            saved = state.set_scripts([{"name": "Interactive Dev", "command": "echo hi", "cwd": ".", "interactive": True}], 0)
+            entry = saved["scripts"][0]
+            self.assertTrue(entry["interactive"])
+            spec = state.script_launch_spec(entry["id"])
+            self.assertEqual(spec["label"], "Interactive Dev")
+            self.assertEqual(spec["cwd"], str(root))
+            self.assertEqual(spec["argv"], ["/bin/sh", "-c", "echo hi"])
+            with self.assertRaises(project.ProjectError):
+                state.set_scripts([{"name": "Bad", "command": "echo hi", "interactive": "yes"}], 1)
+
+    def test_agy_agent_tasks_observe_non_mcp_children_and_verify_before_stop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = str(Path(temporary).resolve())
+            state = project.ProjectState(root, 100, str(Path(root) / "state"), provider="agy")
+            self.addCleanup(state.close)
+            uid = os.getuid()
+            detailed = (
+                f"100 1 {uid} 10:00 Fri Dec 5 01:00:00 2026 /usr/bin/python3 omp-theme.py\n"
+                f"101 100 {uid} 09:59 Fri Dec 5 01:00:01 2026 /opt/homebrew/bin/agy --dangerously-skip-permissions\n"
+                f"102 101 {uid} 09:58 Fri Dec 5 01:00:02 2026 /opt/homebrew/bin/node /Users/x/.gemini/config/plugins/codex/scripts/review-mcp.mjs\n"
+                f"103 101 {uid} 09:58 Fri Dec 5 01:00:02 2026 npm exec xcodebuildmcp@2.7.0 mcp\n"
+                f"104 101 {uid} 00:01 Fri Dec 5 01:09:59 2026 git status\n"
+                f"105 101 {uid} 05:12 Fri Dec 5 01:04:48 2026 /bin/zsh -c bun /repo/jobright-dev/src/index.ts\n"
+                f"106 105 {uid} 05:12 Fri Dec 5 01:04:48 2026 bun /repo/jobright-dev/src/index.ts --host ssh-mac-ts\n"
+            ).encode()
+
+            def command(args, **kwargs):
+                if args[0] == "ps":
+                    return subprocess.CompletedProcess(args, 0, detailed, b"")
+                return subprocess.CompletedProcess(args, 0, f"p105\nfcwd\nn{root}\np106\nfcwd\nn{root}\n".encode(), b"")
+
+            with mock.patch.object(state, "_run", side_effect=command):
+                tasks, errors = state._agent_tasks()
+                self.assertEqual(errors, [])
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["pid"], 106)
+                self.assertEqual(tasks[0]["label"], "bun jobright-dev")
+                with mock.patch.object(project.os, "kill") as kill:
+                    notice = state.stop_agent_task(tasks[0]["id"])
+                kill.assert_called_once_with(106, project.signal.SIGTERM)
+                self.assertIn("106", notice)
+                # Mismatched start time refuses to kill a reused PID.
+                reused = detailed.replace(b"01:04:48 2026 bun", b"02:00:00 2026 bun")
+                with mock.patch.object(state, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, reused, b"")), \
+                        mock.patch.object(project.os, "kill") as kill:
+                    with self.assertRaises(project.ProjectError):
+                        state.stop_agent_task(tasks[0]["id"])
+                    kill.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

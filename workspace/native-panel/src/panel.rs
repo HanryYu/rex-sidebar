@@ -47,6 +47,10 @@ fn script<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
     records(property(property(snapshot, "project"), "scripts"))
         .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
 }
+fn agent_task<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
+    records(property(property(snapshot, "project"), "agentTasks"))
+        .find(|t| t.get("id").and_then(Value::as_str) == Some(id))
+}
 
 #[derive(Clone, Copy, Default)]
 enum Role {
@@ -133,11 +137,23 @@ struct PendingScript {
     command: Option<Value>,
     cwd: Option<Value>,
     source: Option<Value>,
+    interactive: bool,
+    offset: usize,
+}
+
+struct PendingTask {
+    id: String,
+    label: String,
+    pid: Option<Value>,
+    command: Option<Value>,
+    cwd: Option<Value>,
+    started: Option<Value>,
+    elapsed: Option<Value>,
     offset: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InputKind { RunScript, Commit }
+enum InputKind { RunScript, Commit, ManageTask }
 struct Press {
     action: Action,
     identity: String,
@@ -163,6 +179,7 @@ pub struct Panel {
     input: Input,
     input_kind: Option<InputKind>,
     pending_script: Option<PendingScript>,
+    pending_task: Option<PendingTask>,
     collapsed: HashSet<String>,
     keyboard: bool,
     focus: Option<Action>,
@@ -177,7 +194,7 @@ impl Panel {
             snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
-            pending_script: None, collapsed: HashSet::new(), keyboard: false, focus: None,
+            pending_script: None, pending_task: None, collapsed: HashSet::new(), keyboard: false, focus: None,
             press: None, curation_pending: false, curation_before: None }
     }
 
@@ -260,6 +277,9 @@ impl Panel {
                     if truthy(property(current, "pid")) { state.push_str(&format!(" · PID {}", scalar(property(current, "pid")))); }
                     rows.plain(state, if current["state"] == "failed" { Role::Error } else { Role::Muted }, "run:state");
                 }
+                if pending.interactive {
+                    rows.plain("Mode  interactive pane", Role::Accent, "run:mode");
+                }
                 for (name, raw) in [("cwd", &pending.cwd), ("source", &pending.source), ("command", &pending.command)] {
                     if let Some(value) = raw.as_ref().and_then(Value::as_str).filter(|v| !v.is_empty()) {
                         let end = value.char_indices().nth(1_048_576).map_or(value.len(), |(i, _)| i);
@@ -271,6 +291,28 @@ impl Panel {
                 if truthy(property(current, "logFile")) {
                     rows.plain("", Role::Text, "run:gap:log");
                     rows.wrapped(&field(current, "logFile", "", 4096), self.width, Role::Muted, "run:log");
+                }
+                return rows.0;
+            }
+        }
+        if self.input_kind == Some(InputKind::ManageTask) {
+            if let Some(pending) = &self.pending_task {
+                rows.plain(&pending.label, Role::Heading, "task-view:title");
+                let live = agent_task(s, &pending.id);
+                let mut state = if live.is_some() { "running".to_owned() } else { "stopped".to_owned() };
+                if let Some(pid) = pending.pid.as_ref().filter(|v| truthy(v)) {
+                    state.push_str(&format!(" · PID {}", scalar(pid)));
+                }
+                if let Some(elapsed) = live.and_then(|t| t.get("elapsed")).or(pending.elapsed.as_ref()).and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                    state.push_str(&format!(" · {}", clean(elapsed, true)));
+                }
+                rows.plain(state, if live.is_some() { Role::Accent } else { Role::Muted }, "task-view:state");
+                for (name, raw) in [("cwd", &pending.cwd), ("started", &pending.started), ("command", &pending.command)] {
+                    if let Some(value) = raw.as_ref().and_then(Value::as_str).filter(|v| !v.is_empty()) {
+                        let value = clean(value, true);
+                        rows.plain("", Role::Text, format!("task-view:gap:{name}"));
+                        rows.wrapped(&value, self.width, if name == "command" { Role::Text } else { Role::Muted }, &format!("task-view:{name}"));
+                    }
                 }
                 return rows.0;
             }
@@ -340,13 +382,25 @@ impl Panel {
         let explicit_tasks = project.get("tasks").filter(|v| !v.is_null());
         let tasks: Vec<&Value> = records(explicit_tasks.unwrap_or_else(|| property(project, "scripts")))
             .filter(|t| t["id"].is_string() && (explicit_tasks.is_some() || t["state"] == "running")).collect();
-        let task_ids: HashSet<&str> = tasks.iter().filter_map(|t| t["id"].as_str()).collect();
+        let script_panes: Vec<&Value> = records(property(s, "scriptPanes"))
+            .filter(|p| p["id"].is_string() && p["blockId"].is_string()).collect();
+        let agent_tasks: Vec<&Value> = records(property(project, "agentTasks"))
+            .filter(|t| t["id"].is_string()).collect();
+        let task_ids: HashSet<&str> = tasks.iter().chain(script_panes.iter())
+            .filter_map(|t| t["id"].as_str()).collect();
         let is_script = |v: &&Value| v["id"].as_str().is_some_and(|id| !task_ids.contains(id));
         let script_count = records(property(project, "scripts")).filter(is_script).count();
         if show("scripts") && rows.group("scripts", "Scripts", (script_count > 0).then_some(script_count), &self.collapsed) {
             for entry in records(property(project, "scripts")).filter(is_script) {
                 let id = entry["id"].as_str().unwrap();
-                rows.add(format!("Run {}", field(entry, "label", id, 256)), if entry["state"] == "failed" { Role::Error } else { Role::Text }, format!("script:{id}"), Some(Action::id("run-script", id)), truthy(property(entry, "state")).then(|| field(entry, "state", "", 256)));
+                let detail = if truthy(property(entry, "state")) {
+                    Some(field(entry, "state", "", 256))
+                } else if entry["interactive"] == true {
+                    Some("tty".to_owned())
+                } else {
+                    None
+                };
+                rows.add(format!("Run {}", field(entry, "label", id, 256)), if entry["state"] == "failed" { Role::Error } else { Role::Text }, format!("script:{id}"), Some(Action::id("run-script", id)), detail);
             }
             let curation = property(s, "scriptCuration");
             if s["capabilities"]["scriptCuration"] == true {
@@ -371,6 +425,14 @@ impl Panel {
                 rows.add(field(server, "label", &field(server, "url", id, 256), 256), Role::Accent, format!("server:{id}"), Some(Action::id("open-url", id)), truthy(property(server, "port")).then(|| format!(":{}", scalar(property(server, "port")))));
             }
         }
+        let companion_count = records(property(s, "companions")).filter(|c| c["id"].is_string()).count();
+        if show("servers") && companion_count > 0 && rows.group("views", "Views", Some(companion_count), &self.collapsed) {
+            for companion in records(property(s, "companions")) {
+                let Some(id) = companion["id"].as_str() else { continue; };
+                let detail = companion.get("detail").and_then(Value::as_str).map(|d| clean(d, true));
+                rows.add(field(companion, "label", id, 256), Role::Accent, format!("companion:{id}"), Some(Action::id("focus-companion", id)), detail);
+            }
+        }
         if show("subagents") {
             if let Some(diagnostics) = s["diagnostics"].as_array().filter(|d| !d.is_empty()) {
                 rows.add("Unlinked agents", Role::Error, "diagnostics", Some(Action::new("diagnostics")), Some(diagnostics.len().to_string()));
@@ -382,13 +444,31 @@ impl Panel {
                 rows.plain(format!("  {line}"), Role::Error, format!("error:{i}"));
             }
         }
-        if show("tasks") && !tasks.is_empty() {
-            let gap = self.available.saturating_sub(rows.0.len() + tasks.len() + 1).max(1);
+        let is_agy = s["provider"].as_str() == Some("agy");
+        if is_agy && show("tasks") {
+            rows.plain("", Role::Text, "gap:agy-tasks");
+            rows.add("AGY /tasks", Role::Accent, "draft-tasks", Some(Action::new("draft-tasks")), Some("/tasks".to_owned()));
+        }
+        rows.plain("", Role::Text, "gap:settings");
+        rows.add("Settings", Role::Muted, "open-settings", Some(Action::new("open-settings")), Some(",".to_owned()));
+        let running_total = tasks.len() + script_panes.len() + agent_tasks.len();
+        if show("tasks") && running_total > 0 {
+            let gap = self.available.saturating_sub(rows.0.len() + running_total + 1).max(1);
             for i in 0..gap { rows.plain("", Role::Text, format!("gap:running:{i}")); }
-            rows.plain(format!("Running · {}", tasks.len()), Role::Heading, "running");
+            rows.plain(format!("Running · {running_total}"), Role::Heading, "running");
             for task in tasks {
                 let id = task["id"].as_str().unwrap();
                 rows.add(field(task, "label", id, 256), Role::Accent, format!("task:{id}"), Some(Action::id("open-task", id)), None);
+            }
+            for pane in script_panes {
+                let id = pane["id"].as_str().unwrap();
+                rows.add(field(pane, "label", id, 256), Role::Accent, format!("script-pane:{id}"), Some(Action::id("focus-script-pane", id)), Some("pane".to_owned()));
+            }
+            for task in agent_tasks {
+                let id = task["id"].as_str().unwrap();
+                let detail = task.get("elapsed").and_then(Value::as_str).filter(|e| !e.is_empty()).map(|e| clean(e, true))
+                    .or_else(|| truthy(property(task, "pid")).then(|| format!("pid {}", scalar(property(task, "pid")))));
+                rows.add(field(task, "label", id, 256), Role::Accent, format!("agent-task:{id}"), Some(Action::id("manage-task", id)), detail);
             }
         }
         rows.0
@@ -476,8 +556,29 @@ impl Panel {
         }
         if input_rows != 0 {
             let line = if self.input_kind == Some(InputKind::RunScript) {
-                let running = self.pending_script.as_ref().and_then(|p| script(&self.snapshot, &p.id)).is_some_and(|s| s["state"] == "running");
-                if running { "Esc Back".to_owned() } else if self.width >= 20 { "↵ Run   Esc Cancel".to_owned() } else { "↵ Run  Esc".to_owned() }
+                let pending = self.pending_script.as_ref();
+                let running = pending.and_then(|p| script(&self.snapshot, &p.id)).is_some_and(|s| s["state"] == "running");
+                let interactive = pending.is_some_and(|p| p.interactive);
+                if running {
+                    "Esc Back".to_owned()
+                } else if interactive {
+                    if self.width >= 29 { "↵ Pane   b Background   Esc".to_owned() }
+                    else if self.width >= 18 { "↵ Pane  b Bg  Esc".to_owned() }
+                    else { "↵  b  Esc".to_owned() }
+                } else if self.width >= 30 {
+                    "↵ Run   t In pane   Esc Cancel".to_owned()
+                } else if self.width >= 20 {
+                    "↵ Run  t Pane  Esc".to_owned()
+                } else {
+                    "↵ Run  Esc".to_owned()
+                }
+            } else if self.input_kind == Some(InputKind::ManageTask) {
+                let live = self.pending_task.as_ref().and_then(|p| agent_task(&self.snapshot, &p.id)).is_some();
+                if live {
+                    if self.width >= 22 { "x Stop task   Esc Back".to_owned() } else { "x Stop  Esc".to_owned() }
+                } else {
+                    "Esc Back".to_owned()
+                }
             } else {
                 let prompt = if self.width >= 30 { "Commit message › " } else if self.width >= 12 { "Message › " } else { "" };
                 format!("{prompt}{}", self.input.display(self.width.saturating_sub(UnicodeWidthStr::width(prompt))))
@@ -499,7 +600,9 @@ impl Panel {
         };
         if !text.is_empty() { return text; }
         if self.rows.iter().any(|r| r.action.is_some()) {
-            if self.width >= 27 { "↑↓ Move   ↵ Open   q Hide" } else { "↑↓  ↵  q" }.to_owned()
+            if self.width >= 36 { "↑↓ Move  ↵ Open  , Settings  q Hide" }
+            else if self.width >= 27 { "↑↓  ↵ Open  , Settings  q" }
+            else { "↑↓ ↵ , q" }.to_owned()
         } else { String::new() }
     }
 
@@ -525,8 +628,27 @@ impl Panel {
                 let entry = script(&self.snapshot, &id)?;
                 self.pending_script = Some(PendingScript { label: field(entry, "label", &id, 256),
                     command: entry.get("command").cloned(), cwd: execution_cwd(entry).cloned(),
-                    source: entry.get("source").cloned(), id, offset: self.offset });
+                    source: entry.get("source").cloned(), interactive: entry["interactive"] == true, id, offset: self.offset });
                 self.input_kind = Some(InputKind::RunScript);
+                self.offset = 0;
+                self.focus = None;
+                self.dirty = true;
+                None
+            }
+            "manage-task" => {
+                let id = action.id?;
+                let entry = agent_task(&self.snapshot, &id)?;
+                self.pending_task = Some(PendingTask {
+                    label: field(entry, "label", &id, 256),
+                    pid: entry.get("pid").cloned(),
+                    command: entry.get("command").cloned(),
+                    cwd: entry.get("cwd").cloned(),
+                    started: entry.get("started").cloned(),
+                    elapsed: entry.get("elapsed").cloned(),
+                    id,
+                    offset: self.offset,
+                });
+                self.input_kind = Some(InputKind::ManageTask);
                 self.offset = 0;
                 self.focus = None;
                 self.dirty = true;
@@ -548,23 +670,45 @@ impl Panel {
         }
     }
 
+    fn submit_script(&mut self, in_terminal: bool) -> Option<Value> {
+        let pending = self.pending_script.as_ref()?;
+        let current = script(&self.snapshot, &pending.id);
+        if current.is_some_and(|s| s["state"] == "running") { return None; }
+        // Consent applies to raw execution data, never its cleaned display form.
+        let valid = current.is_some_and(|s| s["command"].as_str().is_some_and(|c| !c.trim().is_empty())
+            && s.get("command") == pending.command.as_ref()
+            && execution_cwd(s) == pending.cwd.as_ref()
+            && s.get("source") == pending.source.as_ref());
+        let pending = self.pending_script.take().unwrap();
+        self.input_kind = None;
+        self.focus = Some(Action::id("run-script", &pending.id));
+        self.offset = pending.offset;
+        self.dirty = true;
+        if !valid { self.report("Command changed; select it again", true); return None; }
+        let kind = if in_terminal { "run-script-terminal" } else { "run-script" };
+        Some(Action::id(kind, &pending.id).json())
+    }
+
+    fn stop_pending_task(&mut self) -> Option<Value> {
+        let pending = self.pending_task.as_ref()?;
+        let current = agent_task(&self.snapshot, &pending.id);
+        let valid = current.is_some_and(|t| t.get("pid") == pending.pid.as_ref() && t.get("command") == pending.command.as_ref());
+        let pending = self.pending_task.take().unwrap();
+        self.input_kind = None;
+        self.focus = Some(Action::id("manage-task", &pending.id));
+        self.offset = pending.offset;
+        self.dirty = true;
+        if !valid { self.report("Task already stopped or changed", true); return None; }
+        Some(Action::id("stop-task", &pending.id).json())
+    }
+
     fn submit(&mut self) -> Option<Value> {
         if self.input_kind == Some(InputKind::RunScript) {
-            let pending = self.pending_script.as_ref()?;
-            let current = script(&self.snapshot, &pending.id);
-            if current.is_some_and(|s| s["state"] == "running") { return None; }
-            // Consent applies to raw execution data, never its cleaned display form.
-            let valid = current.is_some_and(|s| s["command"].as_str().is_some_and(|c| !c.trim().is_empty())
-                && s.get("command") == pending.command.as_ref()
-                && execution_cwd(s) == pending.cwd.as_ref()
-                && s.get("source") == pending.source.as_ref());
-            let pending = self.pending_script.take().unwrap();
-            self.input_kind = None;
-            self.focus = Some(Action::id("run-script", &pending.id));
-            self.offset = pending.offset;
-            self.dirty = true;
-            if !valid { self.report("Command changed; select it again", true); return None; }
-            return Some(Action::id("run-script", &pending.id).json());
+            let interactive = self.pending_script.as_ref().is_some_and(|p| p.interactive);
+            return self.submit_script(interactive);
+        }
+        if self.input_kind == Some(InputKind::ManageTask) {
+            return None;
         }
         let value = self.input.value().trim();
         if value.is_empty() { self.report("Enter a commit message", true); return None; }
@@ -598,6 +742,10 @@ impl Panel {
             self.offset = pending.offset;
             self.focus = Some(Action::id("run-script", &pending.id));
         }
+        if let Some(pending) = self.pending_task.take() {
+            self.offset = pending.offset;
+            self.focus = Some(Action::id("manage-task", &pending.id));
+        }
         self.dirty = true;
     }
 
@@ -616,11 +764,14 @@ impl Panel {
             match event.code {
                 KeyCode::Esc => self.cancel_input(),
                 KeyCode::Enter => return self.submit(),
-                KeyCode::Up if kind == InputKind::RunScript => self.offset = self.offset.saturating_sub(1),
-                KeyCode::Down if kind == InputKind::RunScript => self.offset = self.offset.saturating_add(1),
-                KeyCode::PageUp if kind == InputKind::RunScript => self.offset = self.offset.saturating_sub(self.available.max(1)),
-                KeyCode::PageDown if kind == InputKind::RunScript => self.offset = self.offset.saturating_add(self.available.max(1)),
-                _ if kind == InputKind::RunScript => {},
+                KeyCode::Char('t') if kind == InputKind::RunScript && !ctrl && !foreign => return self.submit_script(true),
+                KeyCode::Char('b') if kind == InputKind::RunScript && !ctrl && !foreign => return self.submit_script(false),
+                KeyCode::Char('x') if kind == InputKind::ManageTask && !ctrl && !foreign => return self.stop_pending_task(),
+                KeyCode::Up if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_sub(1),
+                KeyCode::Down if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_add(1),
+                KeyCode::PageUp if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_sub(self.available.max(1)),
+                KeyCode::PageDown if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_add(self.available.max(1)),
+                _ if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => {},
                 KeyCode::Char('u') if ctrl => self.input.clear(),
                 KeyCode::Backspace => self.input.backspace(),
                 KeyCode::Delete => self.input.delete(),
@@ -637,6 +788,7 @@ impl Panel {
         self.keyboard = true;
         match event.code {
             KeyCode::Char('q') => return self.close_action(),
+            KeyCode::Char(',') if !self.settings => return Some(Action::new("open-settings").json()),
             KeyCode::Esc if self.settings => return self.close_action(),
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_focus(-1),
             KeyCode::Tab if event.modifiers.contains(KeyModifiers::SHIFT) => self.move_focus(-1),

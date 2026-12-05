@@ -496,7 +496,7 @@ class ProjectSlot:
         self.project = ProjectState(self.identity[2], self.identity[0], directory,
                                     omp_executable=source.get("ompExecutable") if source.get("provider", "omp") == "omp" else None,
                                     command_path=source.get("commandPath"), agent_dir=source.get("agentDir"),
-                                    config_home=source.get("configHome"))
+                                    config_home=source.get("configHome"), provider=source.get("provider", "omp"))
         self.generation = generation
         self.snapshot = {}
         self.pending = deque()
@@ -538,6 +538,10 @@ class ProjectSlot:
             return project.commit(request.get("message"))
         if kind == "run-script":
             return project.run_script(request.get("id"))
+        if kind == "run-script-terminal":
+            return project.script_launch_spec(request.get("id"))
+        if kind == "stop-task":
+            return project.stop_agent_task(request.get("id"))
         if kind == "open-task":
             run = project.open_task(request.get("id"))
             snapshot = project.task_snapshot(run)
@@ -960,10 +964,16 @@ class Watcher:
             if not slot or not isinstance(request, dict):
                 raise ValueError("project is not observed")
             action = request.get("type")
-            if action not in ("diff", "commit", "run-script", "open-task", "close-task", "open-editor", "open-url"):
+            if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "close-task",
+                              "stop-task", "open-editor", "open-url"):
                 raise ValueError("unknown project action")
-            if action in ("run-script", "open-task", "open-url"):
-                rows = slot.snapshot.get("servers" if action == "open-url" else "scripts", [])
+            if action in ("run-script", "run-script-terminal", "open-task", "open-url", "stop-task"):
+                if action == "open-url":
+                    rows = slot.snapshot.get("servers", [])
+                elif action == "stop-task":
+                    rows = slot.snapshot.get("agentTasks", [])
+                else:
+                    rows = slot.snapshot.get("scripts", [])
                 if not isinstance(request.get("id"), str) or not any(row.get("id") == request["id"] for row in rows):
                     raise ValueError("item is not in current project snapshot")
             if action in ("open-task", "close-task") and (type(request.get("taskToken")) is not int or request["taskToken"] < 1):
@@ -992,6 +1002,9 @@ class Watcher:
                     elif kind in ("open-task", "task-tail"):
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": dict(result, type="task")})
+                    elif kind == "run-script-terminal":
+                        if result is not None:
+                            self.emit({"type": "response", "root": key, "event": {"type": "script-terminal", "spec": result}})
                     elif kind != "close-task":
                         self.emit({"type": "response", "root": key, "event": {
                             "type": "diff" if kind == "diff" else "notice", "text": text(result, 120000 if kind == "diff" else 2000)}})
@@ -1329,7 +1342,9 @@ def main(argv=None):
 3. Save the full list with `rex-sidebar scripts --cwd "$PWD" set --revision REVISION`
    using `project.revision` from discovery. Pass a JSON object on stdin:
    {"scripts":[{"name":"Build","command":"./scripts/build.sh","cwd":"."}]}
-   Use real project commands. If the revision changed, rediscover and reconcile.
+   Add `"interactive":true` for scripts that need a TTY or user input so they run in
+   an interactive Rex pane below the sidebar. Use real project commands. If the revision
+   changed, rediscover and reconcile.
 4. Report what you saved. Do not run any selected command, build, test, or start a
    service to configure the sidebar. Running a script is a separate user action.""")
                 return 0

@@ -545,6 +545,32 @@ retry_adopted.c:tick(40)
 check(retry_adopted.state().panel and retry_adopted.locate("main") == retry_adopted.locate("unrelated")
   and #retry_adopted.view.windows == 1, "retried adoption still preserves the original tab")
 
+local extras = fixture(true)
+extras.source.provider, extras.source.agents = "agy", {}
+extras.view.windows[1].layers[1].blocks[#extras.view.windows[1].layers[1].blocks + 1] = {
+  block_id = "unrelated", label = "terminal-browser",
+}
+extras.update()
+check(#(extras.state().companions or {}) == 1 and extras.state().companions[1].kind == "browser"
+  and extras.state().companions[1].id == "unrelated",
+  "sidebar discovers linked terminal-browser panes in the current tab")
+extras.request("focus-companion", nil)
+extras.c:request {root = "/private/root", view = "panel", request = {type = "focus-companion", id = "unrelated"}}
+check(extras.view.windows[1].focused_block_id == "unrelated", "clicking a companion focuses its pane")
+extras.c:request {root = "/private/root", view = "panel", request = {type = "open-settings"}}
+check(extras.state().settings_pane ~= nil, "settings action opens the floating settings layer")
+extras.c:event {type = "response", root = "/private/root", event = {
+  type = "script-terminal",
+  spec = {id = "menu", label = "Menu", cwd = "/project", argv = {"/bin/sh", "-c", "echo hi"}, env = {}},
+}}
+local spane = extras.state().script_panes and extras.state().script_panes["menu"]
+check(spane ~= nil and extras.locate(spane.blockId) ~= nil,
+  "interactive scripts open in a vertical Rex pane below the sidebar")
+extras.c:block_closed("session", spane.blockId)
+check(extras.state().script_panes["menu"] == nil, "closing an interactive script pane clears its running entry")
+extras.c:block_closed("session", "unrelated")
+check(#(extras.state().companions or {}) == 0, "closing a companion removes it from the sidebar")
+
 local startup = fixture(false)
 startup.source.display.seq = 0
 startup.update(nil, false)

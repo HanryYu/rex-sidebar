@@ -117,6 +117,243 @@ function Controller:write(state, name, data)
   self:emit(state, "publish", { name = name, data = data })
 end
 
+local function companion_kind(label, process)
+  local function match_value(value)
+    if type(value) ~= "string" or value == "" then return nil end
+    local lower = value:lower()
+    local base = lower:match("([^/]+)$") or lower
+    if base == "terminal-browser" or lower:find("terminal-browser", 1, true) then return "browser" end
+    if base == "terminal-phone" or lower:find("terminal-phone", 1, true) then return "phone" end
+  end
+  if type(process) == "table" then
+    for _, key in ipairs({ "foreground", "child" }) do
+      local item = process[key]
+      if type(item) == "table" then
+        for _, field in ipairs({ "path", "name", "argv0", "script" }) do
+          local kind = match_value(item[field])
+          if kind then return kind end
+        end
+      end
+    end
+  end
+  return match_value(label)
+end
+
+local function script_pane_list(state)
+  local list = {}
+  for _, item in pairs(state.script_panes or {}) do
+    list[#list + 1] = { id = item.id, blockId = item.blockId, label = item.label }
+  end
+  table.sort(list, function(a, b)
+    if a.label ~= b.label then return tostring(a.label) < tostring(b.label) end
+    return tostring(a.id) < tostring(b.id)
+  end)
+  return list
+end
+
+function Controller:refresh_companions(state, view)
+  if state.hidden or not state.panel then
+    state.companions = {}
+    return false
+  end
+  if not view then
+    local ok, loaded = pcall(self.view, self, state)
+    if not ok then return false end
+    view = loaded
+  end
+  local window = window_of(view, state.source.anchor)
+  if not window then return false end
+  local managed = {
+    [state.source.anchor] = true,
+    [state.panel] = true,
+  }
+  if state.detail then managed[state.detail] = true end
+  if state.preview then managed[state.preview] = true end
+  if state.project_terminal then managed[state.project_terminal] = true end
+  if state.settings_pane then managed[state.settings_pane] = true end
+  local changed = false
+  if state.script_panes then
+    for sid, pane in pairs(state.script_panes) do
+      if window_of(view, pane.blockId) == window then
+        managed[pane.blockId] = true
+      else
+        state.script_panes[sid] = nil
+        changed = true
+      end
+    end
+  end
+  local labels = {}
+  local ordered = {}
+  local seen = {}
+  for _, layer in ipairs(window.layers or {}) do
+    for _, meta in ipairs(layer.blocks or {}) do
+      if meta.block_id then labels[meta.block_id] = meta.label end
+    end
+    for _, id in ipairs(blocks(layer.layout)) do
+      if not managed[id] and not seen[id] then
+        seen[id] = true
+        ordered[#ordered + 1] = id
+      end
+    end
+  end
+  local companions = {}
+  for _, id in ipairs(ordered) do
+    local label = labels[id]
+    local ok, process = pcall(self.api.block.call, terminal, "process", {
+      session_id = state.source.session, block_id = id })
+    if not ok then process = nil end
+    local kind = companion_kind(label, process)
+    if kind then
+      local title = kind == "browser" and "Browser" or "Phone"
+      local extra = type(label) == "string" and ui.sanitize(label, true):match("^%s*(.-)%s*$") or ""
+      local lower_extra = extra:lower()
+      if extra ~= "" and lower_extra ~= "shell" and lower_extra ~= "terminal"
+          and lower_extra ~= "terminal-browser" and lower_extra ~= "terminal-phone" then
+        title = title .. " · " .. ui.clip(extra, 32)
+      end
+      companions[#companions + 1] = {
+        id = id, kind = kind, label = title, detail = kind, blockId = id,
+      }
+    end
+  end
+  local prev = self.api.json.encode(state.companions or {})
+  local next_encoded = self.api.json.encode(companions)
+  state.companions = companions
+  return changed or prev ~= next_encoded
+end
+
+function Controller:companion_changed(session, block_id)
+  local view
+  for _, state in pairs(self.roots) do
+    if state.source.session == session and state.panel and not state.hidden and block_id ~= state.panel then
+      if not view then
+        local ok, loaded = pcall(self.view, self, state)
+        if not ok then return end
+        view = loaded
+      end
+      if self:refresh_companions(state, view) then
+        self:publish(state)
+      end
+    end
+  end
+end
+
+function Controller:focus_companion(state, id)
+  if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+  if type(id) ~= "string" or id == "" then error("Invalid view ID", 0) end
+  local view, window = self:valid_anchor(state)
+  self:refresh_companions(state, view)
+  local matched = false
+  for _, item in ipairs(state.companions or {}) do
+    if item.id == id then matched = true; break end
+  end
+  if not matched or window_of(view, id) ~= window then
+    self:publish(state)
+    error("The linked view is no longer open in this tab", 0)
+  end
+  self:foreground(state, ui.anchor_owner(window, state.source.anchor), window.window_id, id)
+end
+
+function Controller:open_settings(state)
+  if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+  local view, window = self:valid_anchor(state)
+  if state.settings_pane and window_of(view, state.settings_pane) == window then
+    self:foreground(state, ui.anchor_owner(window, state.source.anchor), window.window_id, state.settings_pane)
+    return
+  end
+  local command = {
+    "/usr/bin/env",
+    "REX_WORKSPACE_STATE_DIR=" .. self.state_dir,
+    "REX_WORKSPACE_REX=" .. self.rex_binary,
+    "PYTHONDONTWRITEBYTECODE=1",
+    self.python, "-B", self.module .. "/worker.py", "settings",
+    "--module", self.module, "--state-dir", self.state_dir,
+  }
+  local created = self:call("session.new_layer", {
+    session_id = state.source.session,
+    window_id = window.window_id,
+    bounds = { 0.19, 0.08, 0.62, 0.84 },
+    focus = true,
+    layout = self.api.layout.block {
+      flavor = terminal .. ".shell",
+      label = "Sidebar Settings",
+      options = {
+        shell = "none",
+        exit = { on_completion = true, quick_exit_threshold_ms = 0 },
+        command = command,
+      },
+    },
+  })
+  state.settings_pane, state.settings_layer = created.block_ids[1], created.layer_id
+  self:disown(state, state.settings_pane)
+end
+
+function Controller:open_script_terminal(state, spec)
+  if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+  if type(spec) ~= "table" or type(spec.id) ~= "string" or type(spec.argv) ~= "table" or #spec.argv == 0
+      or type(spec.cwd) ~= "string" or spec.cwd == "" then
+    error("Invalid script launch specification", 0)
+  end
+  local view, window = self:valid_anchor(state)
+  if window_of(view, state.panel) ~= window then
+    error("The workspace panel is no longer in its source window", 0)
+  end
+  state.script_panes = state.script_panes or {}
+  local existing = state.script_panes[spec.id]
+  if existing and window_of(view, existing.blockId) == window then
+    local ok, process = pcall(self.api.block.call, terminal, "process", {
+      session_id = state.source.session, block_id = existing.blockId })
+    if ok and type(process) == "table" and process.last_exit == nil then
+      self:foreground(state, ui.anchor_owner(window, state.source.anchor), window.window_id, existing.blockId)
+      return
+    end
+    self:close_block(state, existing.blockId)
+    state.script_panes[spec.id] = nil
+  end
+  local options = {
+    shell = "none",
+    cwd = spec.cwd,
+    command = spec.argv,
+    exit = { on_completion = false },
+  }
+  if type(spec.env) == "table" and next(spec.env) ~= nil then
+    options.env = spec.env
+  end
+  local label = ui.clip(ui.sanitize(tostring(spec.label or "Script"), true), 48)
+  if label == "" then label = "Script" end
+  local created = self:call("session.new_split", {
+    session_id = state.source.session,
+    anchor_id = state.panel,
+    direction = "vertical",
+    side = "after",
+    ratio = 0.52,
+    focus = true,
+    layout = self.api.layout.block {
+      flavor = terminal .. ".shell",
+      label = label,
+      options = options,
+    },
+  })
+  local block_id = created.block_ids[1]
+  state.script_panes[spec.id] = { id = spec.id, blockId = block_id, label = label }
+  self:disown(state, block_id)
+  self:notice(state, "Running " .. label .. " in pane")
+  self:publish(state)
+end
+
+function Controller:focus_script_pane(state, id)
+  if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+  if type(id) ~= "string" or id == "" then error("Invalid script pane ID", 0) end
+  local view, window = self:valid_anchor(state)
+  local pane = state.script_panes and state.script_panes[id]
+  if not pane or window_of(view, pane.blockId) ~= window then
+    if state.script_panes then state.script_panes[id] = nil end
+    self:publish(state)
+    error("The script pane is closed", 0)
+  end
+  self:foreground(state, ui.anchor_owner(window, state.source.anchor), window.window_id, pane.blockId)
+end
+
 function Controller:publish(state)
   local source = state.source
   self:write(state, "workspace.json", { v = 2, controller = "lua", pid = self.worker_pid,
@@ -136,6 +373,8 @@ function Controller:publish(state)
     agentDir = source.agentDir,
     provider = source.provider, capabilities = source.capabilities or {}, scriptCuration = source.scriptCuration,
     diagnostics = source.diagnostics or {},
+    companions = state.companions or {},
+    scriptPanes = script_pane_list(state),
     project = state.project or {}, agents = source.agents or {}, selected = state.selected,
     notice = state.notice, noticeError = state.notice_error, closed = state.hidden or self.stopping })
 end
@@ -323,6 +562,9 @@ function Controller:layout_changed(session, now)
         self:call("session.resize_pane", { session_id = session, direction = "vertical",
           before_block_id = state.source.anchor, after_block_id = bottom, ratio = terminal_ratio })
       end
+      if panel and self:refresh_companions(state, view) then
+        self:publish(state)
+      end
     end
   end
 end
@@ -379,6 +621,7 @@ function Controller:show(state, keep_window)
   self:apply_width(state)
   self:observe(state)
   self:sync_label(state)
+  self:refresh_companions(state)
   if moved then self:foreground(state, owner) end
   self:publish(state)
 end
@@ -418,7 +661,7 @@ end
 local SCRIPT_REQUEST = "Please configure project scripts for this Rex sidebar. " ..
   "Read `rex-sidebar scripts guide` for instructions. Preserve saved scripts and do not run them."
 
-function Controller:draft_scripts(state)
+function Controller:draft_input(state, text, notice_text)
   if not state.panel or state.hidden then error("The sidebar is closed", 0) end
   local view, window = self:valid_anchor(state)
   if window_of(view, state.panel) ~= window or view.active_window_id ~= window.window_id then
@@ -445,11 +688,22 @@ function Controller:draft_scripts(state)
     error("Return to the agent prompt and try again", 0)
   end
   self:call("block.event", {session_id = target.session_id, block_id = target.block_id,
-    event = {type = "paste", payload = {text = SCRIPT_REQUEST}}})
-  self:notice(state, "Review in agent, then press Enter")
+    event = {type = "paste", payload = {text = text}}})
+  self:notice(state, notice_text)
   if self:view(state).active_window_id == window.window_id then
     self:call("session.focus_block", target)
   end
+end
+
+function Controller:draft_scripts(state)
+  self:draft_input(state, SCRIPT_REQUEST, "Review in agent, then press Enter")
+end
+
+function Controller:draft_tasks(state)
+  if (state.source.provider or "omp") ~= "agy" then
+    error("/tasks shortcut is only available for AGY sessions", 0)
+  end
+  self:draft_input(state, "/tasks", "Review /tasks in agent, then press Enter")
 end
 
 function Controller:preview(state, event)
@@ -590,7 +844,11 @@ function Controller:request(event)
       self:publish(state)
     elseif kind == "select" then self:select(state, request.key)
     elseif kind == "open-task" then self:open_task(state, request.id)
+    elseif kind == "open-settings" then self:open_settings(state)
+    elseif kind == "focus-companion" then self:focus_companion(state, request.id)
+    elseif kind == "focus-script-pane" then self:focus_script_pane(state, request.id)
     elseif kind == "draft-scripts" then self:draft_scripts(state)
+    elseif kind == "draft-tasks" then self:draft_tasks(state)
     elseif kind == "curate-scripts" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
       if (state.source.provider or "omp") ~= "omp" or not state.source.capabilities or not state.source.capabilities.scriptCuration then
@@ -598,8 +856,8 @@ function Controller:request(event)
       end
       self:emit(state, "curate-scripts")
     elseif kind == "open-terminal" then self:open_terminal(state)
-    elseif kind == "diff" or kind == "commit" or kind == "run-script" or
-        kind == "open-editor" or kind == "open-url" then
+    elseif kind == "diff" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
+        kind == "stop-task" or kind == "open-editor" or kind == "open-url" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
       self:emit(state, "project", { request = request })
     else error("Unknown workspace action", 0) end
@@ -628,6 +886,9 @@ function Controller:event(event)
     if not state then return end
     local response = event.event or {}
     if response.type == "diff" or response.type == "task" then self:preview(state, response)
+    elseif response.type == "script-terminal" then
+      local ok, err = pcall(self.open_script_terminal, self, state, response.spec)
+      if not ok then self:notice(state, err, true) end
     elseif response.type == "notice" then self:notice(state, response.text, response.error) end
   end
 end
@@ -641,10 +902,27 @@ function Controller:block_closed(session, id)
         state.panel = nil; self:hide(state)
       elseif id == state.detail then state.detail, state.selected = nil, nil; self:publish(state)
       elseif id == state.project_terminal then state.project_terminal = nil; self:publish(state)
+      elseif id == state.settings_pane then state.settings_pane, state.settings_layer = nil, nil
       elseif id == state.preview then
         state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
         self:stop_task(state)
         self:publish(state)
+      else
+        local updated = false
+        if state.script_panes then
+          for sid, pane in pairs(state.script_panes) do
+            if pane.blockId == id then state.script_panes[sid] = nil; updated = true end
+          end
+        end
+        if state.companions then
+          for index = #state.companions, 1, -1 do
+            if state.companions[index].id == id then
+              table.remove(state.companions, index)
+              updated = true
+            end
+          end
+        end
+        if updated then self:publish(state) end
       end
     end
   end

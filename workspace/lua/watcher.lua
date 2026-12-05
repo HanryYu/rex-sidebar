@@ -119,6 +119,10 @@ end
 rex.on("terminal.process_changed", function(ctx, ev)
   local owner, anchor, session = ev.foreground, ctx.block_id, ctx.session_id
   if stopping or not anchor or not session then return end
+  if controller then
+    local ok, err = pcall(controller.companion_changed, controller, session, anchor)
+    if not ok then log(err) end
+  end
   if type(owner) ~= "table" or type(owner.path) ~= "string" or type(owner.pid) ~= "number" then
     candidates[anchor] = nil
     return

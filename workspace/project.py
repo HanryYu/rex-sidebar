@@ -13,6 +13,7 @@ import re
 import select
 import shlex
 import shutil
+import signal
 import socket
 import stat
 import subprocess
@@ -186,12 +187,17 @@ class ProjectState:
     TASK_TAIL_LIMIT = 96 * 1024
     REFRESH_INTERVAL = PROJECT_REFRESH_INTERVAL
     EVENT_DELAY = PROJECT_EVENT_DELAY
+    AGENT_EXECUTABLES = frozenset((
+        "agy", "antigravity", "codex", "claude", "claude.exe", "opencode", "omp", "rex-omp",
+    ))
+    SHELL_EXECUTABLES = frozenset(("sh", "zsh", "bash", "fish", "dash", "ksh"))
 
-    def __init__(self, cwd, omp_pid, state_dir, *, omp_executable=None, command_path=None, agent_dir=None, config_home=None):
+    def __init__(self, cwd, omp_pid, state_dir, *, omp_executable=None, command_path=None, agent_dir=None, config_home=None, provider=None):
         self.cwd = os.path.realpath(cwd)
         self.omp_pid = int(omp_pid)
         self.state_dir = Path(state_dir)
         self.omp_executable = omp_executable
+        self.provider = provider
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.state_dir, 0o700)
         self.root = next((str(path) for path in (Path(self.cwd), *Path(self.cwd).parents)
@@ -210,6 +216,7 @@ class ProjectState:
         self._script_runs = {}
         self._script_failures = {}
         self._owned_pids = {}
+        self._agent_task_map = {}
         self._file_counts = {}
         self._script_files = {}
         self._supervisor_at = None
@@ -834,6 +841,9 @@ class ProjectState:
                 names.add(name)
                 relative, cwd = self._script_directory(row.get("cwd", "."))
                 self._validate_portable_command(command, cwd)
+                interactive = row.get("interactive", False)
+                if type(interactive) is not bool:
+                    raise ProjectError("精选命令 interactive 必须为布尔值")
                 matched = min((item for item in candidates.values()
                                if item["source"] != "legacy" and item["command"] == command and item["_cwd"] == cwd),
                               key=lambda item: item["label"] != name, default=None)
@@ -851,10 +861,12 @@ class ProjectState:
                                        self._dependency_stamp(candidate["_dependencyCommand"], cwd)))
                 dependency = _identity(*stamps)
                 key = "curated-" + _identity(self.project_key, str(data["revision"]), name, command,
-                                             relative, dependency)
+                                             relative, "interactive" if interactive else "", dependency)
                 scripts[key] = {"id": key, "label": name, "command": command, "source": "curated",
                                 "kind": self._script_kind(name), "_cwd": cwd,
                                 "_argv": matched["_argv"] if matched else ["/bin/sh", "-c", command]}
+                if interactive:
+                    scripts[key]["interactive"] = True
                 if matched and "_env" in matched:
                     scripts[key]["_env"] = matched["_env"]
             except (OSError, ProjectError) as error:
@@ -867,7 +879,7 @@ class ProjectState:
             item = {field: _text(script[field]) for field in ("id", "label", "command", "source", "kind")}
             item["cwd"] = _text(os.path.relpath(script["_cwd"], self.root))
             item["executionCwd"] = _text(script["_cwd"])
-            for field in ("legacyConfig", "reviewRequired"):
+            for field in ("legacyConfig", "reviewRequired", "interactive"):
                 if field in script:
                     item[field] = script[field]
             run = self._script_runs.get(key)
@@ -913,15 +925,21 @@ class ProjectState:
             self._script_project()
             scripts, names = [], set()
             for row in rows:
-                if not isinstance(row, dict) or set(row) - {"name", "command", "cwd"}:
-                    raise ProjectError("精选命令条目只能包含 name、command、cwd")
+                if not isinstance(row, dict) or set(row) - {"name", "command", "cwd", "interactive"}:
+                    raise ProjectError("精选命令条目只能包含 name、command、cwd、interactive")
                 name, command = self._validate_script(row.get("name"), row.get("command"))
                 if name in names:
                     raise ProjectError("精选命令名称重复: " + name)
                 names.add(name)
                 relative, cwd = self._script_directory(row.get("cwd", "."))
                 self._validate_portable_command(command, cwd)
-                scripts.append({"name": name, "command": command, "cwd": relative})
+                interactive = row.get("interactive", False)
+                if type(interactive) is not bool:
+                    raise ProjectError("精选命令 interactive 必须为布尔值")
+                entry = {"name": name, "command": command, "cwd": relative}
+                if interactive:
+                    entry["interactive"] = True
+                scripts.append(entry)
             self.config.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             os.chmod(self.config.parent, 0o700)
             os.chmod(self.config.parent.parent, 0o700)
@@ -983,6 +1001,27 @@ class ProjectState:
                                      "cwd": script["_cwd"]}
             self._script_failures.pop(id, None)
         return "已启动 %s · PID %d · %s" % (_text(script["label"]), child.pid, path)
+
+    def script_launch_spec(self, id):
+        """Re-verify a curated script before launching it in an interactive Rex terminal pane."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            if not isinstance(id, str) or id not in self._scripts:
+                raise ProjectError("命令不在当前项目快照中")
+            self._script_project()
+            current, _, errors, _ = self._load_scripts()
+            if id not in current:
+                raise ProjectError("命令已变化，请刷新后重试" + (": " + "; ".join(errors) if errors else ""))
+            script = current[id]
+            return {
+                "id": id,
+                "label": _text(script["label"]),
+                "command": _text(script["command"]),
+                "cwd": script["_cwd"],
+                "argv": list(script["_argv"]),
+                "env": dict(script.get("_env", {})),
+            }
 
     def open_task(self, id):
         """Authorize a live selected script, then retain this exact invocation."""
@@ -1201,6 +1240,201 @@ class ProjectState:
             raise ProjectError(_text(result.stderr.decode("utf-8", "replace").strip()))
         return result.stdout.decode("utf-8", "replace")
 
+    @classmethod
+    def _is_agent_process(cls, info):
+        return os.path.basename(info["command"]).lower() in cls.AGENT_EXECUTABLES
+
+    @staticmethod
+    def _parse_etime(text):
+        days = 0
+        if "-" in text:
+            day_text, text = text.split("-", 1)
+            if not day_text.isdigit():
+                return 0
+            days = int(day_text)
+        parts = text.split(":")
+        if not parts or any(not part.isdigit() for part in parts):
+            return 0
+        numbers = [int(part) for part in parts]
+        if len(numbers) == 2:
+            hours, minutes, seconds = 0, numbers[0], numbers[1]
+        elif len(numbers) == 3:
+            hours, minutes, seconds = numbers
+        else:
+            return 0
+        return days * 86400 + hours * 3600 + minutes * 60 + seconds
+
+    @classmethod
+    def _is_internal_agent_helper(cls, command, args):
+        base = os.path.basename(command).lower()
+        if not base or base.startswith("(") or base in cls.AGENT_EXECUTABLES:
+            return True
+        lower_args = args.lower()
+        if any(marker in lower_args for marker in (
+                "/.gemini/config/plugins/", "/.codex/plugins/", "/.claude/plugins/",
+                "xcodebuildmcp", "chrome-devtools-mcp", "review-mcp", "@modelcontextprotocol",
+                "rex-workspace/scripts/server.py")):
+            return True
+        try:
+            words = shlex.split(args)
+        except ValueError:
+            words = args.split()
+        if any(word.lower() == "mcp" or word.lower().endswith("-mcp") or "mcp@" in word.lower() for word in words):
+            return True
+        return False
+
+    @staticmethod
+    def _task_label(command, args):
+        base = os.path.basename(command) or command
+        try:
+            words = shlex.split(args)
+        except ValueError:
+            words = args.split()
+        if len(words) >= 2:
+            runner = os.path.basename(words[0]).lower()
+            target = next((word for word in words[1:] if not word.startswith("-")), "")
+            if runner in ("node", "nodejs", "bun", "python", "python3", "python3.9", "sh", "zsh", "bash") and target:
+                target_path = Path(target)
+                stem = target_path.name
+                if stem in ("index.ts", "index.js", "main.py", "cli.ts", "cli.js"):
+                    for parent in target_path.parents:
+                        if parent.name not in ("", "src", "dist", "bin", "scripts"):
+                            stem = parent.name
+                            break
+                if stem:
+                    return _text(f"{runner} {stem}")[:64]
+            if runner in ("npm", "pnpm", "yarn", "cargo", "uv", "go", "make", "just") and target:
+                sub = " ".join(words[1:3]) if len(words) >= 3 and words[1] == "run" else target
+                return _text(f"{runner} {sub}")[:64]
+        return _text(base)[:64]
+
+    def _detailed_processes(self):
+        raw = self._run(["ps", "-axo", "pid=,ppid=,uid=,etime=,lstart=,args="]).stdout
+        processes = {}
+        for line in raw.decode("utf-8", "replace").splitlines():
+            fields = line.split(None, 9)
+            if len(fields) != 10:
+                continue
+            try:
+                pid, parent, uid = int(fields[0]), int(fields[1]), int(fields[2])
+            except ValueError:
+                continue
+            etime = fields[3]
+            start = " ".join(fields[4:9])
+            args = fields[9].strip()
+            if not args:
+                continue
+            command = args.split(None, 1)[0]
+            processes[pid] = {"parent": parent, "uid": uid, "etime": etime,
+                              "elapsed": self._parse_etime(etime), "start": start,
+                              "command": command, "args": args}
+        return processes
+
+    def _agent_tasks(self):
+        """Read-only observation of live non-MCP child tasks under this agent session."""
+        if self.provider != "agy":
+            self._agent_task_map = {}
+            return [], []
+        uid = os.getuid()
+        processes = self._detailed_processes()
+        if self.omp_pid not in processes:
+            self._agent_task_map = {}
+            return [], []
+        children = {}
+        for pid, info in processes.items():
+            if info["uid"] == uid:
+                children.setdefault(info["parent"], []).append(pid)
+        agent_roots = {self.omp_pid}
+        for child_pid in children.get(self.omp_pid, ()):
+            if self._is_agent_process(processes[child_pid]):
+                agent_roots.add(child_pid)
+        with self._lock:
+            script_pids = {child.pid for child in self._children if child.poll() is None}
+        direct = []
+        for root_pid in sorted(agent_roots):
+            for child_pid in children.get(root_pid, ()):
+                if child_pid in agent_roots or child_pid in script_pids:
+                    continue
+                info = processes[child_pid]
+                if info["elapsed"] < 2 or self._is_internal_agent_helper(info["command"], info["args"]):
+                    continue
+                # Unwrap a shell launcher (e.g. zsh -c <daemon>) to display the actual task.
+                target_pid = child_pid
+                if os.path.basename(info["command"]).lower() in self.SHELL_EXECUTABLES:
+                    sub = [p for p in children.get(child_pid, ())
+                           if not self._is_internal_agent_helper(processes[p]["command"], processes[p]["args"])]
+                    if len(sub) == 1:
+                        target_pid = sub[0]
+                direct.append((child_pid, target_pid))
+        if not direct:
+            self._agent_task_map = {}
+            return [], []
+        inspect_pids = sorted({pid for pair in direct for pid in pair})
+        cwds = {}
+        try:
+            cwd_text = self._lsof(inspect_pids, "-d", "cwd", "-Fpfn")
+            current_pid = None
+            for line in cwd_text.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    current_pid = int(line[1:])
+                elif line.startswith("n") and current_pid is not None:
+                    cwds[current_pid] = line[1:]
+        except (OSError, ProjectError):
+            pass
+        tasks, mapping, seen = [], {}, set()
+        for top_pid, display_pid in direct:
+            if display_pid in seen:
+                continue
+            seen.add(display_pid)
+            info = processes[display_pid]
+            if self._is_internal_agent_helper(info["command"], info["args"]):
+                continue
+            cwd = cwds.get(display_pid) or cwds.get(top_pid) or ""
+            task_id = "proc-" + _identity(str(display_pid), info["start"])
+            label = self._task_label(info["command"], info["args"])
+            entry = {
+                "id": task_id,
+                "label": label,
+                "command": _text(info["args"]),
+                "cwd": _text(cwd),
+                "pid": display_pid,
+                "started": _text(info["start"]),
+                "elapsed": _text(info["etime"]),
+                "state": "running",
+                "kind": "process",
+                "stoppable": True,
+            }
+            tasks.append(entry)
+            mapping[task_id] = {"pid": display_pid, "start": info["start"], "label": label}
+        self._agent_task_map = mapping
+        return sorted(tasks, key=lambda item: (item["label"].lower(), item["pid"])), []
+
+    def stop_agent_task(self, id):
+        """Send SIGTERM only after re-verifying exact UID, start time, and session ancestry."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            record = self._agent_task_map.get(id)
+        if not record:
+            raise ProjectError("任务已停止或不在当前会话中")
+        pid, expected_start, label = record["pid"], record["start"], record["label"]
+        processes = self._detailed_processes()
+        info = processes.get(pid)
+        if not info or info["uid"] != os.getuid() or info["start"] != expected_start:
+            raise ProjectError("任务进程已退出或身份已变化")
+        if self._is_internal_agent_helper(info["command"], info["args"]):
+            raise ProjectError("拒绝停止 Agent 本体或内部插件进程")
+        descendants = self._descendants(processes, {self.omp_pid}) - {self.omp_pid}
+        if pid not in descendants:
+            raise ProjectError("该进程不属于当前 Agent 会话")
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError as error:
+            raise ProjectError("任务已停止") from error
+        except OSError as error:
+            raise ProjectError("无法停止任务: " + _text(error)) from error
+        return "已发送停止信号 %s · PID %d" % (_text(label), pid)
+
     def _servers(self):
         rows, supervisor_error = self._supervisor_rows()
         errors = [supervisor_error] if supervisor_error else []
@@ -1218,7 +1452,7 @@ class ProjectState:
         roots.update(pid for pid, start in self._owned_pids.items()
                      if pid in processes and processes[pid]["start"] == start)
         candidates = sorted(self._descendants(processes, roots) - {self.omp_pid})
-        candidates = [pid for pid in candidates if pid in processes]
+        candidates = [pid for pid in candidates if pid in processes and not self._is_agent_process(processes[pid])]
         owned, servers = {}, []
         for offset in range(0, len(candidates), 128):
             batch = candidates[offset:offset + 128]
@@ -1323,7 +1557,7 @@ class ProjectState:
         snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.cwd),
                     "git": False, "branch": "", "head": "",
                     "changes": {"added": 0, "removed": 0, "files": 0, "staged": 0,
-                                "reference": "HEAD", "entries": []}, "scripts": [], "servers": []}
+                                "reference": "HEAD", "entries": []}, "scripts": [], "servers": [], "agentTasks": []}
         errors = []
         try:
             snapshot["git"] = self._repository()
@@ -1346,6 +1580,11 @@ class ProjectState:
             errors.extend(server_errors)
         except (OSError, ValueError, ProjectError) as error:
             errors.append("Servers: " + _text(error))
+        try:
+            snapshot["agentTasks"], task_errors = self._agent_tasks()
+            errors.extend(task_errors)
+        except (OSError, ValueError, ProjectError) as error:
+            errors.append("Tasks: " + _text(error))
         if errors:
             snapshot["error"] = "; ".join(dict.fromkeys(errors))
         return snapshot
