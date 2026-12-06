@@ -50,7 +50,7 @@ fn field(task: &Value, name: &str, single_line: bool) -> String {
     clean(task[name].as_str().unwrap_or(""), single_line)
 }
 
-/// Read-only invocation details: closing this view never affects the task process.
+/// Invocation details and bounded log tail; closing this view never affects the task process.
 pub struct Detail {
     task: Value,
     title: String,
@@ -60,6 +60,7 @@ pub struct Detail {
     page: usize,
     // None follows the tail. An explicit offset remains anchored when logs arrive.
     offset: Option<usize>,
+    confirm_stop: bool,
 }
 
 impl Detail {
@@ -72,24 +73,49 @@ impl Detail {
             dirty: true,
             page: 1,
             offset: None,
+            confirm_stop: false,
         }
+    }
+
+    fn can_stop(&self) -> bool {
+        self.task["stoppable"] == Value::Bool(true)
+            && self.task["state"].as_str() == Some("running")
+            && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
     }
 
     pub fn receive(&mut self, mut snapshot: Value) {
         let task = snapshot.get_mut("task").map(Value::take)
             .filter(Value::is_object).unwrap_or(Value::Null);
         if self.task == task { return; }
+        let label = field(&task, "label", true);
         self.title = if truthy(&task["pid"]) {
-            let state = if task["state"].as_str() == Some("running") {
-                "Running".to_owned()
-            } else {
-                format!("Exited {}", if task["exitCode"].is_null() { "?".to_owned() } else { scalar(&task["exitCode"]) })
+            let state = match task["state"].as_str() {
+                Some("running") => "Running".to_owned(),
+                Some("stopped") => "Stopped".to_owned(),
+                _ => format!("Exited {}", if task["exitCode"].is_null() { "?".to_owned() } else { scalar(&task["exitCode"]) }),
             };
-            format!("{} · PID {} · {state}", field(&task, "label", true), scalar(&task["pid"]))
+            format!("{} · PID {} · {state}", if label.is_empty() { "Task" } else { &label }, scalar(&task["pid"]))
+        } else if !label.is_empty() {
+            let state = match task["state"].as_str() {
+                Some("running") => "Running".to_owned(),
+                Some("done") => "Done".to_owned(),
+                Some("stopped") => "Stopped".to_owned(),
+                Some("failed") => if task["exitCode"].is_null() { "Failed".to_owned() } else { format!("Exited {}", scalar(&task["exitCode"])) },
+                _ => format!("Exited {}", if task["exitCode"].is_null() { "?".to_owned() } else { scalar(&task["exitCode"]) }),
+            };
+            let kind = field(&task, "kind", true);
+            if !kind.is_empty() {
+                format!("{label} · {kind} · {state}")
+            } else {
+                format!("{label} · {state}")
+            }
         } else {
             "Task".to_owned()
         };
         self.task = task;
+        if !self.can_stop() {
+            self.confirm_stop = false;
+        }
         self.dirty = true;
     }
 
@@ -106,10 +132,28 @@ impl Detail {
         self.width = width;
         self.dirty = false;
         self.lines.clear();
-        if truthy(&self.task["pid"]) {
-            self.append(&format!("Command  {}", field(&self.task, "command", true)), Role::Text);
-            self.append(&format!("Directory  {}", field(&self.task, "cwd", true)), Role::Text);
-            self.append(&format!("Log  {}", field(&self.task, "logFile", true)), Role::Muted);
+        let has_details = truthy(&self.task["pid"]) || !field(&self.task, "label", true).is_empty();
+        if has_details {
+            let kind = field(&self.task, "kind", true);
+            if !kind.is_empty() {
+                self.append(&format!("Kind  {kind}"), Role::Muted);
+            }
+            let command = field(&self.task, "command", true);
+            if !command.is_empty() {
+                self.append(&format!("Command  {command}"), Role::Text);
+            }
+            let cwd = field(&self.task, "cwd", true);
+            if !cwd.is_empty() {
+                self.append(&format!("Directory  {cwd}"), Role::Text);
+            }
+            let elapsed = field(&self.task, "elapsed", true);
+            if !elapsed.is_empty() {
+                self.append(&format!("Elapsed  {elapsed}"), Role::Muted);
+            }
+            let log_file = field(&self.task, "logFile", true);
+            if !log_file.is_empty() {
+                self.append(&format!("Log  {log_file}"), Role::Muted);
+            }
             if truthy(&self.task["truncated"]) {
                 self.append("[Earlier output omitted · showing recent log tail]", Role::Muted);
             }
@@ -147,18 +191,41 @@ impl Detail {
             buffer.set_stringn(area.x, area.y + 1 + index as u16, &line.text, width, line.role.style());
         }
         if area.height >= 2 {
+            let (hint, role) = if self.confirm_stop && self.can_stop() {
+                ("Press x again to stop task · Esc Cancel", Role::Error)
+            } else if self.can_stop() {
+                ("↑↓ Scroll · End Follow · x Stop · Esc Close", Role::Muted)
+            } else {
+                ("↑↓ Scroll · Home Details · End Follow · Esc Close", Role::Muted)
+            };
             buffer.set_stringn(area.x, area.y + area.height - 1,
-                fit("↑↓ Scroll · Home Details · End Follow · Esc Close", width).as_ref(), width, Role::Muted.style());
+                fit(hint, width).as_ref(), width, role.style());
         }
     }
 
     pub fn event(&mut self, event: Event) -> Option<Value> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
+                if key.code == KeyCode::Esc && self.confirm_stop {
+                    self.confirm_stop = false;
+                    return None;
+                }
                 if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') ||
                     (key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char('c' | 'd'))) {
                     return Some(json!({"type": "close-preview"}));
                 }
+                if key.code == KeyCode::Char('x') && key.modifiers.is_empty() && self.can_stop() {
+                    if self.confirm_stop {
+                        self.confirm_stop = false;
+                        if let Some(id) = self.task["id"].as_str() {
+                            return Some(json!({"type": "stop-task", "id": id}));
+                        }
+                    } else {
+                        self.confirm_stop = true;
+                    }
+                    return None;
+                }
+                self.confirm_stop = false;
                 match key.code {
                     KeyCode::Home => self.offset = Some(0),
                     KeyCode::End | KeyCode::Char('G') => self.offset = None,

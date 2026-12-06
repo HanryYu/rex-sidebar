@@ -19,12 +19,13 @@ import uuid
 
 ROOT = Path(__file__).resolve().parent
 OWNER = "rex-sidebar"
+TASKS_HOOK = "rex-sidebar-tasks"
 MARKER = ".rex-sidebar-install.json"
 BEGIN = b"-- BEGIN rex-sidebar (managed)\n"
 END = b"-- END rex-sidebar (managed)\n"
 PYTHON_PAYLOAD = (
     "worker.py", "project.py", "path_links.py", "path_opener.py",
-    "launcher.py", "enroll.py", "agy_title.py",
+    "launcher.py", "enroll.py", "agy_title.py", "agy_tasks.py",
 )
 LUA_PAYLOAD = ("init.lua", "controller.lua", "watcher.lua", "ui.lua", "unicode.lua", "open-path.lua")
 NOTICE_PAYLOAD = ("LICENSE", "NOTICE.md", "LICENSES/Unicode-3.0.txt")
@@ -284,6 +285,20 @@ def hook_node(prefix, paths):
             for event, action in (("SessionStart", "start"), ("PreInvocation", "prompt"))}
 
 
+def tasks_hook_node(prefix, paths):
+    base = [paths["python"], "-B", str(prefix / "workspace/agy_tasks.py")]
+    options = ["--state-dir", str(prefix / "state")]
+    matcher = "run_command|schedule|manage_task|invoke_subagent|manage_subagents|run_workflow"
+    return {
+        "SessionStart": [{"type": "command", "command": shlex.join(base + ["SessionStart"] + options), "timeout": 5}],
+        "PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": shlex.join(base + ["PreToolUse"] + options), "timeout": 5}]}],
+        "PostToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": shlex.join(base + ["PostToolUse"] + options), "timeout": 5}]}],
+        "PreInvocation": [{"type": "command", "command": shlex.join(base + ["PreInvocation"] + options), "timeout": 5}],
+        "PostInvocation": [{"type": "command", "command": shlex.join(base + ["PostInvocation"] + options), "timeout": 5}],
+        "Stop": [{"type": "command", "command": shlex.join(base + ["Stop"] + options), "timeout": 5}],
+    }
+
+
 def owns_hook(actual, expected):
     if isinstance(actual, dict) and type(actual.get("enabled")) is bool:
         actual = {key: value for key, value in actual.items() if key != "enabled"}
@@ -375,6 +390,13 @@ def install(args, prefix, current, paths):
         hooks[OWNER] = hook_node(prefix, paths)
         if actual is not None and "enabled" in actual:
             hooks[OWNER]["enabled"] = actual["enabled"]
+        expected_tasks = current.get("tasks_hook_node") if current else None
+        actual_tasks = hooks.get(TASKS_HOOK)
+        if not owns_hook(actual_tasks, expected_tasks):
+            raise InstallError("Refusing an unowned or modified rex-sidebar-tasks AGY hook node")
+        hooks[TASKS_HOOK] = tasks_hook_node(prefix, paths)
+        if actual_tasks is not None and "enabled" in actual_tasks:
+            hooks[TASKS_HOOK]["enabled"] = actual_tasks["enabled"]
         edits[hook_path] = (json_bytes(hooks), None)
     for skill_dir in paths["skills"]:
         skill = Path(skill_dir) / "SKILL.md"
@@ -393,6 +415,7 @@ def install(args, prefix, current, paths):
         manifest = {"owner": OWNER, "schema": 1, "prefix": str(prefix), "paths": paths,
                     "workspace": tree_hashes(stage), "files": new_files,
                     "config_block": block.decode(), "hook_node": hook_node(prefix, paths) if hooks else None,
+                    "tasks_hook_node": tasks_hook_node(prefix, paths) if hooks else None,
                     "config_created": current.get("config_created", False) if current else not config.exists(),
                     "config_separator": current.get("config_separator", False) if current else bool(original and not original.endswith(b"\n"))}
         edits[prefix / MARKER] = (json_bytes(manifest), 0o600)
@@ -492,6 +515,10 @@ def uninstall(args, prefix, current, paths):
         if not owns_hook(hooks.get(OWNER), current.get("hook_node")):
             raise InstallError("Refusing to remove a modified AGY hook node")
         del hooks[OWNER]
+        if current.get("tasks_hook_node") is not None:
+            if not owns_hook(hooks.get(TASKS_HOOK), current.get("tasks_hook_node")):
+                raise InstallError("Refusing to remove a modified AGY tasks hook node")
+            del hooks[TASKS_HOOK]
         edits[hook_path] = (json_bytes(hooks), None)
     edits[prefix / MARKER] = (None, None)
     apply_changes(edits, paths, args.no_reload, (prefix / "workspace", None),
@@ -517,6 +544,9 @@ def status(prefix, current):
         if current["paths"]["agy_hooks"] and not owns_hook(
                 read_json(Path(current["paths"]["agy_hooks"])).get(OWNER), current["hook_node"]):
             raise InstallError("AGY hook node is missing or modified")
+        if current["paths"]["agy_hooks"] and current.get("tasks_hook_node") is not None and not owns_hook(
+                read_json(Path(current["paths"]["agy_hooks"])).get(TASKS_HOOK), current["tasks_hook_node"]):
+            raise InstallError("AGY tasks hook node is missing or modified")
     except InstallError as error:
         problems.append(str(error))
     return {"installed": True, "healthy": not problems, "prefix": str(prefix),

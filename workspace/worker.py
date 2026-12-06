@@ -490,13 +490,14 @@ def source_identity(source):
 class ProjectSlot:
     """One serial work stream per source; generations discard retired results."""
 
-    def __init__(self, source, root, generation):
+    def __init__(self, source, root, generation, hook_state_dir=None):
         self.identity = source_identity(source)
         directory = private_directory(root / "project", create=True)
         self.project = ProjectState(self.identity[2], self.identity[0], directory,
                                     omp_executable=source.get("ompExecutable") if source.get("provider", "omp") == "omp" else None,
                                     command_path=source.get("commandPath"), agent_dir=source.get("agentDir"),
-                                    config_home=source.get("configHome"), provider=source.get("provider", "omp"))
+                                    config_home=source.get("configHome"), provider=source.get("provider", "omp"),
+                                    anchor=source.get("anchor"), hook_state_dir=hook_state_dir)
         self.generation = generation
         self.snapshot = {}
         self.pending = deque()
@@ -545,14 +546,19 @@ class ProjectSlot:
         if kind == "open-task":
             run = project.open_task(request.get("id"))
             snapshot = project.task_snapshot(run)
-            self.task = {"token": request["taskToken"], "run": run, "snapshot": snapshot}
+            self.task = {"token": request["taskToken"], "run": run, "snapshot": snapshot, "agent": False}
+            return {"taskToken": self.task["token"], "task": snapshot}
+        if kind == "open-agent-task":
+            run = project.open_agent_task(request.get("id"))
+            snapshot = project.agent_task_snapshot(run)
+            self.task = {"token": request["taskToken"], "run": run, "snapshot": snapshot, "agent": True}
             return {"taskToken": self.task["token"], "task": snapshot}
         if kind == "task-tail":
             if self.task is None:
                 return None
             task = self.task
             try:
-                snapshot = project.task_snapshot(task["run"])
+                snapshot = project.agent_task_snapshot(task["run"]) if task.get("agent") else project.task_snapshot(task["run"])
             except (OSError, ProjectError) as error:
                 snapshot = dict(task["snapshot"], error=text(error))
                 self.task = None
@@ -941,7 +947,7 @@ class Watcher:
         elif kind == "observe":
             if entry["project"] is None:
                 self.generation += 1
-                entry["project"] = ProjectSlot(entry["source"], entry["root"], self.generation)
+                entry["project"] = ProjectSlot(entry["source"], entry["root"], self.generation, hook_state_dir=self.state)
                 entry["project"].preferences = self.preferences
             slot = entry["project"]
             if not slot.visible:
@@ -964,19 +970,19 @@ class Watcher:
             if not slot or not isinstance(request, dict):
                 raise ValueError("project is not observed")
             action = request.get("type")
-            if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "close-task",
-                              "stop-task", "open-editor", "open-url"):
+            if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
+                              "close-task", "stop-task", "open-editor", "open-url"):
                 raise ValueError("unknown project action")
-            if action in ("run-script", "run-script-terminal", "open-task", "open-url", "stop-task"):
+            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task"):
                 if action == "open-url":
                     rows = slot.snapshot.get("servers", [])
-                elif action == "stop-task":
+                elif action in ("stop-task", "open-agent-task"):
                     rows = slot.snapshot.get("agentTasks", [])
                 else:
                     rows = slot.snapshot.get("scripts", [])
                 if not isinstance(request.get("id"), str) or not any(row.get("id") == request["id"] for row in rows):
                     raise ValueError("item is not in current project snapshot")
-            if action in ("open-task", "close-task") and (type(request.get("taskToken")) is not int or request["taskToken"] < 1):
+            if action in ("open-task", "open-agent-task", "close-task") and (type(request.get("taskToken")) is not int or request["taskToken"] < 1):
                 raise ValueError("invalid task view token")
             slot.enqueue(action, dict(request))
         else:
@@ -999,7 +1005,7 @@ class Watcher:
                             self.emit({"type": "project", "root": key, "project": result})
                             slot.watch_paths = slot.project.watch_paths()
                             self.sync_events()
-                    elif kind in ("open-task", "task-tail"):
+                    elif kind in ("open-task", "open-agent-task", "task-tail"):
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": dict(result, type="task")})
                     elif kind == "run-script-terminal":
@@ -1012,6 +1018,8 @@ class Watcher:
                     self.emit({"type": "response", "root": key, "event": {"type": "notice", "error": True, "text": text(error)}})
                 if kind not in ("refresh", "task-tail", "close-task"):
                     slot.refresh_soon()
+                if kind == "stop-task" and slot.task is not None:
+                    slot.enqueue("task-tail")
             if slot.visible and slot.kind != "refresh" and now >= slot.refresh_at:
                 slot.enqueue("refresh")
                 slot.refresh_at = now + PROJECT_REFRESH_INTERVAL

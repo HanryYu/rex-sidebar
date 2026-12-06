@@ -1,6 +1,8 @@
 # Rex Sidebar
 
-Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, a project terminal or editor, and the live logs of project commands you choose to run. A single Ratatui binary renders the sidebar, Changes, task logs, and settings.
+Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, a project terminal or editor, companion `terminal-browser` / `terminal-phone` views, interactive or background project scripts, and live task logs. A single Ratatui binary renders the sidebar, Changes, task logs, and settings.
+
+![Rex Sidebar overview](docs/sidebar-overview.png)
 
 ## Install
 
@@ -29,7 +31,7 @@ In a Rex terminal, change to your project and run one of these commands:
 | OpenCode | `rex-sidebar opencode` | Accepts the native `[project]` directory argument. |
 | Pi | `rex-sidebar pi` | Uses the installed `pi`; no Pi configuration changes needed. |
 | oh-my-pi (OMP) | `rex-sidebar omp` | Standard OMP gets project controls. OMP builds with the native `rex-view` bridge also show subagents and read-only transcript panes. |
-| Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; automatic tab naming is opt-in. |
+| Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; enable `--agy-hooks` to sync live background tasks, schedules, subagents, and optional tab titles. |
 
 Arguments after the agent name are for the native CLI. For example, `rex-sidebar claude -- --help` shows Claude Code's help. By default, wrappers resolve the agent on `PATH` at launch, so switching versions does not require a sidebar reinstall. Use `--<agent>-bin PATH` when installing to pin a particular executable, or `--<agent>-bin auto` to clear an existing pin. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
 
@@ -50,7 +52,9 @@ Use `rex-sidebar pi` when starting Pi. Some Pi releases replace their process ar
 
 ## Sidebar settings
 
-Open **Sidebar Settings** from the Rex command palette, or run `rex-sidebar settings` in a terminal. Settings are saved on the Rex host and shared across its tabs:
+Open **Sidebar Settings** by clicking `, Settings` in the bottom-right footer, pressing `,` in the sidebar, choosing **Sidebar Settings** in the Rex command palette, or running `rex-sidebar settings` in a terminal. Settings are saved on the Rex host and shared across its tabs:
+
+![Sidebar Settings overlay](docs/settings.png)
 
 - **Show automatically:** choose which agents open the sidebar on launch. All supported agents are enabled by default. Upgrades enable new agents without resetting previous choices. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
 - **Default editor:** choose Cursor, VS Code, Zed, or **Automatic**, which uses the first available editor in that order. Editors run on the project host. If your chosen editor is unavailable, the sidebar says so rather than opening a different app.
@@ -59,8 +63,10 @@ Open **Sidebar Settings** from the Rex command palette, or run `rex-sidebar sett
 ## Optional agent setup
 
 - Install the sidebar skill with `python3 install.py install --skills /path/to/skills/rex-sidebar`. Common paths are `~/.agents/skills/rex-sidebar` for Codex, `~/.omp/agent/skills/rex-sidebar` for OMP, and `~/.gemini/config/skills/rex-sidebar` for AGY. Repeat `--skills` for multiple locations. With no path, it uses `~/.agents/skills/rex-sidebar`.
-- Opt in to AGY tab titles with `python3 install.py install --agy-hooks`. The native SessionStart and PreInvocation hooks rename the owning tab from the first task sentence. They preserve descriptive or manually renamed tabs and do not make a model request. They do not act on AGY sessions started outside `rex-sidebar agy`.
-- Any `terminal-browser` integration or system-wide file URL handler is configured separately. The sidebar does not install a browser extension or register URL schemes with macOS.
+- Enable AGY lifecycle hooks with `python3 install.py install --agy-hooks` (writes managed `rex-sidebar-tasks` and `rex-sidebar` entries into `~/.gemini/config/hooks.json`, and keeps them updated on subsequent `install.py install` runs):
+  - `rex-sidebar-tasks` tracks AGY background commands, timers/cron schedules, subagents, and workflows per Rex pane (`REX_BLOCK`), surfacing them directly in **Running** with live log/transcript previews.
+  - `rex-sidebar` optionally renames the owning tab from the first task sentence for `rex-sidebar agy` launches without making a model request. Its `"enabled"` flag is preserved across updates if you manage tab titles separately.
+- Any `terminal-browser` or `terminal-phone` pane opened in the same Rex tab is discovered automatically under **Views** for click-to-focus. The sidebar does not install a browser extension or register URL schemes with macOS.
 
 ## Use the project pane
 
@@ -78,7 +84,11 @@ To configure other commands or manage the entire saved selection, discover candi
 rex-sidebar scripts --cwd "$PWD" discover
 ```
 
-Use `scripts … set --revision REVISION` with the `project.revision` from discovery and the full `{"scripts":[{"name":"Build","command":"./scripts/build.sh","cwd":"."}]}` list on standard input. Use a real command from your checkout in place of the example. Git worktrees share the selection, but a command runs in the current checkout. To start a command, select it in the sidebar and confirm the command and working directory. The task preview follows the log tail; Home shows details, End resumes following, and Esc closes the preview without stopping the command.
+Use `scripts … set --revision REVISION` with the `project.revision` from discovery and the full `{"scripts":[{"name":"Build","command":"./scripts/build.sh","cwd":"."}]}` list on standard input. Add `"interactive":true` for scripts that need a TTY or user input (`tty`). Use a real command from your checkout in place of the example. Git worktrees share the selection, but a command runs in the current checkout. To start a command, select it in the sidebar and confirm the command and working directory — press `Enter` to run (or `t` to open in an interactive Rex pane below the sidebar, `b` to run in background).
+
+**Running** lists background scripts, active interactive script panes, and live AGY hook tasks (background commands, subagents, schedules, workflows). Clicking a running task opens a floating preview that follows the log or subagent transcript tail; `Home` shows details, `End` resumes following, pressing `x` twice confirms stopping a stoppable local process, and `Esc` closes the preview without stopping the task.
+
+![Task log preview overlay](docs/task-preview.png)
 
 ## Uninstall
 

@@ -219,11 +219,16 @@ class InstallerTests(unittest.TestCase):
         hooks.write_text(json.dumps(legacy))
         self.installed("--agy-hooks")
         state = json.loads(hooks.read_bytes())
-        self.assertEqual({key: value for key, value in state.items() if key != "rex-sidebar"}, legacy)
+        self.assertEqual({key: value for key, value in state.items() if key not in ("rex-sidebar", "rex-sidebar-tasks")}, legacy)
         for event, action in (("SessionStart", "start"), ("PreInvocation", "prompt")):
             argv = shlex.split(state["rex-sidebar"][event][0]["command"])
             self.assertIn(action, argv)
             self.assertIn(str(self.prefix / "workspace/agy_title.py"), argv)
+        tasks_node = state["rex-sidebar-tasks"]
+        self.assertIn("PreToolUse", tasks_node)
+        self.assertIn("PostToolUse", tasks_node)
+        self.assertIn("Stop", tasks_node)
+        self.assertIn(str(self.prefix / "workspace/agy_tasks.py"), tasks_node["SessionStart"][0]["command"])
         self.installed()
         self.perform(self.arguments("uninstall"))
         self.assertEqual(json.loads(hooks.read_bytes()), legacy)

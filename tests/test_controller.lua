@@ -559,6 +559,22 @@ extras.c:request {root = "/private/root", view = "panel", request = {type = "foc
 check(extras.view.windows[1].focused_block_id == "unrelated", "clicking a companion focuses its pane")
 extras.c:request {root = "/private/root", view = "panel", request = {type = "open-settings"}}
 check(extras.state().settings_pane ~= nil, "settings action opens the floating settings layer")
+extras.c:request {root = "/private/root", view = "panel", request = {type = "open-agent-task", id = "agy-1"}}
+local open_cmd = extras.messages[#extras.messages]
+check(open_cmd.type == "project" and open_cmd.request.type == "open-agent-task" and open_cmd.request.id == "agy-1"
+  and type(open_cmd.request.taskToken) == "number", "clicking an AGY task opens the task preview stream")
+extras.c:event {type = "response", root = "/private/root", event = {
+  type = "task", taskToken = open_cmd.request.taskToken,
+  task = {id = "agy-1", label = "Dev Server", kind = "command", state = "running", stoppable = true, text = "ready"},
+}}
+check(extras.state().preview ~= nil and extras.state().preview_kind == "task",
+  "AGY task preview opens in a floating Rex layer")
+extras.c:request {root = "/private/root", view = "preview", request = {type = "stop-task", id = "agy-1"}}
+local stop_cmd = extras.messages[#extras.messages]
+check(stop_cmd.type == "project" and stop_cmd.request.type == "stop-task" and stop_cmd.request.id == "agy-1",
+  "task preview layer can send stop-task for stoppable AGY tasks")
+extras.c:request {root = "/private/root", view = "panel", request = {type = "draft-tasks"}}
+check(extras.state().notice_error == true, "draft-tasks shortcut is removed")
 extras.c:event {type = "response", root = "/private/root", event = {
   type = "script-terminal",
   spec = {id = "menu", label = "Menu", cwd = "/project", argv = {"/bin/sh", "-c", "echo hi"}, env = {}},

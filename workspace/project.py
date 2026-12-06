@@ -23,6 +23,8 @@ import time
 import unicodedata
 from weakref import WeakValueDictionary
 
+import agy_tasks
+
 
 class PathEvents:
     """Shallow macOS vnode notifications; callers keep a periodic fallback."""
@@ -192,12 +194,14 @@ class ProjectState:
     ))
     SHELL_EXECUTABLES = frozenset(("sh", "zsh", "bash", "fish", "dash", "ksh"))
 
-    def __init__(self, cwd, omp_pid, state_dir, *, omp_executable=None, command_path=None, agent_dir=None, config_home=None, provider=None):
+    def __init__(self, cwd, omp_pid, state_dir, *, omp_executable=None, command_path=None, agent_dir=None, config_home=None, provider=None, anchor=None, hook_state_dir=None):
         self.cwd = os.path.realpath(cwd)
         self.omp_pid = int(omp_pid)
         self.state_dir = Path(state_dir)
         self.omp_executable = omp_executable
         self.provider = provider
+        self.anchor = anchor
+        self.hook_state_dir = Path(hook_state_dir) if hook_state_dir else None
         self.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         os.chmod(self.state_dir, 0o700)
         self.root = next((str(path) for path in (Path(self.cwd), *Path(self.cwd).parents)
@@ -217,6 +221,8 @@ class ProjectState:
         self._script_failures = {}
         self._owned_pids = {}
         self._agent_task_map = {}
+        self._agent_tasks_by_id = {}
+        self._agy_transcript_path = ""
         self._file_counts = {}
         self._script_files = {}
         self._supervisor_at = None
@@ -1330,16 +1336,51 @@ class ProjectState:
                               "command": command, "args": args}
         return processes
 
-    def _agent_tasks(self):
-        """Read-only observation of live non-MCP child tasks under this agent session."""
-        if self.provider != "agy":
-            self._agent_task_map = {}
-            return [], []
+    @staticmethod
+    def _format_elapsed(seconds):
+        seconds = max(0, int(seconds))
+        hours, rem = divmod(seconds, 3600)
+        minutes, secs = divmod(rem, 60)
+        if hours:
+            return f"{hours}:{minutes:02d}:{secs:02d}"
+        return f"{minutes:02d}:{secs:02d}"
+
+    def _agy_hook_state_path(self):
+        if self.provider != "agy" or not self.anchor or not self.hook_state_dir:
+            return None
+        return self.hook_state_dir / "agy-tasks" / (agy_tasks._digest(self.anchor) + ".json")
+
+    def _load_agy_hook_state(self):
+        path = self._agy_hook_state_path()
+        if path is None or not path.is_file():
+            return None
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return None
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    return None
+                raw = stream.read(1024 * 1024)
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+            return None
+        agy_tasks.reconcile_transcript(data)
+        self._agy_transcript_path = data.get("transcriptPath") or ""
+        return data
+
+    def _collect_agent_processes(self):
         uid = os.getuid()
-        processes = self._detailed_processes()
+        try:
+            processes = self._detailed_processes()
+        except (OSError, ProjectError):
+            return {}, []
         if self.omp_pid not in processes:
-            self._agent_task_map = {}
-            return [], []
+            return processes, []
         children = {}
         for pid, info in processes.items():
             if info["uid"] == uid:
@@ -1356,58 +1397,317 @@ class ProjectState:
                 if child_pid in agent_roots or child_pid in script_pids:
                     continue
                 info = processes[child_pid]
-                if info["elapsed"] < 2 or self._is_internal_agent_helper(info["command"], info["args"]):
+                if self._is_internal_agent_helper(info["command"], info["args"]):
                     continue
-                # Unwrap a shell launcher (e.g. zsh -c <daemon>) to display the actual task.
                 target_pid = child_pid
                 if os.path.basename(info["command"]).lower() in self.SHELL_EXECUTABLES:
                     sub = [p for p in children.get(child_pid, ())
                            if not self._is_internal_agent_helper(processes[p]["command"], processes[p]["args"])]
                     if len(sub) == 1:
                         target_pid = sub[0]
+                if self._is_internal_agent_helper(processes[target_pid]["command"], processes[target_pid]["args"]):
+                    continue
                 direct.append((child_pid, target_pid))
-        if not direct:
-            self._agent_task_map = {}
+        return processes, direct
+
+    @staticmethod
+    def _match_hook_process(command_text, processes, candidates, claimed):
+        tokens = [tok for tok in re.findall(r"[A-Za-z0-9._/-]{3,}", command_text or "") if tok not in ("/bin/sh", "/bin/zsh", "/bin/bash")]
+        best_pid, best_score = None, 0
+        for top_pid, display_pid in candidates:
+            if display_pid in claimed:
+                continue
+            combined = processes[top_pid]["args"] + " " + processes[display_pid]["args"]
+            if command_text and command_text.strip() and command_text.strip() in combined:
+                return display_pid
+            score = sum(1 for tok in tokens if tok in combined)
+            if score > best_score:
+                best_pid, best_score = display_pid, score
+        if best_pid is not None and best_score >= max(1, min(2, len(tokens))):
+            return best_pid
+        return None
+
+    def _agent_tasks(self):
+        """Observe live AGY tasks via lifecycle hooks, enriched with OS process verification."""
+        if self.provider != "agy":
+            with self._lock:
+                self._agent_task_map = {}
+                self._agent_tasks_by_id = {}
             return [], []
-        inspect_pids = sorted({pid for pair in direct for pid in pair})
-        cwds = {}
-        try:
-            cwd_text = self._lsof(inspect_pids, "-d", "cwd", "-Fpfn")
-            current_pid = None
-            for line in cwd_text.splitlines():
-                if line.startswith("p") and line[1:].isdigit():
-                    current_pid = int(line[1:])
-                elif line.startswith("n") and current_pid is not None:
-                    cwds[current_pid] = line[1:]
-        except (OSError, ProjectError):
-            pass
-        tasks, mapping, seen = [], {}, set()
-        for top_pid, display_pid in direct:
-            if display_pid in seen:
+
+        now = time.time()
+        hook_state = self._load_agy_hook_state()
+        processes, direct = self._collect_agent_processes()
+
+        tasks, mapping, claimed = [], {}, set()
+        if hook_state:
+            transcript_path = hook_state.get("transcriptPath") or ""
+            for raw in hook_state.get("tasks", {}).values():
+                if not isinstance(raw, dict) or raw.get("state") != "running":
+                    continue
+                kind = raw.get("kind") or "command"
+                started_at = float(raw.get("startedAt") or now)
+                age = max(0.0, now - started_at)
+                if raw.get("phase") == "starting" and not raw.get("background") and age < 2.0:
+                    continue
+                task_id = str(raw.get("id") or "")
+                if not task_id:
+                    continue
+                label = _text(raw.get("label") or kind)[:64]
+                pid = None
+                started = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(started_at))
+                elapsed = self._format_elapsed(age)
+                stoppable = False
+                if kind == "command" and direct:
+                    matched_pid = self._match_hook_process(raw.get("command") or "", processes, direct, claimed)
+                    if matched_pid is not None:
+                        claimed.add(matched_pid)
+                        info = processes[matched_pid]
+                        pid = matched_pid
+                        started = _text(info["start"])
+                        elapsed = _text(info["etime"])
+                        stoppable = True
+                        mapping[task_id] = {"pid": matched_pid, "start": info["start"], "label": label}
+                if kind == "schedule":
+                    detail = "cron" if raw.get("cron") else "timer"
+                elif kind == "subagent":
+                    detail = "agent"
+                elif kind == "workflow":
+                    detail = "workflow"
+                else:
+                    detail = elapsed
+                entry = {
+                    "id": task_id,
+                    "label": label,
+                    "command": _text(raw.get("command") or ""),
+                    "cwd": _text(raw.get("cwd") or ""),
+                    "logFile": _text(raw.get("logFile") or ""),
+                    "taskId": _text(raw.get("taskId") or ""),
+                    "subagentId": _text(raw.get("subagentId") or ""),
+                    "cron": _text(raw.get("cron") or ""),
+                    "durationSeconds": raw.get("durationSeconds"),
+                    "pid": pid,
+                    "started": started,
+                    "startedAt": started_at,
+                    "elapsed": elapsed,
+                    "detail": detail,
+                    "state": "running",
+                    "kind": kind,
+                    "stoppable": stoppable,
+                    "transcriptPath": transcript_path,
+                }
+                tasks.append(entry)
+
+        fallback_pairs = [
+            (top_pid, display_pid) for top_pid, display_pid in direct
+            if display_pid not in claimed and processes[top_pid]["elapsed"] >= 2
+        ]
+        if fallback_pairs:
+            inspect_pids = sorted({pid for pair in fallback_pairs for pid in pair})
+            cwds = {}
+            try:
+                cwd_text = self._lsof(inspect_pids, "-d", "cwd", "-Fpfn")
+                current_pid = None
+                for line in cwd_text.splitlines():
+                    if line.startswith("p") and line[1:].isdigit():
+                        current_pid = int(line[1:])
+                    elif line.startswith("n") and current_pid is not None:
+                        cwds[current_pid] = line[1:]
+            except (OSError, ProjectError):
+                pass
+            seen = set()
+            for top_pid, display_pid in fallback_pairs:
+                if display_pid in seen:
+                    continue
+                seen.add(display_pid)
+                info = processes[display_pid]
+                cwd = cwds.get(display_pid) or cwds.get(top_pid) or ""
+                task_id = "proc-" + _identity(str(display_pid), info["start"])
+                label = self._task_label(info["command"], info["args"])
+                entry = {
+                    "id": task_id,
+                    "label": label,
+                    "command": _text(info["args"]),
+                    "cwd": _text(cwd),
+                    "logFile": "",
+                    "pid": display_pid,
+                    "started": _text(info["start"]),
+                    "elapsed": _text(info["etime"]),
+                    "detail": _text(info["etime"]),
+                    "state": "running",
+                    "kind": "process",
+                    "stoppable": True,
+                }
+                tasks.append(entry)
+                mapping[task_id] = {"pid": display_pid, "start": info["start"], "label": label}
+
+        tasks.sort(key=lambda item: (item["label"].lower(), item.get("pid") or 0, item["id"]))
+        with self._lock:
+            self._agent_task_map = mapping
+            self._agent_tasks_by_id = {item["id"]: dict(item) for item in tasks}
+        return tasks, []
+
+    def open_agent_task(self, id):
+        """Retain a live AGY task descriptor for the floating details and log preview."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            task = self._agent_tasks_by_id.get(id)
+            if not task:
+                raise ProjectError("任务已停止，请刷新")
+            return dict(task)
+
+    def _read_user_file_tail(self, path, cached=None):
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                raise ProjectError("任务日志不是当前用户的普通文件")
+            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+            if cached and cached[0] == stamp:
+                return stamp, cached[1], cached[2]
+            offset = max(0, info.st_size - self.TASK_TAIL_LIMIT)
+            if offset:
+                stream.seek(offset)
+            raw = stream.read(self.TASK_TAIL_LIMIT)
+        if offset:
+            newline = raw.find(b"\n")
+            if newline >= 0:
+                offset += newline + 1
+                raw = raw[newline + 1:]
+        return stamp, raw.decode("utf-8", "replace"), offset
+
+    @staticmethod
+    def _format_subagent_log(raw_text):
+        lines = []
+        for raw_line in raw_text.splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
                 continue
-            seen.add(display_pid)
-            info = processes[display_pid]
-            if self._is_internal_agent_helper(info["command"], info["args"]):
+            try:
+                item = json.loads(raw_line)
+            except ValueError:
                 continue
-            cwd = cwds.get(display_pid) or cwds.get(top_pid) or ""
-            task_id = "proc-" + _identity(str(display_pid), info["start"])
-            label = self._task_label(info["command"], info["args"])
-            entry = {
-                "id": task_id,
-                "label": label,
-                "command": _text(info["args"]),
-                "cwd": _text(cwd),
-                "pid": display_pid,
-                "started": _text(info["start"]),
-                "elapsed": _text(info["etime"]),
-                "state": "running",
-                "kind": "process",
-                "stoppable": True,
-            }
-            tasks.append(entry)
-            mapping[task_id] = {"pid": display_pid, "start": info["start"], "label": label}
-        self._agent_task_map = mapping
-        return sorted(tasks, key=lambda item: (item["label"].lower(), item["pid"])), []
+            if not isinstance(item, dict):
+                continue
+            kind = item.get("type") or ""
+            if kind == "USER_INPUT":
+                content = _text(item.get("content") or "").strip()
+                if content:
+                    lines.append("▸ Prompt: " + content[:400])
+            elif kind == "PLANNER_RESPONSE":
+                for call in item.get("tool_calls") or []:
+                    if isinstance(call, dict) and call.get("name"):
+                        summary = ""
+                        args = call.get("args")
+                        if isinstance(args, dict):
+                            summary = str(args.get("toolSummary") or args.get("CommandLine") or args.get("Path") or "").strip('"')
+                        lines.append(f"→ {call['name']}" + (f" ({summary[:80]})" if summary else ""))
+                text = _text(item.get("content") or "").strip()
+                if text:
+                    lines.append(text[:600])
+            elif kind == "SYSTEM_MESSAGE":
+                content = _text(item.get("content") or "").strip()
+                if content:
+                    lines.append("· " + content[:200])
+        return "\n".join(lines)
+
+    def agent_task_snapshot(self, task):
+        """Read live status and bounded log/transcript tail for an AGY task."""
+        task_id = task["id"]
+        kind = task.get("kind") or "command"
+        state = "running"
+        exit_code = None
+        pid = task.get("pid")
+        started = task.get("started") or ""
+        elapsed = task.get("elapsed") or ""
+        log_file = task.get("logFile") or ""
+        stoppable = bool(task.get("stoppable"))
+
+        hook_state = self._load_agy_hook_state()
+        if hook_state and kind != "process":
+            matched = next((item for item in hook_state.get("tasks", {}).values()
+                            if isinstance(item, dict) and item.get("id") == task_id), None)
+            if matched:
+                state = matched.get("state") or "running"
+                exit_code = matched.get("exitCode")
+                if matched.get("logFile"):
+                    log_file = _text(matched["logFile"])
+                    task["logFile"] = log_file
+                if matched.get("startedAt"):
+                    end_at = float(matched.get("finishedAt") or time.time()) if state != "running" else time.time()
+                    elapsed = self._format_elapsed(end_at - float(matched["startedAt"]))
+            else:
+                state = "done"
+
+        if pid is not None:
+            with self._lock:
+                record = self._agent_task_map.get(task_id)
+            try:
+                processes = self._detailed_processes()
+                info = processes.get(pid)
+                expected_start = record["start"] if record else started
+                if info and info["uid"] == os.getuid() and (not expected_start or info["start"] == expected_start):
+                    elapsed = _text(info["etime"])
+                    stoppable = True
+                else:
+                    stoppable = False
+                    if kind == "process":
+                        state = "done"
+            except (OSError, ProjectError):
+                stoppable = False
+        else:
+            stoppable = False
+
+        if state != "running":
+            stoppable = False
+
+        body = ""
+        offset = 0
+        truncated = False
+        if log_file and os.path.isabs(log_file) and os.path.exists(log_file):
+            try:
+                stamp, raw_text, offset = self._read_user_file_tail(log_file, cached=task.get("_tail"))
+                task["_tail"] = (stamp, raw_text, offset)
+                truncated = offset > 0
+                if kind == "subagent" and log_file.endswith(".jsonl"):
+                    body = self._format_subagent_log(raw_text)
+                else:
+                    body = _text(raw_text)
+            except (OSError, ProjectError) as error:
+                body = f"[无法读取日志: {_text(error)}]"
+        elif kind == "schedule":
+            lines = []
+            if task.get("cron"):
+                lines.append(f"Schedule  cron {task['cron']}")
+            elif task.get("durationSeconds") is not None:
+                lines.append(f"Schedule  timer {task['durationSeconds']}s")
+            if task.get("taskId"):
+                lines.append(f"Task ID   {task['taskId']}")
+            if task.get("command"):
+                lines.append("")
+                lines.append(task["command"])
+            body = "\n".join(lines)
+        elif kind == "process":
+            body = "[OS 进程模式：无 AGY 日志文件，可按 x 停止进程]"
+
+        return {
+            "id": _text(task_id),
+            "label": _text(task.get("label") or task_id),
+            "kind": _text(kind),
+            "command": _text(task.get("command") or ""),
+            "cwd": _text(task.get("cwd") or ""),
+            "logFile": _text(log_file),
+            "pid": pid,
+            "started": _text(started),
+            "elapsed": _text(elapsed),
+            "state": _text(state),
+            "exitCode": exit_code,
+            "stoppable": stoppable,
+            "text": body,
+            "offset": offset,
+            "truncated": truncated,
+        }
 
     def stop_agent_task(self, id):
         """Send SIGTERM only after re-verifying exact UID, start time, and session ancestry."""
@@ -1416,7 +1716,7 @@ class ProjectState:
                 raise ProjectError("项目观察已关闭")
             record = self._agent_task_map.get(id)
         if not record:
-            raise ProjectError("任务已停止或不在当前会话中")
+            raise ProjectError("任务已停止或无直接可终止的本地进程")
         pid, expected_start, label = record["pid"], record["start"], record["label"]
         processes = self._detailed_processes()
         info = processes.get(pid)
@@ -1502,6 +1802,11 @@ class ProjectState:
         root = Path(self.root)
         dotgit = root / ".git"
         paths = {root, Path(self.cwd), dotgit, self.config.parent, self.config}
+        hook_state = self._agy_hook_state_path()
+        if hook_state is not None:
+            paths.update((hook_state.parent, hook_state))
+        if self._agy_transcript_path and os.path.isabs(self._agy_transcript_path):
+            paths.add(Path(self._agy_transcript_path))
         gitdir = dotgit
         try:
             if dotgit.is_file():

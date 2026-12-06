@@ -47,10 +47,6 @@ fn script<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
     records(property(property(snapshot, "project"), "scripts"))
         .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
 }
-fn agent_task<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
-    records(property(property(snapshot, "project"), "agentTasks"))
-        .find(|t| t.get("id").and_then(Value::as_str) == Some(id))
-}
 
 #[derive(Clone, Copy, Default)]
 enum Role {
@@ -141,19 +137,8 @@ struct PendingScript {
     offset: usize,
 }
 
-struct PendingTask {
-    id: String,
-    label: String,
-    pid: Option<Value>,
-    command: Option<Value>,
-    cwd: Option<Value>,
-    started: Option<Value>,
-    elapsed: Option<Value>,
-    offset: usize,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum InputKind { RunScript, Commit, ManageTask }
+enum InputKind { RunScript, Commit }
 struct Press {
     action: Action,
     identity: String,
@@ -179,7 +164,6 @@ pub struct Panel {
     input: Input,
     input_kind: Option<InputKind>,
     pending_script: Option<PendingScript>,
-    pending_task: Option<PendingTask>,
     collapsed: HashSet<String>,
     keyboard: bool,
     focus: Option<Action>,
@@ -194,7 +178,7 @@ impl Panel {
             snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
-            pending_script: None, pending_task: None, collapsed: HashSet::new(), keyboard: false, focus: None,
+            pending_script: None, collapsed: HashSet::new(), keyboard: false, focus: None,
             press: None, curation_pending: false, curation_before: None }
     }
 
@@ -291,28 +275,6 @@ impl Panel {
                 if truthy(property(current, "logFile")) {
                     rows.plain("", Role::Text, "run:gap:log");
                     rows.wrapped(&field(current, "logFile", "", 4096), self.width, Role::Muted, "run:log");
-                }
-                return rows.0;
-            }
-        }
-        if self.input_kind == Some(InputKind::ManageTask) {
-            if let Some(pending) = &self.pending_task {
-                rows.plain(&pending.label, Role::Heading, "task-view:title");
-                let live = agent_task(s, &pending.id);
-                let mut state = if live.is_some() { "running".to_owned() } else { "stopped".to_owned() };
-                if let Some(pid) = pending.pid.as_ref().filter(|v| truthy(v)) {
-                    state.push_str(&format!(" · PID {}", scalar(pid)));
-                }
-                if let Some(elapsed) = live.and_then(|t| t.get("elapsed")).or(pending.elapsed.as_ref()).and_then(Value::as_str).filter(|v| !v.is_empty()) {
-                    state.push_str(&format!(" · {}", clean(elapsed, true)));
-                }
-                rows.plain(state, if live.is_some() { Role::Accent } else { Role::Muted }, "task-view:state");
-                for (name, raw) in [("cwd", &pending.cwd), ("started", &pending.started), ("command", &pending.command)] {
-                    if let Some(value) = raw.as_ref().and_then(Value::as_str).filter(|v| !v.is_empty()) {
-                        let value = clean(value, true);
-                        rows.plain("", Role::Text, format!("task-view:gap:{name}"));
-                        rows.wrapped(&value, self.width, if name == "command" { Role::Text } else { Role::Muted }, &format!("task-view:{name}"));
-                    }
                 }
                 return rows.0;
             }
@@ -444,13 +406,6 @@ impl Panel {
                 rows.plain(format!("  {line}"), Role::Error, format!("error:{i}"));
             }
         }
-        let is_agy = s["provider"].as_str() == Some("agy");
-        if is_agy && show("tasks") {
-            rows.plain("", Role::Text, "gap:agy-tasks");
-            rows.add("AGY /tasks", Role::Accent, "draft-tasks", Some(Action::new("draft-tasks")), Some("/tasks".to_owned()));
-        }
-        rows.plain("", Role::Text, "gap:settings");
-        rows.add("Settings", Role::Muted, "open-settings", Some(Action::new("open-settings")), Some(",".to_owned()));
         let running_total = tasks.len() + script_panes.len() + agent_tasks.len();
         if show("tasks") && running_total > 0 {
             let gap = self.available.saturating_sub(rows.0.len() + running_total + 1).max(1);
@@ -466,12 +421,20 @@ impl Panel {
             }
             for task in agent_tasks {
                 let id = task["id"].as_str().unwrap();
-                let detail = task.get("elapsed").and_then(Value::as_str).filter(|e| !e.is_empty()).map(|e| clean(e, true))
+                let detail = task.get("detail").and_then(Value::as_str).filter(|d| !d.is_empty()).map(|d| clean(d, true))
+                    .or_else(|| task.get("elapsed").and_then(Value::as_str).filter(|e| !e.is_empty()).map(|e| clean(e, true)))
                     .or_else(|| truthy(property(task, "pid")).then(|| format!("pid {}", scalar(property(task, "pid")))));
-                rows.add(field(task, "label", id, 256), Role::Accent, format!("agent-task:{id}"), Some(Action::id("manage-task", id)), detail);
+                rows.add(field(task, "label", id, 256), Role::Accent, format!("agent-task:{id}"), Some(Action::id("open-agent-task", id)), detail);
             }
         }
         rows.0
+    }
+
+    fn footer_settings_slot(&self) -> Option<(&'static str, usize, usize)> {
+        if self.settings || self.input_kind.is_some() || self.height == 0 { return None; }
+        let label = if self.width >= 24 { ", Settings" } else if self.width >= 6 { "," } else { return None; };
+        let label_width = UnicodeWidthStr::width(label);
+        Some((label, self.width.saturating_sub(label_width), self.width))
     }
 
     fn layout(&mut self) {
@@ -494,8 +457,14 @@ impl Panel {
         self.offset = self.offset.min(self.rows.len().saturating_sub(self.available));
         if let Some(press) = &self.press {
             let local_y = press.y.checked_sub(self.area.y).map(usize::from);
+            let local_x = press.x.checked_sub(self.area.x).map(usize::from);
+            let footer_hit = press.identity == "footer:open-settings"
+                && local_y == Some(self.available)
+                && self.footer_settings_slot().is_some_and(|(_, start, end)| local_x.is_some_and(|x| x >= start && x < end));
             let hit = local_y.filter(|y| *y < self.available).and_then(|y| self.rows.get(self.offset + y));
-            if !hit.is_some_and(|r| r.identity == press.identity && r.action.as_ref() == Some(&press.action)) { self.press = None; }
+            if !footer_hit && !hit.is_some_and(|r| r.identity == press.identity && r.action.as_ref() == Some(&press.action)) {
+                self.press = None;
+            }
         }
     }
 
@@ -549,10 +518,22 @@ impl Panel {
         }
         let input_rows = usize::from(self.input_kind.is_some() && self.height > 0);
         if self.height > input_rows {
+            let footer_y = area.y + self.available as u16;
             let footer = self.footer();
             let footer = if self.notice_error && !footer.is_empty() { format!("! {footer}") } else { footer };
-            buffer.set_stringn(area.x, area.y + self.available as u16, fit(&footer, self.width).as_ref(), self.width,
-                if self.notice_error { Role::Error.style() } else { Role::Muted.style() });
+            if let Some((settings_label, start, end)) = self.footer_settings_slot() {
+                let left_room = start.saturating_sub(1);
+                if left_room > 0 && !footer.is_empty() {
+                    buffer.set_stringn(area.x, footer_y, fit(&footer, left_room).as_ref(), left_room,
+                        if self.notice_error { Role::Error.style() } else { Role::Muted.style() });
+                }
+                let held = self.press.as_ref().is_some_and(|p| p.identity == "footer:open-settings" && p.y == footer_y);
+                let style = if held { Role::Selected.style() } else { Role::Muted.style() };
+                buffer.set_stringn(area.x + start as u16, footer_y, settings_label, end - start, style);
+            } else {
+                buffer.set_stringn(area.x, footer_y, fit(&footer, self.width).as_ref(), self.width,
+                    if self.notice_error { Role::Error.style() } else { Role::Muted.style() });
+            }
         }
         if input_rows != 0 {
             let line = if self.input_kind == Some(InputKind::RunScript) {
@@ -571,13 +552,6 @@ impl Panel {
                     "↵ Run  t Pane  Esc".to_owned()
                 } else {
                     "↵ Run  Esc".to_owned()
-                }
-            } else if self.input_kind == Some(InputKind::ManageTask) {
-                let live = self.pending_task.as_ref().and_then(|p| agent_task(&self.snapshot, &p.id)).is_some();
-                if live {
-                    if self.width >= 22 { "x Stop task   Esc Back".to_owned() } else { "x Stop  Esc".to_owned() }
-                } else {
-                    "Esc Back".to_owned()
                 }
             } else {
                 let prompt = if self.width >= 30 { "Commit message › " } else if self.width >= 12 { "Message › " } else { "" };
@@ -600,9 +574,10 @@ impl Panel {
         };
         if !text.is_empty() { return text; }
         if self.rows.iter().any(|r| r.action.is_some()) {
-            if self.width >= 36 { "↑↓ Move  ↵ Open  , Settings  q Hide" }
-            else if self.width >= 27 { "↑↓  ↵ Open  , Settings  q" }
-            else { "↑↓ ↵ , q" }.to_owned()
+            let room = self.footer_settings_slot().map_or(self.width, |(_, start, _)| start.saturating_sub(1));
+            if room >= 23 { "↑↓ Move  ↵ Open  q Hide" }
+            else if room >= 9 { "↑↓  ↵  q" }
+            else { "" }.to_owned()
         } else { String::new() }
     }
 
@@ -630,25 +605,6 @@ impl Panel {
                     command: entry.get("command").cloned(), cwd: execution_cwd(entry).cloned(),
                     source: entry.get("source").cloned(), interactive: entry["interactive"] == true, id, offset: self.offset });
                 self.input_kind = Some(InputKind::RunScript);
-                self.offset = 0;
-                self.focus = None;
-                self.dirty = true;
-                None
-            }
-            "manage-task" => {
-                let id = action.id?;
-                let entry = agent_task(&self.snapshot, &id)?;
-                self.pending_task = Some(PendingTask {
-                    label: field(entry, "label", &id, 256),
-                    pid: entry.get("pid").cloned(),
-                    command: entry.get("command").cloned(),
-                    cwd: entry.get("cwd").cloned(),
-                    started: entry.get("started").cloned(),
-                    elapsed: entry.get("elapsed").cloned(),
-                    id,
-                    offset: self.offset,
-                });
-                self.input_kind = Some(InputKind::ManageTask);
                 self.offset = 0;
                 self.focus = None;
                 self.dirty = true;
@@ -689,26 +645,10 @@ impl Panel {
         Some(Action::id(kind, &pending.id).json())
     }
 
-    fn stop_pending_task(&mut self) -> Option<Value> {
-        let pending = self.pending_task.as_ref()?;
-        let current = agent_task(&self.snapshot, &pending.id);
-        let valid = current.is_some_and(|t| t.get("pid") == pending.pid.as_ref() && t.get("command") == pending.command.as_ref());
-        let pending = self.pending_task.take().unwrap();
-        self.input_kind = None;
-        self.focus = Some(Action::id("manage-task", &pending.id));
-        self.offset = pending.offset;
-        self.dirty = true;
-        if !valid { self.report("Task already stopped or changed", true); return None; }
-        Some(Action::id("stop-task", &pending.id).json())
-    }
-
     fn submit(&mut self) -> Option<Value> {
         if self.input_kind == Some(InputKind::RunScript) {
             let interactive = self.pending_script.as_ref().is_some_and(|p| p.interactive);
             return self.submit_script(interactive);
-        }
-        if self.input_kind == Some(InputKind::ManageTask) {
-            return None;
         }
         let value = self.input.value().trim();
         if value.is_empty() { self.report("Enter a commit message", true); return None; }
@@ -742,10 +682,6 @@ impl Panel {
             self.offset = pending.offset;
             self.focus = Some(Action::id("run-script", &pending.id));
         }
-        if let Some(pending) = self.pending_task.take() {
-            self.offset = pending.offset;
-            self.focus = Some(Action::id("manage-task", &pending.id));
-        }
         self.dirty = true;
     }
 
@@ -766,12 +702,11 @@ impl Panel {
                 KeyCode::Enter => return self.submit(),
                 KeyCode::Char('t') if kind == InputKind::RunScript && !ctrl && !foreign => return self.submit_script(true),
                 KeyCode::Char('b') if kind == InputKind::RunScript && !ctrl && !foreign => return self.submit_script(false),
-                KeyCode::Char('x') if kind == InputKind::ManageTask && !ctrl && !foreign => return self.stop_pending_task(),
-                KeyCode::Up if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_sub(1),
-                KeyCode::Down if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_add(1),
-                KeyCode::PageUp if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_sub(self.available.max(1)),
-                KeyCode::PageDown if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => self.offset = self.offset.saturating_add(self.available.max(1)),
-                _ if matches!(kind, InputKind::RunScript | InputKind::ManageTask) => {},
+                KeyCode::Up if kind == InputKind::RunScript => self.offset = self.offset.saturating_sub(1),
+                KeyCode::Down if kind == InputKind::RunScript => self.offset = self.offset.saturating_add(1),
+                KeyCode::PageUp if kind == InputKind::RunScript => self.offset = self.offset.saturating_sub(self.available.max(1)),
+                KeyCode::PageDown if kind == InputKind::RunScript => self.offset = self.offset.saturating_add(self.available.max(1)),
+                _ if kind == InputKind::RunScript => {},
                 KeyCode::Char('u') if ctrl => self.input.clear(),
                 KeyCode::Backspace => self.input.backspace(),
                 KeyCode::Delete => self.input.delete(),
@@ -848,22 +783,41 @@ impl Panel {
                 if self.input_kind.is_some() { self.press = None; return None; }
                 let x = event.column.checked_sub(self.area.x).map(usize::from);
                 let y = event.row.checked_sub(self.area.y).map(usize::from);
+                let footer_settings = match (x, y) {
+                    (Some(x), Some(y)) if y == self.available => self.footer_settings_slot()
+                        .is_some_and(|(_, start, end)| x >= start && x < end),
+                    _ => false,
+                };
                 let item = match (x, y) {
                     (Some(x), Some(y)) if x < self.width && y < self.available => self.rows.get(self.offset + y),
                     _ => None,
                 };
                 match event.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
-                        self.press = item.and_then(|r| r.action.clone().map(|action| Press { action,
-                            identity: r.identity.clone(), x: event.column, y: event.row }));
+                        self.press = if footer_settings {
+                            Some(Press { action: Action::new("open-settings"), identity: "footer:open-settings".to_owned(),
+                                x: event.column, y: event.row })
+                        } else {
+                            item.and_then(|r| r.action.clone().map(|action| Press { action,
+                                identity: r.identity.clone(), x: event.column, y: event.row }))
+                        };
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         let press = self.press.take();
-                        if let (Some(press), Some(item)) = (press, item) {
-                            if press.x == event.column && press.y == event.row && press.identity == item.identity && item.action.as_ref() == Some(&press.action) {
-                                let action = press.action;
-                                self.focus = Some(action.clone());
-                                return self.activate(action);
+                        if let Some(press) = press {
+                            if press.x == event.column && press.y == event.row {
+                                if footer_settings && press.identity == "footer:open-settings" {
+                                    self.notice.clear();
+                                    self.notice_error = false;
+                                    return Some(Action::new("open-settings").json());
+                                }
+                                if let Some(item) = item {
+                                    if press.identity == item.identity && item.action.as_ref() == Some(&press.action) {
+                                        let action = press.action;
+                                        self.focus = Some(action.clone());
+                                        return self.activate(action);
+                                    }
+                                }
                             }
                         }
                     }

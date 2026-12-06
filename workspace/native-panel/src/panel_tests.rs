@@ -63,6 +63,11 @@ impl Fixture {
         self.event(Event::Mouse(MouseEvent { row, column: 3, kind, modifiers: KeyModifiers::NONE }))
     }
 
+    fn click_at(&mut self, row: u16, col: u16) -> Option<Value> {
+        assert_eq!(self.event(Event::Mouse(MouseEvent { row, column: col, kind: MouseEventKind::Down(MouseButton::Left), modifiers: KeyModifiers::NONE })), None);
+        self.event(Event::Mouse(MouseEvent { row, column: col, kind: MouseEventKind::Up(MouseButton::Left), modifiers: KeyModifiers::NONE }))
+    }
+
     fn click(&mut self, label: &str) -> Option<Value> {
         let row = self.row(label);
         assert_eq!(self.mouse(row, MouseEventKind::Down(MouseButton::Left)), None);
@@ -253,16 +258,29 @@ fn scripts_add_action_is_available_without_native_curation() {
 }
 
 #[test]
-fn settings_entry_and_comma_shortcut_open_settings() {
+fn settings_shortcut_lives_in_footer_only_and_opens_settings() {
     let mut f = Fixture::new(40, 26);
-    assert!(f.screen().contains("Settings"));
-    assert!(f.screen().contains(", Settings"));
-    assert_eq!(f.click("Settings"), Some(json!({"type":"open-settings"})));
+    let lines = f.lines();
+    let body = &lines[..lines.len() - 1];
+    assert!(!body.iter().any(|line| line.contains("Settings")));
+    let footer = lines.last().unwrap();
+    assert!(footer.contains(", Settings"));
+    let col = footer.find(", Settings").unwrap() as u16;
+    assert_eq!(f.click_at(25, col + 2), Some(json!({"type":"open-settings"})));
+    assert_eq!(f.click_at(25, 1), None);
     assert_eq!(f.key(KeyCode::Char(',')), Some(json!({"type":"open-settings"})));
-    // Settings stays reachable even when all optional entries are hidden.
     f.snapshot["project"]["entries"] = json!([]);
     f.refresh();
-    assert_eq!(f.click("Settings"), Some(json!({"type":"open-settings"})));
+    let lines = f.lines();
+    let footer = lines.last().unwrap();
+    let col = footer.find(", Settings").unwrap() as u16;
+    assert_eq!(f.click_at(25, col), Some(json!({"type":"open-settings"})));
+    let mut narrow = Fixture::new(20, 14);
+    let narrow_footer = narrow.lines().last().unwrap().clone();
+    assert!(!narrow_footer.contains(", Settings"));
+    let byte_idx = narrow_footer.rfind(',').unwrap();
+    let comma_col = narrow_footer[..byte_idx].chars().count() as u16;
+    assert_eq!(narrow.click_at(13, comma_col), Some(json!({"type":"open-settings"})));
 }
 
 #[test]
@@ -298,25 +316,21 @@ fn companions_views_and_interactive_script_panes_dispatch_exact_actions() {
 }
 
 #[test]
-fn agy_tasks_shortcut_and_process_task_management_require_confirmation() {
+fn agy_tasks_appear_under_running_and_open_preview_without_draft_button() {
     let mut f = Fixture::new(40, 30);
     f.snapshot["provider"] = json!("agy");
     f.snapshot["project"]["agentTasks"] = json!([
-        {"id": "proc-123", "label": "bun jobright-dev", "command": "bun src/index.ts", "cwd": "/project",
-         "pid": 4242, "started": "Fri Dec 5 01:00:00 2026", "elapsed": "05:12", "state": "running", "kind": "process", "stoppable": true}
+        {"id": "agy-123", "label": "Run backend tests", "command": "cargo test", "cwd": "/project",
+         "pid": 4242, "started": "Fri Dec 5 01:00:00 2026", "elapsed": "05:12", "detail": "05:12",
+         "state": "running", "kind": "command", "stoppable": true},
+        {"id": "agy-sub", "label": "Codebase Researcher", "command": "Audit hooks", "cwd": "/project",
+         "detail": "agent", "state": "running", "kind": "subagent", "stoppable": false}
     ]);
     f.refresh();
-    assert_eq!(f.click("AGY /tasks"), Some(json!({"type":"draft-tasks"})));
-    assert_eq!(f.click("bun jobright-dev"), None);
-    assert!(f.screen().contains("PID 4242"));
-    assert!(f.screen().contains("x Stop"));
-    // Enter alone does not stop the process; explicit 'x' does.
-    assert_eq!(f.key(KeyCode::Enter), None);
-    assert_eq!(f.key(KeyCode::Char('x')), Some(json!({"type":"stop-task","id":"proc-123"})));
-    // If process PID changed while viewing, stop is refused.
-    assert_eq!(f.click("bun jobright-dev"), None);
-    f.snapshot["project"]["agentTasks"][0]["pid"] = json!(9999);
-    f.refresh();
-    assert_eq!(f.key(KeyCode::Char('x')), None);
-    assert!(f.screen().contains("already stopped or changed"));
+    assert!(!f.screen().contains("AGY /tasks"));
+    assert!(f.screen().contains("Running · 2"));
+    assert!(f.screen().contains("05:12"));
+    assert!(f.screen().contains("agent"));
+    assert_eq!(f.click("Run backend tests"), Some(json!({"type":"open-agent-task","id":"agy-123"})));
+    assert_eq!(f.click("Codebase Researcher"), Some(json!({"type":"open-agent-task","id":"agy-sub"})));
 }

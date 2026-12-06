@@ -309,3 +309,30 @@ fn tiny_views_have_no_body_and_page_navigation_still_advances_at_least_one_row()
         }
     }
 }
+
+#[test]
+fn agy_task_without_pid_renders_details_and_stoppable_task_confirms_before_stopping() {
+    let mut fixture = Fixture::new(72, 12);
+    fixture.receive(json!({"task": {
+        "id": "agy-sub", "label": "Codebase Researcher", "kind": "subagent", "state": "running",
+        "command": "Inspect hooks", "cwd": "/project", "elapsed": "00:42", "stoppable": false,
+        "text": "→ read_file (hooks.md)"
+    }}));
+    assert!(fixture.screen().contains("Codebase Researcher · subagent · Running"));
+    assert!(fixture.screen().contains("→ read_file (hooks.md)"));
+    assert!(!fixture.screen().contains("x Stop"));
+    assert_eq!(fixture.key(KeyCode::Char('x')), None);
+
+    fixture.receive(json!({"task": {
+        "id": "agy-cmd", "label": "Dev Server", "kind": "command", "pid": 4242, "state": "running",
+        "command": "bun run dev", "cwd": "/project", "logFile": "/tmp/task-1.log", "stoppable": true,
+        "text": "listening"
+    }}));
+    assert!(fixture.screen().contains("x Stop"));
+    assert_eq!(fixture.key(KeyCode::Char('x')), None);
+    assert!(fixture.screen().contains("Press x again to stop task"));
+    assert_eq!(fixture.key(KeyCode::Esc), None);
+    assert!(fixture.screen().contains("x Stop"));
+    assert_eq!(fixture.key(KeyCode::Char('x')), None);
+    assert_eq!(fixture.key(KeyCode::Char('x')), Some(json!({"type": "stop-task", "id": "agy-cmd"})));
+}

@@ -644,7 +644,7 @@ function Controller:select(state, key)
   self:publish(state)
 end
 
-function Controller:open_task(state, id)
+function Controller:open_task(state, id, request_type)
   if type(id) ~= "string" then error("Invalid task ID", 0) end
   if not state.panel or state.hidden then error("The workspace panel is closed", 0) end
   local view, window = self:valid_anchor(state)
@@ -654,7 +654,11 @@ function Controller:open_task(state, id)
   self:close_preview(state, false)
   state.task_seq = (state.task_seq or 0) + 1
   state.task_token = state.task_seq
-  self:emit(state, "project", { request = { type = "open-task", id = id, taskToken = state.task_token } })
+  self:emit(state, "project", { request = { type = request_type or "open-task", id = id, taskToken = state.task_token } })
+end
+
+function Controller:open_agent_task(state, id)
+  self:open_task(state, id, "open-agent-task")
 end
 
 -- OpenCode folds pastes longer than 150 characters into an opaque placeholder.
@@ -697,13 +701,6 @@ end
 
 function Controller:draft_scripts(state)
   self:draft_input(state, SCRIPT_REQUEST, "Review in agent, then press Enter")
-end
-
-function Controller:draft_tasks(state)
-  if (state.source.provider or "omp") ~= "agy" then
-    error("/tasks shortcut is only available for AGY sessions", 0)
-  end
-  self:draft_input(state, "/tasks", "Review /tasks in agent, then press Enter")
 end
 
 function Controller:preview(state, event)
@@ -825,6 +822,11 @@ function Controller:request(event)
       self:close_detail(state); self:publish(state)
     elseif view == "preview" and kind == "close-preview" then
       self:close_preview(state, true); self:publish(state)
+    elseif view == "preview" and kind == "stop-task" then
+      if state.hidden or not state.panel or state.preview_kind ~= "task" then
+        error("No task preview is open", 0)
+      end
+      self:emit(state, "project", { request = request })
     elseif view ~= "panel" then error("This view is read-only", 0)
     elseif kind == "show" then self:show(state, request.keepWindow == true)
     elseif kind == "hide" then self:hide(state)
@@ -844,11 +846,11 @@ function Controller:request(event)
       self:publish(state)
     elseif kind == "select" then self:select(state, request.key)
     elseif kind == "open-task" then self:open_task(state, request.id)
+    elseif kind == "open-agent-task" then self:open_agent_task(state, request.id)
     elseif kind == "open-settings" then self:open_settings(state)
     elseif kind == "focus-companion" then self:focus_companion(state, request.id)
     elseif kind == "focus-script-pane" then self:focus_script_pane(state, request.id)
     elseif kind == "draft-scripts" then self:draft_scripts(state)
-    elseif kind == "draft-tasks" then self:draft_tasks(state)
     elseif kind == "curate-scripts" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
       if (state.source.provider or "omp") ~= "omp" or not state.source.capabilities or not state.source.capabilities.scriptCuration then
