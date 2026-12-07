@@ -35,6 +35,10 @@ SOURCE_REFRESH_INTERVAL = 4
 LEGACY_SOURCE_PARENT = Path("/private/tmp")
 ADOPTED_ROOTS_NAME = "adopted-roots.json"
 PENDING_NATIVE_NAME = "pending-native.json"
+MANAGED_PANES_NAME = "managed-panes.json"
+MANAGED_STRING_FIELDS = ("panel", "detail", "preview", "previewLayer", "settingsPane", "settingsLayer",
+                         "terminal", "windowLabel")
+MANAGED_LIMIT = 256
 AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
 EDITORS = ("auto", *(spec[0] for spec in ProjectState.EDITOR_SPECS))
@@ -285,6 +289,56 @@ def _write_state_manifest(state, name, prefix, payload):
     finally:
         if os.path.lexists(temporary):
             os.unlink(temporary)
+
+
+def sanitize_managed_entries(entries):
+    if not isinstance(entries, list):
+        raise ValueError("managed entries must be a list")
+    cleaned = {}
+    for item in entries:
+        if not isinstance(item, dict):
+            continue
+        session, anchor = item.get("session"), item.get("anchor")
+        if (not isinstance(session, str) or not session or len(session) > 1024
+                or not isinstance(anchor, str) or not anchor or len(anchor) > 1024):
+            continue
+        record = {"session": session, "anchor": anchor}
+        pid = item.get("pid")
+        if type(pid) is int and pid > 0:
+            record["pid"] = pid
+        has_state = False
+        for field in MANAGED_STRING_FIELDS:
+            value = item.get(field)
+            if isinstance(value, str) and value and len(value) <= 1024:
+                record[field] = value
+                has_state = True
+        width = item.get("widthOverride")
+        if type(width) is int and 15 <= width <= 35:
+            record["widthOverride"] = width
+            has_state = True
+        if item.get("customLabel") is True:
+            record["customLabel"] = True
+            has_state = True
+        if has_state:
+            cleaned[(session, anchor)] = record
+    ordered = [cleaned[key] for key in sorted(cleaned)]
+    return ordered[:MANAGED_LIMIT]
+
+
+def read_managed_panes(state):
+    try:
+        value = read_json(state / MANAGED_PANES_NAME)
+    except FileNotFoundError:
+        return []
+    if value.get("v") != 1 or not isinstance(value.get("entries"), list):
+        raise ValueError("invalid managed panes state")
+    return sanitize_managed_entries(value["entries"])
+
+
+def write_managed_panes(state, entries):
+    cleaned = sanitize_managed_entries(entries)
+    _write_state_manifest(state, MANAGED_PANES_NAME, ".managed-", {"v": 1, "entries": cleaned})
+    return cleaned
 
 
 def register_pending_native(module, state_dir, scan_dir, session, anchor, pid):
@@ -947,8 +1001,11 @@ class Watcher:
         if kind == "stop":
             self.stopping = self.explicit_stop = True
             return
-        if self.shutdown_at is not None and kind not in ("publish", "forget"):
+        if self.shutdown_at is not None and kind not in ("publish", "forget", "managed"):
             raise ValueError("watcher is shutting down")
+        if kind == "managed":
+            write_managed_panes(self.state, command.get("entries"))
+            return
         if kind == "publish" and command.get("name") in ("root.json", PREFERENCES_NAME):
             raise ValueError("this snapshot is not owned by the controller")
         entry = self.root_entry(command.get("root"), active=kind not in ("publish", "forget", "suspend"))
@@ -1188,7 +1245,11 @@ class Watcher:
             if self.events.queue is not None:
                 self.sync_events()
                 self.selector.register(self.events, selectors.EVENT_READ, ("files", None))
-            self.emit({"type": "ready", "pid": os.getpid()})
+            try:
+                managed = read_managed_panes(self.state)
+            except (OSError, ValueError, UnicodeError, RecursionError):
+                managed = []
+            self.emit({"type": "ready", "pid": os.getpid(), "managed": managed})
             next_scan = 0
             while not self.stopping:
                 now = time.monotonic()

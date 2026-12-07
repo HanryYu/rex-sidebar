@@ -3,8 +3,63 @@ local Controller = {}
 Controller.__index = Controller
 local terminal = "com.superlogical.terminal"
 local terminal_ratio = 5 / 6
+local restore_sweep_delay = 6
+local idle_shells = {
+  sh = true, zsh = true, bash = true, fish = true, dash = true,
+  ksh = true, tcsh = true, csh = true, nu = true, elvish = true, pwsh = true,
+}
+local floating_observer_labels = {
+  Changes = true,
+  Task = true,
+  ["Sidebar Settings"] = true,
+}
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
 local ui = dofile(dir .. "ui.lua")
+
+local function managed_key(session, anchor)
+  return tostring(session) .. "\0" .. tostring(anchor)
+end
+
+local function is_not_found_error(err)
+  if type(err) ~= "string" then return false end
+  local lower = err:lower()
+  return lower:find("not_found", 1, true) ~= nil
+    or lower:find("not found", 1, true) ~= nil
+    or lower:find("session_not_found", 1, true) ~= nil
+end
+
+local function proc_name(item)
+  if type(item) ~= "table" then return nil end
+  local raw = type(item.name) == "string" and item.name ~= "" and item.name
+    or (type(item.path) == "string" and item.path:match("([^/]+)$"))
+  if type(raw) ~= "string" or raw == "" then return nil end
+  return raw:gsub("^%-+", ""):lower()
+end
+
+local function is_idle_shell_process(process)
+  if type(process) ~= "table" then return false end
+  if process.last_exit ~= nil then return true end
+  if process.foreground == nil then return true end
+  local fg = proc_name(process.foreground)
+  if not fg or not idle_shells[fg] then return false end
+  for _, item in ipairs(process.ancestors or {}) do
+    local ancestor = proc_name(item)
+    if ancestor and ancestor ~= "login" then return false end
+  end
+  return true
+end
+
+local function has_managed_fields(entry)
+  if type(entry) ~= "table" then return false end
+  return entry.panel ~= nil or entry.detail ~= nil or entry.preview ~= nil
+    or entry.settingsPane ~= nil or entry.terminal ~= nil
+    or entry.widthOverride ~= nil or entry.customLabel == true
+end
+
+local function has_managed_observers(entry)
+  if type(entry) ~= "table" then return false end
+  return entry.panel ~= nil or entry.detail ~= nil or entry.preview ~= nil or entry.settingsPane ~= nil
+end
 
 local function blocks(node, out)
   out = out or {}
@@ -45,7 +100,109 @@ function Controller.new(api, send, module, worker_pid, options)
   return setmetatable({ api = api, send = send, module = module, worker_pid = worker_pid,
     python = options.python or "/usr/bin/python3",
     state_dir = options.state_dir or os.getenv("REX_WORKSPACE_STATE_DIR") or (module:match("^(.*)/[^/]+$") .. "/state"),
-    roots = {}, stopping = false, rex_binary = options.rex or os.getenv("REX_WORKSPACE_REX") or "rex" }, Controller)
+    roots = {}, managed = {}, managed_encoded = nil, sweep_pending = false, sweep_after = nil,
+    stopping = false, rex_binary = options.rex or os.getenv("REX_WORKSPACE_REX") or "rex" }, Controller)
+end
+
+function Controller:managed_list()
+  local list = {}
+  for key, entry in pairs(self.managed) do
+    if has_managed_fields(entry) then
+      list[#list + 1] = entry
+    else
+      self.managed[key] = nil
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.session ~= b.session then return tostring(a.session) < tostring(b.session) end
+    return tostring(a.anchor) < tostring(b.anchor)
+  end)
+  return list
+end
+
+function Controller:load_managed(entries, wall_now)
+  self.managed = {}
+  local has_observers = false
+  if type(entries) == "table" then
+    for _, item in ipairs(entries) do
+      if type(item) == "table" and type(item.session) == "string" and item.session ~= ""
+          and type(item.anchor) == "string" and item.anchor ~= "" then
+        local record = {
+          session = item.session,
+          anchor = item.anchor,
+          pid = type(item.pid) == "number" and item.pid > 0 and item.pid or nil,
+          panel = type(item.panel) == "string" and item.panel ~= "" and item.panel or nil,
+          detail = type(item.detail) == "string" and item.detail ~= "" and item.detail or nil,
+          preview = type(item.preview) == "string" and item.preview ~= "" and item.preview or nil,
+          previewLayer = type(item.previewLayer) == "string" and item.previewLayer ~= "" and item.previewLayer or nil,
+          settingsPane = type(item.settingsPane) == "string" and item.settingsPane ~= "" and item.settingsPane or nil,
+          settingsLayer = type(item.settingsLayer) == "string" and item.settingsLayer ~= "" and item.settingsLayer or nil,
+          terminal = type(item.terminal) == "string" and item.terminal ~= "" and item.terminal or nil,
+          widthOverride = type(item.widthOverride) == "number" and item.widthOverride % 1 == 0
+            and item.widthOverride >= 15 and item.widthOverride <= 35 and item.widthOverride or nil,
+          windowLabel = type(item.windowLabel) == "string" and item.windowLabel ~= "" and item.windowLabel or nil,
+          customLabel = item.customLabel == true and true or nil,
+        }
+        if has_managed_fields(record) then
+          self.managed[managed_key(record.session, record.anchor)] = record
+          if has_managed_observers(record) then has_observers = true end
+        end
+      end
+    end
+  end
+  self.managed_encoded = self.api.json.encode(self:managed_list())
+  if has_observers then
+    self.sweep_pending = true
+    self.sweep_after = (wall_now or os.time()) + restore_sweep_delay
+  else
+    self.sweep_pending = false
+    self.sweep_after = nil
+  end
+end
+
+function Controller:flush_managed()
+  local list = self:managed_list()
+  local encoded = self.api.json.encode(list)
+  if encoded == self.managed_encoded then return end
+  self.managed_encoded = encoded
+  self.send({ type = "managed", entries = list })
+end
+
+function Controller:sync_managed(state)
+  local key = managed_key(state.source.session, state.source.anchor)
+  local unclosed = state.unclosed or {}
+  local record = {
+    session = state.source.session,
+    anchor = state.source.anchor,
+    pid = state.source.pid,
+    panel = state.panel or unclosed.panel,
+    detail = state.detail or unclosed.detail,
+    preview = state.preview or unclosed.preview,
+    previewLayer = state.preview_layer or unclosed.preview_layer,
+    settingsPane = state.settings_pane or unclosed.settings_pane,
+    settingsLayer = state.settings_layer or unclosed.settings_layer,
+    terminal = state.project_terminal,
+    widthOverride = state.width_override,
+    windowLabel = state.window_label,
+    customLabel = state.custom_label == true and true or nil,
+  }
+  if has_managed_fields(record) then
+    self.managed[key] = record
+  else
+    self.managed[key] = nil
+  end
+  self:flush_managed()
+end
+
+function Controller:session_destroyed(session)
+  local changed = false
+  for key, entry in pairs(self.managed) do
+    if entry.session == session then
+      self.managed[key] = nil
+      changed = true
+    end
+  end
+  if changed then self:flush_managed() end
 end
 
 function Controller:call(method, args)
@@ -285,7 +442,9 @@ function Controller:open_settings(state)
     },
   })
   state.settings_pane, state.settings_layer = created.block_ids[1], created.layer_id
+  if state.unclosed then state.unclosed.settings_pane, state.unclosed.settings_layer = nil, nil end
   self:disown(state, state.settings_pane)
+  self:sync_managed(state)
 end
 
 function Controller:open_script_terminal(state, spec)
@@ -377,6 +536,7 @@ function Controller:publish(state)
     scriptPanes = script_pane_list(state),
     project = state.project or {}, agents = source.agents or {}, selected = state.selected,
     notice = state.notice, noticeError = state.notice_error, closed = state.hidden or self.stopping })
+  self:sync_managed(state)
 end
 
 function Controller:notice(state, text, is_error)
@@ -424,17 +584,40 @@ function Controller:disown(state, id)
   if err then self:log(err) end
 end
 
-function Controller:close_block(state, id)
-  if not id then return end
-  local _, err = self.api.call("block.close", {
-    session_id = state.source.session, block_id = id })
+function Controller:close_block_in_session(session, id)
+  if not id then return true end
+  local value, err = self.api.call("block.close", {
+    session_id = session, block_id = id })
+  if value then return true end
+  if is_not_found_error(err) then return true end
   if err then self:log(err) end
+  return false
+end
+
+function Controller:close_layer_in_session(session, layer_id, block_id)
+  if layer_id then
+    local value, err = self.api.call("session.close_layer", {
+      session_id = session, layer_id = layer_id })
+    if value or is_not_found_error(err) then return true end
+    if err then self:log(err) end
+    return false
+  end
+  return self:close_block_in_session(session, block_id)
+end
+
+function Controller:close_block(state, id)
+  return self:close_block_in_session(state.source.session, id)
 end
 
 function Controller:close_detail(state)
   local id = state.detail
   state.detail, state.selected = nil, nil
-  self:close_block(state, id)
+  state.unclosed = state.unclosed or {}
+  if id and not self:close_block(state, id) then
+    state.unclosed.detail = id
+  else
+    state.unclosed.detail = nil
+  end
 end
 
 function Controller:stop_task(state)
@@ -452,12 +635,13 @@ function Controller:close_preview(state, restore_focus)
     local ok, view = pcall(self.view, self, state)
     active = ok and view.active_window_id == state.window
   end
-  if layer then
-    local _, err = self.api.call("session.close_layer", {
-      session_id = state.source.session, layer_id = layer })
-    if err then self:log(err) end
-  else
-    self:close_block(state, id)
+  state.unclosed = state.unclosed or {}
+  if id or layer then
+    if not self:close_layer_in_session(state.source.session, layer, id) then
+      state.unclosed.preview, state.unclosed.preview_layer = id, layer
+    else
+      state.unclosed.preview, state.unclosed.preview_layer = nil, nil
+    end
   end
   if active and state.panel then
     self.api.call("session.focus_block", { session_id = state.source.session, block_id = state.panel })
@@ -474,8 +658,245 @@ function Controller:hide(state)
   end
   local id = state.panel
   state.panel, state.window = nil, nil
-  self:close_block(state, id)
+  state.unclosed = state.unclosed or {}
+  if id and not self:close_block(state, id) then
+    state.unclosed.panel = id
+  else
+    state.unclosed.panel = nil
+  end
   self:publish(state)
+end
+
+function Controller:live_blocks()
+  local live = {}
+  for _, state in pairs(self.roots) do
+    if state.source and state.source.anchor then live[state.source.anchor] = true end
+    if state.panel then live[state.panel] = true end
+    if state.detail then live[state.detail] = true end
+    if state.preview then live[state.preview] = true end
+    if state.project_terminal then live[state.project_terminal] = true end
+    if state.settings_pane then live[state.settings_pane] = true end
+    if state.script_panes then
+      for _, pane in pairs(state.script_panes) do
+        if pane.blockId then live[pane.blockId] = true end
+      end
+    end
+  end
+  return live
+end
+
+function Controller:tracked_other_anchor_blocks(session, anchor)
+  local reserved = {}
+  for _, entry in pairs(self.managed) do
+    if entry.session == session and entry.anchor ~= anchor then
+      for _, field in ipairs({ "anchor", "panel", "detail", "preview", "settingsPane", "terminal" }) do
+        if entry[field] then reserved[entry[field]] = true end
+      end
+    end
+  end
+  return reserved
+end
+
+function Controller:is_reclaimable_observer(session, block_id, opts)
+  opts = opts or {}
+  local ok, process = pcall(self.api.block.call, terminal, "process", {
+    session_id = session, block_id = block_id })
+  if not ok or type(process) ~= "table" then return false end
+  if is_idle_shell_process(process) then return true end
+  if opts.tracked and opts.allow_stale_login then
+    if proc_name(process.foreground) == "login" and #(process.ancestors or {}) == 0 then
+      return true
+    end
+  end
+  return false
+end
+
+function Controller:collect_stale_observers(state, view, window)
+  local session, anchor = state.source.session, state.source.anchor
+  local live = self:live_blocks()
+  local reserved = self:tracked_other_anchor_blocks(session, anchor)
+  local stale_panels, stale_extras, seen = {}, {}, {}
+
+  local function add_panel(id)
+    if id and not seen[id] then
+      seen[id] = true
+      stale_panels[#stale_panels + 1] = id
+    end
+  end
+
+  local function add_extra(id, layer_id)
+    if (id or layer_id) and not (id and seen[id]) then
+      if id then seen[id] = true end
+      stale_extras[#stale_extras + 1] = { id = id, layer_id = layer_id }
+    end
+  end
+
+  local entry = self.managed[managed_key(session, anchor)]
+  if entry then
+    if state.width_override == nil and type(entry.widthOverride) == "number"
+        and entry.widthOverride % 1 == 0 and entry.widthOverride >= 15 and entry.widthOverride <= 35 then
+      state.width_override = entry.widthOverride
+      state.width = state.width_override
+    end
+    if state.project_terminal == nil and entry.terminal and entry.terminal ~= anchor
+        and window_of(view, entry.terminal) == window then
+      state.project_terminal = entry.terminal
+    end
+    if (state.source.provider or "omp") == "omp" and not state.window_label and entry.customLabel == true then
+      state.custom_label = true
+      state.window_label = entry.windowLabel
+    end
+    local allow_stale_login = entry.pid ~= nil and entry.pid ~= state.source.pid
+    if entry.panel and not live[entry.panel] and window_of(view, entry.panel) == window then
+      if self:is_reclaimable_observer(session, entry.panel, { tracked = true, allow_stale_login = allow_stale_login }) then
+        add_panel(entry.panel)
+      end
+    end
+    if entry.detail and not live[entry.detail] and window_of(view, entry.detail) == window then
+      if self:is_reclaimable_observer(session, entry.detail, { tracked = true, allow_stale_login = allow_stale_login }) then
+        add_extra(entry.detail, nil)
+      end
+    end
+    if entry.preview and not live[entry.preview] and window_of(view, entry.preview) == window then
+      if self:is_reclaimable_observer(session, entry.preview, { tracked = true, allow_stale_login = allow_stale_login }) then
+        add_extra(entry.preview, entry.previewLayer)
+      end
+    end
+    if entry.settingsPane and not live[entry.settingsPane] and window_of(view, entry.settingsPane) == window then
+      if self:is_reclaimable_observer(session, entry.settingsPane, { tracked = true, allow_stale_login = allow_stale_login }) then
+        add_extra(entry.settingsPane, entry.settingsLayer)
+      end
+    end
+  end
+
+  local labels, anchor_layer = {}, nil
+  for _, layer in ipairs(window.layers or {}) do
+    for _, meta in ipairs(layer.blocks or {}) do
+      if meta.block_id then labels[meta.block_id] = meta.label end
+    end
+    for _, id in ipairs(blocks(layer.layout)) do
+      if id == anchor then anchor_layer = layer end
+    end
+  end
+
+  if anchor_layer then
+    for _, id in ipairs(blocks(anchor_layer.layout)) do
+      if id ~= anchor and ui.is_right_of(anchor_layer.layout, anchor, id) then
+        if not seen[id] then
+          local label = labels[id]
+          if label == "Workspace" then
+            if not live[id] and not reserved[id]
+                and self:is_reclaimable_observer(session, id, { tracked = false }) then
+              add_panel(id)
+            else
+              break
+            end
+          elseif label == "Subagent" then
+            if not live[id] and not reserved[id]
+                and self:is_reclaimable_observer(session, id, { tracked = false }) then
+              add_extra(id, nil)
+            else
+              break
+            end
+          else
+            local ok_proc, proc = pcall(self.api.block.call, terminal, "process", {
+              session_id = session, block_id = id })
+            local kind = companion_kind(label, ok_proc and proc or nil)
+            if not kind then break end
+          end
+        end
+      end
+    end
+  end
+
+  for _, layer in ipairs(window.layers or {}) do
+    if layer ~= anchor_layer then
+      local layer_blocks = blocks(layer.layout)
+      if #layer_blocks == 1 then
+        local id = layer_blocks[1]
+        local label = labels[id]
+        if floating_observer_labels[label] and not seen[id] and not live[id] and not reserved[id]
+            and self:is_reclaimable_observer(session, id, { tracked = false }) then
+          add_extra(id, layer.layer_id)
+        end
+      end
+    end
+  end
+
+  return stale_panels, stale_extras
+end
+
+function Controller:sweep_orphaned_managed()
+  local active_anchors = {}
+  for _, state in pairs(self.roots) do
+    active_anchors[managed_key(state.source.session, state.source.anchor)] = true
+  end
+  local live = self:live_blocks()
+  local views, missing_sessions = {}, {}
+  local changed = false
+
+  for key, entry in pairs(self.managed) do
+    if not active_anchors[key] and has_managed_observers(entry) then
+      local session = entry.session
+      if not missing_sessions[session] and views[session] == nil then
+        local ok, result = pcall(self.call, self, "session.view", { session_id = session })
+        if ok then
+          views[session] = result.view or result
+        elseif is_not_found_error(result) then
+          missing_sessions[session] = true
+        else
+          views[session] = false
+        end
+      end
+      if missing_sessions[session] then
+        self.managed[key] = nil
+        changed = true
+      elseif type(views[session]) == "table" then
+        local view = views[session]
+        local anchor_window = window_of(view, entry.anchor)
+        local function sweep_field(block_field, layer_field)
+          local id = entry[block_field]
+          if not id then return false end
+          if live[id] then return false end
+          if not window_of(view, id) then
+            entry[block_field] = nil
+            if layer_field then entry[layer_field] = nil end
+            return true
+          end
+          if self:is_reclaimable_observer(session, id, { tracked = true }) then
+            if self:close_layer_in_session(session, layer_field and entry[layer_field] or nil, id) then
+              entry[block_field] = nil
+              if layer_field then entry[layer_field] = nil end
+              return true
+            end
+            return false
+          else
+            -- User repurposed this pane; release ownership without closing it.
+            entry[block_field] = nil
+            if layer_field then entry[layer_field] = nil end
+            return true
+          end
+        end
+        if sweep_field("preview", "previewLayer") then changed = true end
+        if sweep_field("settingsPane", "settingsLayer") then changed = true end
+        if sweep_field("detail", nil) then changed = true end
+        if sweep_field("panel", nil) then changed = true end
+        if entry.terminal and not window_of(view, entry.terminal) then
+          entry.terminal = nil
+          changed = true
+        end
+        if not anchor_window and not has_managed_observers(entry) then
+          self.managed[key] = nil
+          changed = true
+        elseif not has_managed_fields(entry) then
+          self.managed[key] = nil
+          changed = true
+        end
+      end
+    end
+  end
+
+  if changed then self:flush_managed() end
 end
 
 function Controller:observe(state, refresh)
@@ -505,6 +926,24 @@ function Controller:adopt(state, saved)
     return true
   end
   if saved.panel and window_of(view, saved.panel) == owner then
+    if self:is_reclaimable_observer(state.source.session, saved.panel, { tracked = true }) then
+      -- Rex restored the old panel as an idle shell; let show() replace it cleanly.
+      local key = managed_key(state.source.session, state.source.anchor)
+      self.managed[key] = {
+        session = state.source.session, anchor = state.source.anchor, pid = state.source.pid,
+        panel = saved.panel,
+        detail = saved.detail and window_of(view, saved.detail) == owner and saved.detail or nil,
+        preview = saved.preview and window_of(view, saved.preview) == owner and saved.preview or nil,
+        previewLayer = saved.previewLayer,
+        terminal = state.project_terminal,
+        widthOverride = state.width_override,
+        windowLabel = state.window_label,
+        customLabel = state.custom_label == true and true or nil,
+      }
+      state.hidden = false
+      state.request_seq = -1
+      return true
+    end
     state.panel, state.window = saved.panel, owner.window_id
     state.hidden = false
     if saved.detail and window_of(view, saved.detail) == owner then
@@ -573,18 +1012,39 @@ function Controller:show(state, keep_window)
   local view, window = self:valid_anchor(state)
   state.validated = true
   if state.panel and window_of(view, state.panel) then
-    state.hidden = false
-    self:apply_width(state)
-    self:observe(state, true)
-    self:publish(state)
-    return
+    if not self:is_reclaimable_observer(state.source.session, state.panel, { tracked = true }) then
+      state.hidden = false
+      self:apply_width(state)
+      self:observe(state, true)
+      self:publish(state)
+      return
+    end
+    -- The previously tracked panel degraded into an idle shell (e.g. after a Rex restart).
+    local key = managed_key(state.source.session, state.source.anchor)
+    local existing = self.managed[key] or { session = state.source.session, anchor = state.source.anchor }
+    existing.panel = state.panel
+    self.managed[key] = existing
+    state.panel, state.window = nil, nil
   end
+  local stale_panels, stale_extras = self:collect_stale_observers(state, view, window)
   local ratio = 1 - state.width / 100
+  local ignored = { [state.source.anchor] = true }
+  for _, id in ipairs(stale_panels) do ignored[id] = true end
+  for _, extra in ipairs(stale_extras) do
+    if extra.id then ignored[extra.id] = true end
+  end
+  for _, extra in ipairs(stale_extras) do
+    self:close_layer_in_session(state.source.session, extra.layer_id, extra.id)
+  end
+  local replace_panel = stale_panels[1]
+  for index = 2, #stale_panels do
+    self:close_block(state, stale_panels[index])
+  end
   local has_neighbor = false
   if not keep_window then
     for _, layer in ipairs(window.layers or {}) do
       for _, id in ipairs(blocks(layer.layout)) do
-        if id ~= state.source.anchor then has_neighbor = true; break end
+        if not ignored[id] then has_neighbor = true; break end
       end
       if has_neighbor then break end
     end
@@ -595,6 +1055,7 @@ function Controller:show(state, keep_window)
     state.custom_label = true
   end
   if has_neighbor and (source.provider or "omp") == "omp" then
+    if replace_panel then self:close_block(state, replace_panel) end
     local label = window_label(state)
     local created = self:call("session.new_window", { session_id = source.session,
       window_label = label, focus = false, layout = self:layout("panel", state, "Workspace") })
@@ -611,11 +1072,34 @@ function Controller:show(state, keep_window)
     end
     moved = true
   else
-    local created = self:call("session.new_split", { session_id = source.session,
-      anchor_id = source.anchor, direction = "horizontal", side = "after", ratio = ratio,
-      focus = false, layout = self:layout("panel", state, "Workspace") })
+    local created
+    if replace_panel then
+      local in_place = false
+      for _, layer in ipairs(window.layers or {}) do
+        if ui.is_right_of(layer.layout, source.anchor, replace_panel) then
+          in_place = true
+          break
+        end
+      end
+      if in_place then
+        local ok_replace, result = pcall(self.call, self, "session.new_split", {
+          session_id = source.session, anchor_id = replace_panel,
+          direction = "horizontal", side = "after", ratio = 0.5,
+          focus = false, layout = self:layout("panel", state, "Workspace") })
+        if ok_replace and result and result.block_ids and result.block_ids[1] then
+          created = result
+        end
+      end
+      self:close_block(state, replace_panel)
+    end
+    if not created then
+      created = self:call("session.new_split", { session_id = source.session,
+        anchor_id = source.anchor, direction = "horizontal", side = "after", ratio = ratio,
+        focus = false, layout = self:layout("panel", state, "Workspace") })
+    end
     state.panel, state.window = created.block_ids[1], window.window_id
   end
+  if state.unclosed then state.unclosed.panel = nil end
   state.hidden = false
   self:disown(state, state.panel)
   self:apply_width(state)
@@ -904,7 +1388,9 @@ function Controller:block_closed(session, id)
         state.panel = nil; self:hide(state)
       elseif id == state.detail then state.detail, state.selected = nil, nil; self:publish(state)
       elseif id == state.project_terminal then state.project_terminal = nil; self:publish(state)
-      elseif id == state.settings_pane then state.settings_pane, state.settings_layer = nil, nil
+      elseif id == state.settings_pane then
+        state.settings_pane, state.settings_layer = nil, nil
+        self:sync_managed(state)
       elseif id == state.preview then
         state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
         self:stop_task(state)
@@ -928,9 +1414,33 @@ function Controller:block_closed(session, id)
       end
     end
   end
+  local managed_changed = false
+  for key, entry in pairs(self.managed) do
+    if entry.session == session then
+      if entry.anchor == id then
+        if not has_managed_observers(entry) then
+          self.managed[key] = nil
+          managed_changed = true
+        end
+      else
+        if entry.panel == id then entry.panel = nil; managed_changed = true end
+        if entry.detail == id then entry.detail = nil; managed_changed = true end
+        if entry.preview == id then entry.preview, entry.previewLayer = nil, nil; managed_changed = true end
+        if entry.settingsPane == id then entry.settingsPane, entry.settingsLayer = nil, nil; managed_changed = true end
+        if entry.terminal == id then entry.terminal = nil; managed_changed = true end
+        if not has_managed_fields(entry) then self.managed[key] = nil; managed_changed = true end
+      end
+    end
+  end
+  if managed_changed then self:flush_managed() end
 end
 
-function Controller:tick(now)
+function Controller:tick(now, wall_now)
+  if self.sweep_pending and self.sweep_after and (wall_now or os.time()) >= self.sweep_after then
+    self.sweep_pending = false
+    local ok, err = pcall(self.sweep_orphaned_managed, self)
+    if not ok then self:log(err) end
+  end
   for _, state in pairs(self.roots) do
     if not state.hidden and not state.panel and now >= state.retry_at then
       local delay = state.retry_delay or 2

@@ -41,6 +41,14 @@ function M.split_is_equal(view, anchor, pane, direction)
     return false
 end
 
+function M.is_right_of(layout, anchor, pane)
+    return split_between(layout, anchor, pane, "horizontal") ~= nil
+end
+
+function M.is_below(layout, anchor, pane)
+    return split_between(layout, anchor, pane, "vertical") ~= nil
+end
+
 function M.select_window(api, session, owner, window, block)
     if not owner then return true end
     local client, err = api.call("client.inspect", {client_id = owner})

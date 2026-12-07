@@ -873,7 +873,7 @@ class Daemon:
         self.buffer = bytearray()
         self.events = []
         case.addCleanup(self.close)
-        self.next("ready")
+        self.ready = self.next("ready")
 
     def send(self, value):
         self.process.stdin.write(worker.encode(value))
@@ -1096,6 +1096,49 @@ class CliTests(Fixture):
         self.assertEqual(stat.S_IMODE((worker.state_directory(HERE) / "watcher.log").stat().st_mode), 0o600)
         self.assertEqual(self.cli("start", "--module", str(HERE), "--rex", "/definitely/missing").returncode, 0)
         self.assertEqual(self.cli("stop", "--module", str(HERE)).returncode, 0)
+
+    def test_managed_panes_sanitize_and_persist_privately(self):
+        state = worker.state_directory(HERE)
+        self.assertEqual(worker.read_managed_panes(state), [])
+        entries = [
+            {"session": "s2", "anchor": "a2", "pid": 200, "panel": "p2", "widthOverride": 24, "extra": "ignored"},
+            {"session": "s1", "anchor": "a1", "pid": 100, "panel": "p1", "detail": "d1", "customLabel": True, "windowLabel": "Pinned"},
+            {"session": "s1", "anchor": "a1", "pid": 101, "panel": "p1-new", "terminal": "t1"},
+            {"session": "s3", "anchor": "a3"},  # No managed state fields -> dropped
+            {"session": "", "anchor": "bad", "panel": "p-bad"},
+            "not-a-dict",
+        ]
+        written = worker.write_managed_panes(state, entries)
+        self.assertEqual(written, [
+            {"session": "s1", "anchor": "a1", "pid": 101, "panel": "p1-new", "terminal": "t1"},
+            {"session": "s2", "anchor": "a2", "pid": 200, "panel": "p2", "widthOverride": 24},
+        ])
+        path = state / worker.MANAGED_PANES_NAME
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        self.assertEqual(worker.read_managed_panes(state), written)
+
+    def test_watcher_persists_managed_panes_across_restart_and_shutdown(self):
+        daemon = Daemon(self)
+        self.assertEqual(daemon.ready["managed"], [])
+        daemon.next("source")
+        saved_entry = {"session": "session-1", "anchor": "anchor-1", "pid": 123, "panel": "panel-1", "widthOverride": 25}
+        daemon.send({"type": "managed", "entries": [saved_entry]})
+        stop = subprocess.Popen([sys.executable, str(HERE / "worker.py"), "stop", "--module", str(HERE)],
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.addCleanup(lambda: stop.communicate(timeout=8))
+        daemon.next("shutdown")
+        # Managed ledger updates remain accepted during shutdown (e.g. if block.close fails on disconnect).
+        final_entry = dict(saved_entry, panel="panel-unclosed")
+        daemon.send({"type": "managed", "entries": [final_entry]})
+        daemon.send({"type": "stop"})
+        stdout, stderr = stop.communicate(timeout=8)
+        self.assertEqual(stop.returncode, 0, stderr)
+        self.assertEqual(daemon.process.wait(timeout=5), 0)
+
+        restarted = Daemon(self)
+        self.assertEqual(restarted.ready["managed"], [final_entry])
+        restarted.send({"type": "stop"})
+        self.assertEqual(restarted.process.wait(timeout=5), 0)
 
 
 if __name__ == "__main__":

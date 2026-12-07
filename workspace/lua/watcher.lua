@@ -35,6 +35,9 @@ local function event(data)
       controller = Controller.new(rex, send, module, value.pid, {
         python = rex.args.python, state_dir = rex.args.state_dir, rex = rex.args.rex_binary,
       })
+      if type(value.managed) == "table" then
+        controller:load_managed(value.managed)
+      end
     end
   elseif value.type == "shutdown" then stop()
   elseif controller and not stopping then
@@ -76,6 +79,7 @@ rex.on("session_destroyed", function(_, ev)
     if state.source.session == ev.session_id then roots[#roots + 1] = root end
   end
   for _, root in ipairs(roots) do controller:gone(root) end
+  controller:session_destroyed(ev.session_id)
 end)
 
 local python = rex.args.python or "/usr/bin/python3"
@@ -162,7 +166,7 @@ rex.every(0.25, function()
     rex.stop(result and result.code == 0 and 0 or 1)
   end
   if controller and not stopping then
-    local ok, failure = pcall(controller.tick, controller, os.clock())
+    local ok, failure = pcall(controller.tick, controller, os.clock(), os.time())
     if not ok then log(failure) end
   end
 end)
