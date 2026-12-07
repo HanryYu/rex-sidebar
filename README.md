@@ -57,7 +57,7 @@ Open **Sidebar Settings** by clicking `, Settings` in the bottom-right footer, p
 ![Sidebar Settings overlay](docs/settings.png)
 
 - **Show automatically:** choose which agents open the sidebar on launch. All supported agents are enabled by default. Upgrades enable new agents without resetting previous choices. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
-- **Default editor:** choose Cursor, VS Code, Zed, or **Automatic**, which uses the first available editor in that order. Editors run on the project host. If your chosen editor is unavailable, the sidebar says so rather than opening a different app.
+- **Default editor:** choose **Automatic** or any supported app installed on the Rex host (`Cursor`, `VS Code`, `VS Code Insiders`, `Antigravity`, `Zed`, `Windsurf`, `Xcode`, `Sublime Text`, JetBrains IDEs, `Android Studio`, `Finder`, `Ghostty`, `iTerm`, `Warp`, `Terminal.app`). Editors run on the project host. If your chosen editor is unavailable, the sidebar lets you switch to another installed app from the `▾` picker.
 - **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
 
 ## Optional agent setup
@@ -71,6 +71,8 @@ Open **Sidebar Settings** by clicking `, Settings` in the bottom-right footer, p
 ## Use the project pane
 
 Click an action row, or select it with the arrow keys and press Enter. Dragging across a row does not activate it.
+
+**Open in … ▾** launches the current checkout in your default editor. Click the right-side `▾` chevron (or press `→` / `o`) to expand the inline picker of installed IDEs, **Finder**, and external terminals (`Xcode` automatically prefers `.xcworkspace`, `.xcodeproj`, or `Package.swift` when present). Click any item to open it immediately, or press `d` on an item to make it the default.
 
 **Changes** compares staged and unstaged changes against `HEAD`. It lists untracked paths without expanding their contents. Use `[` and `]` for files, `n` and `N` for diff hunks, and the keyboard or mouse wheel to scroll. A wide pane shows a file rail; a narrow one keeps the same navigation without the rail.
 

@@ -859,7 +859,7 @@ function Controller:request(event)
       self:emit(state, "curate-scripts")
     elseif kind == "open-terminal" then self:open_terminal(state)
     elseif kind == "diff" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
-        kind == "stop-task" or kind == "open-editor" or kind == "open-url" then
+        kind == "stop-task" or kind == "open-editor" or kind == "set-editor" or kind == "open-url" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
       self:emit(state, "project", { request = request })
     else error("Unknown workspace action", 0) end

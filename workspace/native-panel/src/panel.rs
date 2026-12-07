@@ -165,6 +165,8 @@ pub struct Panel {
     input_kind: Option<InputKind>,
     pending_script: Option<PendingScript>,
     collapsed: HashSet<String>,
+    open_menu: bool,
+    available_editors: Vec<(String, String)>,
     keyboard: bool,
     focus: Option<Action>,
     press: Option<Press>,
@@ -178,12 +180,24 @@ impl Panel {
             snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
-            pending_script: None, collapsed: HashSet::new(), keyboard: false, focus: None,
+            pending_script: None, collapsed: HashSet::new(), open_menu: false, available_editors: Vec::new(), keyboard: false, focus: None,
             press: None, curation_pending: false, curation_before: None }
     }
 
     pub fn settings() -> Self {
-        Self { settings: true, keyboard: true, ..Self::new() }
+        let available_editors = std::env::var("REX_SIDEBAR_EDITORS").ok()
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .map(|value| records(&value)
+                .filter_map(|item| Some((item["id"].as_str()?.to_owned(), item["label"].as_str()?.to_owned())))
+                .collect())
+            .unwrap_or_default();
+        Self { settings: true, keyboard: true, available_editors, ..Self::new() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn settings_with_editors(editors: Vec<(&str, &str)>) -> Self {
+        let available_editors = editors.into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
+        Self { settings: true, keyboard: true, available_editors, ..Self::new() }
     }
 
     pub fn receive(&mut self, snapshot: Value) {
@@ -217,25 +231,71 @@ impl Panel {
         }
     }
 
+    fn editor_label(id: &str) -> &'static str {
+        match id {
+            "auto" => "Automatic",
+            "cursor" => "Cursor",
+            "code" => "VS Code",
+            "code-insiders" => "VS Code Insiders",
+            "antigravity" => "Antigravity",
+            "zed" => "Zed",
+            "windsurf" => "Windsurf",
+            "xcode" => "Xcode",
+            "sublime" => "Sublime Text",
+            "webstorm" => "WebStorm",
+            "idea" => "IntelliJ IDEA",
+            "pycharm" => "PyCharm",
+            "android-studio" => "Android Studio",
+            "finder" => "Finder",
+            "ghostty" => "Ghostty",
+            "iterm" => "iTerm",
+            "warp" => "Warp",
+            "terminal-app" => "Terminal.app",
+            _ => "",
+        }
+    }
+
     fn settings_rows(&self) -> Vec<Item> {
         let mut rows = Rows::default();
         rows.plain("▌ Sidebar settings", Role::Project, "settings");
+        let mut editor_choices: Vec<(String, String)> = vec![("auto".to_owned(), "Automatic".to_owned())];
+        if self.available_editors.is_empty() {
+            for &(id, label) in &[("cursor", "Cursor"), ("code", "VS Code"), ("zed", "Zed")] {
+                editor_choices.push((id.to_owned(), label.to_owned()));
+            }
+        } else {
+            for (id, label) in &self.available_editors {
+                if !editor_choices.iter().any(|(existing, _)| existing == id) {
+                    editor_choices.push((id.clone(), label.clone()));
+                }
+            }
+        }
+        if let Some(current) = self.snapshot["editor"].as_str().filter(|id| !id.is_empty()) {
+            if !editor_choices.iter().any(|(existing, _)| existing == current) {
+                let known = Self::editor_label(current);
+                let label = if known.is_empty() { clean(current, true) } else { known.to_owned() };
+                editor_choices.push((current.to_owned(), label));
+            }
+        }
+        let auto_choices: Vec<(String, String)> = [
+            ("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("pi", "Pi"),
+            ("omp", "oh-my-pi"), ("agy", "Antigravity"),
+        ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
+        let entry_choices: Vec<(String, String)> = [
+            ("editor", "Open in editor"), ("terminal", "Terminal"), ("changes", "Changes"),
+            ("commit", "Commit staged"), ("subagents", "Subagents"), ("scripts", "Scripts"),
+            ("servers", "Servers"), ("tasks", "Running tasks"),
+        ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         for (section, heading, action, choices) in [
-            ("autoShow", "Show automatically", "toggle-auto",
-                &[("claude", "Claude Code"), ("codex", "Codex"), ("opencode", "OpenCode"), ("pi", "Pi"),
-                  ("omp", "oh-my-pi"), ("agy", "Antigravity")][..]),
-            ("editor", "Default editor", "set-editor",
-                &[("auto", "Automatic"), ("cursor", "Cursor"), ("code", "VS Code"), ("zed", "Zed")][..]),
-            ("entries", "Sidebar entries", "toggle-entry",
-                &[("editor", "Open in editor"), ("terminal", "Terminal"), ("changes", "Changes"),
-                  ("commit", "Commit staged"), ("subagents", "Subagents"), ("scripts", "Scripts"),
-                  ("servers", "Servers"), ("tasks", "Running tasks")][..]),
+            ("autoShow", "Show automatically", "toggle-auto", auto_choices.as_slice()),
+            ("editor", "Default editor", "set-editor", editor_choices.as_slice()),
+            ("entries", "Sidebar entries", "toggle-entry", entry_choices.as_slice()),
         ] {
             rows.plain("", Role::Text, format!("gap:{section}"));
             rows.plain(heading, Role::Heading, section);
             let value = &self.snapshot[section];
-            for &(id, label) in choices {
-                let checked = value.as_array().map_or_else(|| value == id, |values| values.iter().any(|v| v == id));
+            for (id, label) in choices {
+                let checked = value.as_array().map_or_else(|| value == id.as_str(), |values| values.iter().any(|v| v == id.as_str()));
                 let marker = if section == "editor" { if checked { "●" } else { "○" } }
                     else if checked { "☑" } else { "☐" };
                 rows.add(format!("{marker} {label}"), Role::Text, format!("{section}:{id}"),
@@ -291,12 +351,49 @@ impl Panel {
             rows.plain(format!("  ⎇ {}", field(project, "branch", &field(project, "head", "No commits", 256), 256)), Role::Muted, "branch");
         }
         let editor = property(project, "editor");
+        let editors: Vec<&Value> = records(property(project, "editors"))
+            .filter(|e| e["id"].is_string() && e["available"] == true).collect();
+        let has_picker = editors.len() > 1 || (editor["available"] != true && !editors.is_empty());
+        let menu_open = self.open_menu && has_picker;
+        let chevron = has_picker.then(|| if menu_open { "▴".to_owned() } else { "▾".to_owned() });
         if show("editor") {
             if editor["available"] == true {
                 let action = editor["id"].as_str().map_or_else(|| Action::new("open-editor"), |id| Action::id("open-editor", id));
-                rows.add(format!("Open in {}", field(editor, "label", "editor", 256)), Role::Accent, "editor", Some(action), None);
+                let item = rows.add(format!("Open in {}", field(editor, "label", "editor", 256)), Role::Accent, "editor", Some(action), chevron);
+                item.detail_role = Role::Muted;
             } else if editor["available"] == false {
-                rows.plain(format!("  {} unavailable", field(editor, "label", "Editor", 256)), Role::Muted, "editor");
+                if has_picker {
+                    let item = rows.add(format!("{} unavailable", field(editor, "label", "Editor", 256)), Role::Muted, "editor", Some(Action::new("toggle-open-menu")), chevron);
+                    item.detail_role = Role::Muted;
+                } else {
+                    rows.plain(format!("  {} unavailable", field(editor, "label", "Editor", 256)), Role::Muted, "editor");
+                }
+            } else if has_picker {
+                let item = rows.add("Open with", Role::Accent, "editor", Some(Action::new("toggle-open-menu")), chevron);
+                item.detail_role = Role::Muted;
+            }
+            if menu_open {
+                let current_id = editor["id"].as_str();
+                for entry in &editors {
+                    let id = entry["id"].as_str().unwrap();
+                    let label = field(entry, "label", id, 256);
+                    let selected = current_id == Some(id);
+                    let marker = if selected { "● " } else { "  " };
+                    let tag = match entry["category"].as_str() {
+                        Some("files") => Some("files".to_owned()),
+                        Some("terminal") => Some("terminal".to_owned()),
+                        Some("editor") => Some("IDE".to_owned()),
+                        _ => None,
+                    };
+                    let item = rows.add(
+                        format!("  {marker}{label}"),
+                        if selected { Role::Accent } else { Role::Text },
+                        format!("open-choice:{id}"),
+                        Some(Action::id("open-editor-choice", id)),
+                        tag,
+                    );
+                    item.detail_role = Role::Muted;
+                }
             }
         }
         if show("terminal") {
@@ -430,6 +527,22 @@ impl Panel {
         rows.0
     }
 
+    fn has_open_picker(&self) -> bool {
+        let project = property(&self.snapshot, "project");
+        let editor = property(project, "editor");
+        let count = records(property(project, "editors"))
+            .filter(|e| e["id"].is_string() && e["available"] == true)
+            .count();
+        count > 1 || (editor["available"] != true && count > 0)
+    }
+
+    fn editor_chevron_hit(&self, item: &Item, local_x: usize) -> bool {
+        item.identity == "editor"
+            && item.detail.as_deref().is_some_and(|d| d == "▾" || d == "▴")
+            && local_x >= self.width.saturating_sub(4)
+            && local_x < self.width
+    }
+
     fn footer_settings_slot(&self) -> Option<(&'static str, usize, usize)> {
         if self.settings || self.input_kind.is_some() || self.height == 0 { return None; }
         let label = if self.width >= 24 { ", Settings" } else if self.width >= 6 { "," } else { return None; };
@@ -462,7 +575,9 @@ impl Panel {
                 && local_y == Some(self.available)
                 && self.footer_settings_slot().is_some_and(|(_, start, end)| local_x.is_some_and(|x| x >= start && x < end));
             let hit = local_y.filter(|y| *y < self.available).and_then(|y| self.rows.get(self.offset + y));
-            if !footer_hit && !hit.is_some_and(|r| r.identity == press.identity && r.action.as_ref() == Some(&press.action)) {
+            let chevron_hit = press.identity == "editor:chevron"
+                && hit.is_some_and(|r| local_x.is_some_and(|x| self.editor_chevron_hit(r, x)));
+            if !footer_hit && !chevron_hit && !hit.is_some_and(|r| r.identity == press.identity && r.action.as_ref() == Some(&press.action)) {
                 self.press = None;
             }
         }
@@ -486,7 +601,9 @@ impl Panel {
             let y = area.y + y as u16;
             let mut x = area.x;
             let focused = self.keyboard && item.action.is_some() && item.action == self.focus && self.input_kind.is_none();
-            let held = self.press.as_ref().is_some_and(|p| p.y == y && p.identity == item.identity && item.action.as_ref() == Some(&p.action));
+            let held = self.press.as_ref().is_some_and(|p| p.y == y
+                && ((p.identity == item.identity && item.action.as_ref() == Some(&p.action))
+                    || (p.identity == "editor:chevron" && item.identity == "editor")));
             let role = if focused || held { Role::Selected } else { item.role };
             let mut room = self.width;
             if item.action.is_some() {
@@ -565,6 +682,18 @@ impl Panel {
         if !self.notice.is_empty() { return self.notice.clone(); }
         if self.input_kind.is_some() { return String::new(); }
         if self.settings { return "↑↓ Move   ↵ Change   Esc Close".into(); }
+        if self.focus.as_ref().is_some_and(|a| a.kind == "open-editor-choice") {
+            let room = self.footer_settings_slot().map_or(self.width, |(_, start, _)| start.saturating_sub(1));
+            return if room >= 31 { "↵ Open  d Set default  Esc Close" }
+                else if room >= 17 { "↵ Open  d Default" }
+                else { "↵  d  Esc" }.to_owned();
+        }
+        if self.focus.as_ref().is_some_and(|a| a.kind == "open-editor") && self.has_open_picker() && !self.open_menu {
+            let room = self.footer_settings_slot().map_or(self.width, |(_, start, _)| start.saturating_sub(1));
+            return if room >= 20 { "↵ Open  → Other apps" }
+                else if room >= 14 { "↵ Open  → Apps" }
+                else { "↵  →" }.to_owned();
+        }
         let script = self.focus.as_ref().filter(|a| a.kind == "run-script")
             .and_then(|a| a.id.as_deref()).and_then(|id| script(&self.snapshot, id));
         let main = property(&self.snapshot, "main");
@@ -596,6 +725,21 @@ impl Panel {
                 self.layout();
                 self.move_focus(0);
                 None
+            }
+            "toggle-open-menu" => {
+                if self.has_open_picker() {
+                    self.open_menu = !self.open_menu;
+                    self.dirty = true;
+                    self.layout();
+                }
+                None
+            }
+            "open-editor-choice" => {
+                let id = action.id?;
+                self.open_menu = false;
+                self.dirty = true;
+                self.layout();
+                Some(Action::id("open-editor", &id).json())
             }
             "diagnostics" => { self.report("Use rex-omp to include eval agents", true); None }
             "run-script" => {
@@ -724,7 +868,40 @@ impl Panel {
         match event.code {
             KeyCode::Char('q') => return self.close_action(),
             KeyCode::Char(',') if !self.settings => return Some(Action::new("open-settings").json()),
+            KeyCode::Char('o') if !self.settings && self.has_open_picker() => {
+                self.open_menu = !self.open_menu;
+                self.dirty = true;
+                self.layout();
+                if self.open_menu {
+                    if let Some(row) = self.rows.iter().find(|r| r.identity.starts_with("open-choice:")) {
+                        self.focus.clone_from(&row.action);
+                    }
+                } else if let Some(row) = self.rows.iter().find(|r| r.identity == "editor") {
+                    self.focus.clone_from(&row.action);
+                }
+            }
+            KeyCode::Char('d') if !self.settings => {
+                if let Some(id) = self.focus.as_ref().filter(|a| a.kind == "open-editor-choice").and_then(|a| a.id.clone()) {
+                    self.open_menu = false;
+                    self.notice.clear();
+                    self.notice_error = false;
+                    self.dirty = true;
+                    self.layout();
+                    if let Some(row) = self.rows.iter().find(|r| r.identity == "editor") {
+                        self.focus.clone_from(&row.action);
+                    }
+                    return Some(Action::id("set-editor", &id).json());
+                }
+            }
             KeyCode::Esc if self.settings => return self.close_action(),
+            KeyCode::Esc if !self.settings && self.open_menu => {
+                self.open_menu = false;
+                self.dirty = true;
+                self.layout();
+                if let Some(row) = self.rows.iter().find(|r| r.identity == "editor") {
+                    self.focus.clone_from(&row.action);
+                }
+            }
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => self.move_focus(-1),
             KeyCode::Tab if event.modifiers.contains(KeyModifiers::SHIFT) => self.move_focus(-1),
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => self.move_focus(1),
@@ -741,6 +918,24 @@ impl Panel {
                     if let Some(id) = &action.id {
                         if left { self.collapsed.insert(id.clone()); } else { self.collapsed.remove(id); }
                     }
+                } else if self.focus.as_ref().is_some_and(|a| matches!(a.kind, "open-editor" | "toggle-open-menu")) && self.has_open_picker() {
+                    self.open_menu = !left;
+                    self.dirty = true;
+                    self.layout();
+                    if self.open_menu {
+                        if let Some(row) = self.rows.iter().find(|r| r.identity.starts_with("open-choice:")) {
+                            self.focus.clone_from(&row.action);
+                        }
+                    }
+                    return None;
+                } else if left && self.focus.as_ref().is_some_and(|a| a.kind == "open-editor-choice") {
+                    self.open_menu = false;
+                    self.dirty = true;
+                    self.layout();
+                    if let Some(row) = self.rows.iter().find(|r| r.identity == "editor") {
+                        self.focus.clone_from(&row.action);
+                    }
+                    return None;
                 } else if left {
                     if let Some(index) = self.rows.iter().position(|r| r.action.is_some() && r.action == self.focus) {
                         if let Some(row) = self.rows[..index].iter().rev().find(|r| r.group.is_some()) {
@@ -792,10 +987,17 @@ impl Panel {
                     (Some(x), Some(y)) if x < self.width && y < self.available => self.rows.get(self.offset + y),
                     _ => None,
                 };
+                let chevron_hit = match (x, item) {
+                    (Some(x), Some(item)) => self.editor_chevron_hit(item, x),
+                    _ => false,
+                };
                 match event.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         self.press = if footer_settings {
                             Some(Press { action: Action::new("open-settings"), identity: "footer:open-settings".to_owned(),
+                                x: event.column, y: event.row })
+                        } else if chevron_hit {
+                            Some(Press { action: Action::new("toggle-open-menu"), identity: "editor:chevron".to_owned(),
                                 x: event.column, y: event.row })
                         } else {
                             item.and_then(|r| r.action.clone().map(|action| Press { action,
@@ -810,6 +1012,14 @@ impl Panel {
                                     self.notice.clear();
                                     self.notice_error = false;
                                     return Some(Action::new("open-settings").json());
+                                }
+                                if chevron_hit && press.identity == "editor:chevron" {
+                                    self.open_menu = !self.open_menu;
+                                    self.notice.clear();
+                                    self.notice_error = false;
+                                    self.dirty = true;
+                                    self.layout();
+                                    return None;
                                 }
                                 if let Some(item) = item {
                                     if press.identity == item.identity && item.action.as_ref() == Some(&press.action) {

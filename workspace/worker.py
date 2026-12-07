@@ -37,7 +37,8 @@ ADOPTED_ROOTS_NAME = "adopted-roots.json"
 PENDING_NATIVE_NAME = "pending-native.json"
 AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
-EDITORS = ("auto", "cursor", "code", "zed")
+EDITORS = ("auto", *(spec[0] for spec in ProjectState.EDITOR_SPECS))
+EDITOR_LABELS = {"auto": "Automatic", **{spec[0]: spec[1] for spec in ProjectState.EDITOR_SPECS}}
 ENTRIES = ("editor", "terminal", "changes", "commit", "subagents", "scripts", "servers", "tasks")
 DEFAULT_PREFERENCES = {"v": 2, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
 
@@ -406,34 +407,47 @@ def read_preferences(state, *, ensure_file=False):
     return value
 
 
-def settings(module, state, update=False):
-    state = state_directory(module, override=state)
+def update_preference(state, kind, item):
     lock = lock_file(state, "preferences.lock")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        previous = read_preferences(state, ensure_file=not update)
-        if update:
-            value = json.loads(sys.stdin.buffer.read(FRAME_LIMIT + 1))
-            if not isinstance(value, dict) or set(value) != {"type", "id"}:
-                raise ValueError("Invalid sidebar settings action")
-            kind, item = value["type"], value["id"]
-            if kind == "set-editor" and item in EDITORS:
-                current = dict(previous, editor=item)
-            elif ((kind == "toggle-auto" and item in AGENTS)
-                  or (kind == "toggle-entry" and item in ENTRIES)):
-                field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
-                chosen = set(previous[field]) ^ {item}
-                current = dict(previous, **{field: [key for key in choices if key in chosen]})
-            else:
-                raise ValueError("Unknown sidebar settings option")
-            if current != previous:
-                atomic_json(state, PREFERENCES_NAME, current)
-            return 0
+        previous = read_preferences(state, ensure_file=True)
+        if kind == "set-editor" and item in EDITORS:
+            current = dict(previous, editor=item)
+        elif ((kind == "toggle-auto" and item in AGENTS)
+              or (kind == "toggle-entry" and item in ENTRIES)):
+            field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
+            chosen = set(previous[field]) ^ {item}
+            current = dict(previous, **{field: [key for key in choices if key in chosen]})
+        else:
+            raise ValueError("Unknown sidebar settings option")
+        if current != previous:
+            atomic_json(state, PREFERENCES_NAME, current)
+        return current
+    finally:
+        os.close(lock)
+
+
+def settings(module, state, update=False):
+    state = state_directory(module, override=state)
+    if update:
+        value = json.loads(sys.stdin.buffer.read(FRAME_LIMIT + 1))
+        if not isinstance(value, dict) or set(value) != {"type", "id"}:
+            raise ValueError("Invalid sidebar settings action")
+        update_preference(state, value["type"], value["id"])
+        return 0
+    lock = lock_file(state, "preferences.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        read_preferences(state, ensure_file=True)
     finally:
         os.close(lock)
     renderer = str(Path(module).resolve() / "tui-entry")
-    os.execv(renderer, [renderer, "settings", str(state), "request", sys.executable, "-B",
-                       str(Path(__file__).resolve()), "settings", "--module", module, "--state-dir", str(state), "--update"])
+    environment = dict(os.environ)
+    environment["REX_SIDEBAR_EDITORS"] = json.dumps(ProjectState.available_editors(environment), ensure_ascii=False)
+    os.execve(renderer, [renderer, "settings", str(state), "request", sys.executable, "-B",
+                         str(Path(__file__).resolve()), "settings", "--module", module, "--state-dir", str(state), "--update"],
+              environment)
 
 
 def locked(state):
@@ -571,12 +585,18 @@ class ProjectSlot:
                 self.task = None
             return None
         if kind == "open-editor":
-            # Use the editor shown by this panel, not a newer choice that has
-            # not made it to the panel yet. Never fall back after an explicit choice.
             editor = self.snapshot.get("editor") or {}
-            preference = editor.get("id") or self.preferences["editor"]
-            if request.get("id") is not None and request["id"] != preference:
-                raise ProjectError("The default editor changed. Select it again.")
+            editors = self.snapshot.get("editors") or []
+            allowed = {row["id"] for row in editors if isinstance(row, dict) and row.get("available") and isinstance(row.get("id"), str)}
+            if editor.get("available") and isinstance(editor.get("id"), str):
+                allowed.add(editor["id"])
+            requested = request.get("id")
+            if requested is not None:
+                if requested not in allowed:
+                    raise ProjectError("The default editor changed. Select it again.")
+                preference = requested
+            else:
+                preference = editor.get("id") or self.preferences["editor"]
             return project.open_editor(preference)
         if kind == "open-url":
             server = next((row for row in self.snapshot.get("servers", []) if row.get("id") == request.get("id")), None)
@@ -970,6 +990,19 @@ class Watcher:
             if not slot or not isinstance(request, dict):
                 raise ValueError("project is not observed")
             action = request.get("type")
+            if action == "set-editor":
+                target_id = request.get("id")
+                if not isinstance(target_id, str) or target_id not in EDITORS:
+                    raise ValueError("unknown editor preference")
+                updated = update_preference(self.state, "set-editor", target_id)
+                self.preferences = updated
+                for other in self.roots.values():
+                    if other.get("project"):
+                        other["project"].preferences = updated
+                        other["project"].refresh_soon()
+                self.emit({"type": "response", "root": root, "event": {
+                    "type": "notice", "text": "默认打开方式: " + EDITOR_LABELS.get(target_id, target_id)}})
+                return
             if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
                               "close-task", "stop-task", "open-editor", "open-url"):
                 raise ValueError("unknown project action")

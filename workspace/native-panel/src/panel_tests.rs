@@ -334,3 +334,61 @@ fn agy_tasks_appear_under_running_and_open_preview_without_draft_button() {
     assert_eq!(f.click("Run backend tests"), Some(json!({"type":"open-agent-task","id":"agy-123"})));
     assert_eq!(f.click("Codebase Researcher"), Some(json!({"type":"open-agent-task","id":"agy-sub"})));
 }
+
+#[test]
+fn open_picker_supports_split_click_finder_and_default_switching() {
+    let mut f = Fixture::new(40, 28);
+    f.snapshot["project"]["editor"] = json!({"id": "antigravity", "label": "Antigravity", "available": true});
+    f.snapshot["project"]["editors"] = json!([
+        {"id": "antigravity", "label": "Antigravity", "category": "editor", "available": true},
+        {"id": "xcode", "label": "Xcode", "category": "editor", "available": true},
+        {"id": "finder", "label": "Finder", "category": "files", "available": true},
+        {"id": "ghostty", "label": "Ghostty", "category": "terminal", "available": true}
+    ]);
+    f.refresh();
+    assert!(f.screen().contains("Open in Antigravity"));
+    assert!(f.screen().contains("▾"));
+    // Clicking the main label opens the current default directly.
+    assert_eq!(f.click("Open in Antigravity"), Some(json!({"type":"open-editor","id":"antigravity"})));
+    // Clicking the right chevron opens the inline picker without launching an app.
+    let editor_row = f.row("Open in Antigravity");
+    let line = f.lines()[editor_row as usize].clone();
+    let chevron_col = line[..line.rfind('▾').unwrap()].chars().count() as u16;
+    assert_eq!(f.click_at(editor_row, chevron_col), None);
+    assert!(f.screen().contains("Finder"));
+    assert!(f.screen().contains("files"));
+    assert!(f.screen().contains("Xcode"));
+    assert!(f.screen().contains("Ghostty"));
+    // Clicking Finder launches Finder and collapses the dropdown.
+    assert_eq!(f.click("Finder"), Some(json!({"type":"open-editor","id":"finder"})));
+    assert!(!f.screen().contains("Ghostty"));
+    // Keyboard 'o' opens the picker, 'd' sets the focused choice as default, Esc closes.
+    assert_eq!(f.key(KeyCode::Char('o')), None);
+    assert!(f.screen().contains("Xcode"));
+    assert_eq!(f.key(KeyCode::Down), None);
+    assert_eq!(f.key(KeyCode::Char('d')), Some(json!({"type":"set-editor","id":"xcode"})));
+    assert!(!f.screen().contains("Ghostty"));
+    // Unavailable preferred editor still exposes the picker when other apps exist.
+    f.snapshot["project"]["editor"] = json!({"id": "cursor", "label": "Cursor", "available": false});
+    f.refresh();
+    assert_eq!(f.click("Cursor unavailable"), None);
+    assert!(f.screen().contains("Finder"));
+    assert_eq!(f.key(KeyCode::Esc), None);
+    assert!(!f.screen().contains("Finder"));
+
+    let mut s = Fixture::new(40, 32);
+    s.panel = Panel::settings_with_editors(vec![
+        ("antigravity", "Antigravity"),
+        ("xcode", "Xcode"),
+        ("finder", "Finder"),
+        ("ghostty", "Ghostty"),
+    ]);
+    s.snapshot = json!({"v":2, "autoShow":["agy"], "editor":"finder", "entries":["editor","changes"]});
+    s.refresh();
+    assert!(s.screen().contains("● Finder"));
+    assert!(s.screen().contains("○ Antigravity"));
+    assert!(s.screen().contains("○ Xcode"));
+    assert!(s.screen().contains("○ Ghostty"));
+    assert!(!s.screen().contains("VS Code"));
+    assert_eq!(s.click("○ Antigravity"), Some(json!({"type":"set-editor","id":"antigravity"})));
+}

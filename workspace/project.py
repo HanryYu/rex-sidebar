@@ -19,11 +19,17 @@ import stat
 import subprocess
 import tempfile
 import threading
+import importlib.util
 import time
 import unicodedata
 from weakref import WeakValueDictionary
 
-import agy_tasks
+try:
+    import agy_tasks
+except ImportError:
+    _agy_tasks_spec = importlib.util.spec_from_file_location("agy_tasks", Path(__file__).resolve().parent / "agy_tasks.py")
+    agy_tasks = importlib.util.module_from_spec(_agy_tasks_spec)
+    _agy_tasks_spec.loader.exec_module(agy_tasks)
 
 
 class PathEvents:
@@ -1077,27 +1083,126 @@ class ProjectState:
         task["_tail"] = (stamp, snapshot["text"], offset)
         return snapshot
 
-    def _editor(self, preferred="auto"):
-        for key, label, executable, bundle, binary in (
-                ("cursor", "Cursor", "cursor", "Cursor.app", "Cursor"),
-                ("code", "VS Code", "code", "Visual Studio Code.app", "Electron"),
-                ("zed", "Zed", "zed", "Zed.app", "zed")):
-            if preferred not in ("auto", key):
-                continue
+    EDITOR_SPECS = (
+        ("cursor", "Cursor", "editor", "cursor", ("Cursor.app",), ("Cursor",)),
+        ("code", "VS Code", "editor", "code", ("Visual Studio Code.app",), ("Electron",)),
+        ("code-insiders", "VS Code Insiders", "editor", "code-insiders", ("Visual Studio Code - Insiders.app",), ("Electron",)),
+        ("antigravity", "Antigravity", "editor", "antigravity", ("Antigravity.app",), ("Antigravity",)),
+        ("zed", "Zed", "editor", "zed", ("Zed.app",), ("zed",)),
+        ("windsurf", "Windsurf", "editor", "windsurf", ("Windsurf.app",), ("Electron", "Windsurf")),
+        ("xcode", "Xcode", "editor", None, ("Xcode.app",), ("Xcode",)),
+        ("sublime", "Sublime Text", "editor", "subl", ("Sublime Text.app",), ("sublime_text",)),
+        ("webstorm", "WebStorm", "editor", "webstorm", ("WebStorm.app",), ("webstorm",)),
+        ("idea", "IntelliJ IDEA", "editor", "idea", ("IntelliJ IDEA.app", "IntelliJ IDEA CE.app"), ("idea",)),
+        ("pycharm", "PyCharm", "editor", "pycharm", ("PyCharm.app", "PyCharm CE.app"), ("pycharm",)),
+        ("android-studio", "Android Studio", "editor", "studio", ("Android Studio.app",), ("studio",)),
+        ("finder", "Finder", "files", None, (), ()),
+        ("ghostty", "Ghostty", "terminal", None, ("Ghostty.app",), ("ghostty",)),
+        ("iterm", "iTerm", "terminal", None, ("iTerm.app",), ("iTerm2",)),
+        ("warp", "Warp", "terminal", None, ("Warp.app",), ("stable", "Warp")),
+        ("terminal-app", "Terminal.app", "terminal", None, ("Terminal.app",), ("Terminal",)),
+    )
+
+    def _xcode_target(self):
+        base = Path(self.cwd)
+        try:
+            entries = sorted(base.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return self.cwd
+        for suffix in (".xcworkspace", ".xcodeproj"):
+            for item in entries:
+                if item.name.endswith(suffix) and item.is_dir():
+                    return str(item)
+        package = base / "Package.swift"
+        if package.is_file():
+            return str(package)
+        return self.cwd
+
+    @classmethod
+    def available_editors(cls, env=None):
+        """Detect installed editors, Finder, and external terminals on this host."""
+        path_env = (env if env is not None else os.environ).get("PATH", "")
+        has_open = Path("/usr/bin/open").is_file() and os.access("/usr/bin/open", os.X_OK)
+        app_dirs = (
+            Path("/Applications"),
+            Path.home() / "Applications",
+            Path.home() / "Applications" / "JetBrains Toolbox",
+            Path("/System/Applications"),
+            Path("/System/Applications/Utilities"),
+        )
+        available = []
+        for key, label, category, executable, bundles, binaries in cls.EDITOR_SPECS:
+            found = False
+            if key == "finder":
+                found = has_open or bool(shutil.which("xdg-open", path=path_env))
+            elif executable and shutil.which(executable, path=path_env):
+                found = True
+            elif bundles and has_open:
+                for directory in app_dirs:
+                    for bundle in bundles:
+                        app = directory / bundle
+                        if any((app / "Contents" / "MacOS" / binary).is_file() for binary in binaries):
+                            found = True
+                            break
+                    if found:
+                        break
+            if found:
+                available.append({"id": key, "label": label, "category": category, "available": True})
+        return available
+
+    def _resolve_editor(self, spec):
+        key, label, category, executable, bundles, binaries = spec
+        has_open = Path("/usr/bin/open").is_file() and os.access("/usr/bin/open", os.X_OK)
+        if key == "finder":
+            if has_open:
+                return key, label, category, ["/usr/bin/open", self.cwd]
+            xdg = shutil.which("xdg-open", path=self._env.get("PATH", ""))
+            if xdg:
+                return key, label, category, [xdg, self.cwd]
+            return key, label, category, None
+        if executable:
             command = shutil.which(executable, path=self._env.get("PATH", ""))
             if command:
-                return key, label, [command, self.cwd]
-            for directory in (Path("/Applications"), Path.home() / "Applications"):
-                app = directory / bundle
-                if (app / "Contents" / "MacOS" / binary).is_file() and os.access("/usr/bin/open", os.X_OK):
-                    return key, label, ["/usr/bin/open", "-a", str(app), self.cwd]
+                return key, label, category, [command, self.cwd]
+        if bundles and has_open:
+            app_dirs = (
+                Path("/Applications"),
+                Path.home() / "Applications",
+                Path.home() / "Applications" / "JetBrains Toolbox",
+                Path("/System/Applications"),
+                Path("/System/Applications/Utilities"),
+            )
+            for directory in app_dirs:
+                for bundle in bundles:
+                    app = directory / bundle
+                    if any((app / "Contents" / "MacOS" / binary).is_file() for binary in binaries):
+                        target = self._xcode_target() if key == "xcode" else self.cwd
+                        return key, label, category, ["/usr/bin/open", "-a", str(app), target]
+        return key, label, category, None
+
+    def _editor(self, preferred="auto"):
+        for spec in self.EDITOR_SPECS:
+            key = spec[0]
+            if preferred not in ("auto", key):
+                continue
+            resolved = self._resolve_editor(spec)
+            if resolved[3] is not None:
+                return resolved[0], resolved[1], resolved[3]
             if preferred == key:
-                return key, label, None
+                return resolved[0], resolved[1], None
         return None
 
     def editor_info(self, preferred="auto"):
         editor = self._editor(preferred)
         return {"id": editor[0], "label": editor[1], "available": editor[2] is not None} if editor else None
+
+    def editors_info(self):
+        available = []
+        for spec in self.EDITOR_SPECS:
+            key, label, category, command = self._resolve_editor(spec)
+            if command is not None:
+                available.append({"id": key, "label": label, "category": category, "available": True})
+        return available
 
     def open_editor(self, preferred="auto"):
         with self._lock:
@@ -1880,6 +1985,7 @@ class ProjectState:
         snapshot["scripts"] = commands["scripts"]
         snapshot["scriptProject"] = commands["project"]
         snapshot["editor"] = self.editor_info(preferred_editor)
+        snapshot["editors"] = self.editors_info()
         try:
             snapshot["servers"], server_errors = self._servers()
             errors.extend(server_errors)

@@ -575,6 +575,10 @@ check(stop_cmd.type == "project" and stop_cmd.request.type == "stop-task" and st
   "task preview layer can send stop-task for stoppable AGY tasks")
 extras.c:request {root = "/private/root", view = "panel", request = {type = "draft-tasks"}}
 check(extras.state().notice_error == true, "draft-tasks shortcut is removed")
+extras.c:request {root = "/private/root", view = "panel", request = {type = "set-editor", id = "finder"}}
+local set_editor_cmd = extras.messages[#extras.messages]
+check(set_editor_cmd.type == "project" and set_editor_cmd.request.type == "set-editor" and set_editor_cmd.request.id == "finder",
+  "set-editor action routes to the project worker")
 extras.c:event {type = "response", root = "/private/root", event = {
   type = "script-terminal",
   spec = {id = "menu", label = "Menu", cwd = "/project", argv = {"/bin/sh", "-c", "echo hi"}, env = {}},

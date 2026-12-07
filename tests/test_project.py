@@ -681,6 +681,48 @@ class ProjectTests(unittest.TestCase):
             self.state.open_editor("zed")
             run.assert_called_once_with(["/tools/zed", str(self.repo)])
 
+    def test_expanded_open_targets_include_antigravity_xcode_finder_and_terminals(self):
+        fake_files = {
+            "/usr/bin/open",
+            "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            "/Applications/Xcode.app/Contents/MacOS/Xcode",
+            "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+            "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
+        }
+        (self.repo / "App.xcodeproj").mkdir()
+        (self.repo / "App.xcworkspace").mkdir()
+
+        def is_file(path_obj):
+            return str(path_obj) in fake_files
+
+        with mock.patch.object(project.shutil, "which", return_value=None), \
+                mock.patch.object(project.Path, "is_file", new=is_file), \
+                mock.patch.object(project.os, "access", return_value=True), \
+                mock.patch.object(self.state, "_run") as run:
+            self.assertEqual(self.state.editor_info(), {"id": "antigravity", "label": "Antigravity", "available": True})
+            available = self.state.editors_info()
+            self.assertEqual(
+                [(item["id"], item["category"]) for item in available],
+                [
+                    ("antigravity", "editor"),
+                    ("xcode", "editor"),
+                    ("finder", "files"),
+                    ("ghostty", "terminal"),
+                    ("terminal-app", "terminal"),
+                ],
+            )
+            self.state.open_editor("finder")
+            self.state.open_editor("xcode")
+            self.state.open_editor("antigravity")
+            self.assertEqual(
+                [call.args[0] for call in run.call_args_list],
+                [
+                    ["/usr/bin/open", str(self.repo)],
+                    ["/usr/bin/open", "-a", "/Applications/Xcode.app", str(self.repo / "App.xcworkspace")],
+                    ["/usr/bin/open", "-a", "/Applications/Antigravity.app", str(self.repo)],
+                ],
+            )
+
     def test_commit_includes_only_index_and_retains_hook_failures(self):
         self.repository()
         path = self.repo / "tracked.txt"
