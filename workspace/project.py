@@ -133,8 +133,30 @@ class CheckoutGit:
 
 _git_cache_guard = threading.Lock()
 _git_cache = WeakValueDictionary()
+_ORIG_SUBPROCESS_RUN = subprocess.run
+_ORIG_WHICH = shutil.which
+_ORIG_PATH_IS_FILE = Path.is_file
+_ORIG_OS_ACCESS = os.access
+_process_cache_guard = threading.Lock()
+_process_cache = {"expires_at": 0.0, "detailed": None, "basic": None}
+_editors_cache_guard = threading.Lock()
+_editors_cache = {}
+_lsof_cache_guard = threading.Lock()
+_lsof_listeners_cache = {"expires_at": 0.0, "by_pid": None}
+_lsof_cwd_cache = {}
 PROJECT_REFRESH_INTERVAL = 12
 PROJECT_EVENT_DELAY = 0.15
+PROCESS_CACHE_TTL = 3.0
+EDITORS_CACHE_TTL = 60.0
+LSOF_LISTENERS_TTL = 3.0
+LSOF_CWD_TTL = 5.0
+
+
+def _invalidate_process_caches():
+    with _process_cache_guard:
+        _process_cache["expires_at"] = 0.0
+    with _lsof_cache_guard:
+        _lsof_listeners_cache["expires_at"] = 0.0
 
 
 class ProjectError(RuntimeError):
@@ -1033,6 +1055,7 @@ class ProjectState:
                                      "label": script["label"], "command": script["command"],
                                      "cwd": script["_cwd"]}
             self._script_failures.pop(id, None)
+        _invalidate_process_caches()
         return "已启动 %s · PID %d · %s" % (_text(script["label"]), child.pid, path)
 
     def script_launch_spec(self, id):
@@ -1217,13 +1240,31 @@ class ProjectState:
         editor = self._editor(preferred)
         return {"id": editor[0], "label": editor[1], "available": editor[2] is not None} if editor else None
 
+    @staticmethod
+    def _can_use_editors_cache():
+        return shutil.which is _ORIG_WHICH and Path.is_file is _ORIG_PATH_IS_FILE and os.access is _ORIG_OS_ACCESS
+
+    def _can_use_process_cache(self):
+        return "_run" not in self.__dict__ and subprocess.run is _ORIG_SUBPROCESS_RUN
+
     def editors_info(self):
+        use_cache = self._can_use_editors_cache()
+        cache_key = self._env.get("PATH", "")
+        now = time.monotonic()
+        if use_cache:
+            with _editors_cache_guard:
+                cached = _editors_cache.get(cache_key)
+                if cached is not None and now < cached[0]:
+                    return [dict(item) for item in cached[1]]
         available = []
         for spec in self.EDITOR_SPECS:
             key, label, category, command = self._resolve_editor(spec)
             if command is not None:
                 available.append({"id": key, "label": label, "category": category, "available": True})
-        return available
+        if use_cache:
+            with _editors_cache_guard:
+                _editors_cache[cache_key] = (now + EDITORS_CACHE_TTL, available)
+        return [dict(item) for item in available]
 
     def open_editor(self, preferred="auto"):
         with self._lock:
@@ -1372,6 +1413,65 @@ class ProjectState:
             raise ProjectError(_text(result.stderr.decode("utf-8", "replace").strip()))
         return result.stdout.decode("utf-8", "replace")
 
+    def _cached_cwds(self, pids, processes):
+        now = time.monotonic()
+        result = {}
+        missing = []
+        with _lsof_cache_guard:
+            for pid in pids:
+                info = processes.get(pid)
+                if info is None:
+                    continue
+                key = (pid, info["start"])
+                entry = _lsof_cwd_cache.get(key)
+                if entry is not None and now < entry[0]:
+                    if entry[1] is not None:
+                        result[pid] = entry[1]
+                else:
+                    missing.append(pid)
+        for offset in range(0, len(missing), 128):
+            batch = missing[offset:offset + 128]
+            cwd_text = self._lsof(batch, "-d", "cwd", "-Fpfn")
+            found = {}
+            current_pid = None
+            for line in cwd_text.splitlines():
+                if line.startswith("p") and line[1:].isdigit():
+                    current_pid = int(line[1:])
+                elif line.startswith("n") and current_pid is not None:
+                    found[current_pid] = line[1:]
+            expires = time.monotonic() + LSOF_CWD_TTL
+            with _lsof_cache_guard:
+                if len(_lsof_cwd_cache) > 2048:
+                    _lsof_cwd_cache.clear()
+                for pid in batch:
+                    info = processes.get(pid)
+                    if info is not None:
+                        value = found.get(pid)
+                        _lsof_cwd_cache[(pid, info["start"])] = (expires, value)
+                        if value is not None:
+                            result[pid] = value
+        return result
+
+    def _cached_tcp_listeners(self):
+        now = time.monotonic()
+        with _lsof_cache_guard:
+            if _lsof_listeners_cache["by_pid"] is not None and now < _lsof_listeners_cache["expires_at"]:
+                return _lsof_listeners_cache["by_pid"]
+        raw = self._run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpnT"], allowed=(0, 1))
+        if raw.returncode == 1 and raw.stderr.strip():
+            raise ProjectError(_text(raw.stderr.decode("utf-8", "replace").strip()))
+        by_pid = {}
+        current_pid = None
+        for line in raw.stdout.decode("utf-8", "replace").splitlines():
+            if line.startswith("p") and line[1:].isdigit():
+                current_pid = int(line[1:])
+            elif line.startswith("n") and current_pid is not None:
+                by_pid.setdefault(current_pid, []).append(line[1:])
+        with _lsof_cache_guard:
+            _lsof_listeners_cache["by_pid"] = by_pid
+            _lsof_listeners_cache["expires_at"] = time.monotonic() + LSOF_LISTENERS_TTL
+        return by_pid
+
     @classmethod
     def _is_agent_process(cls, info):
         return os.path.basename(info["command"]).lower() in cls.AGENT_EXECUTABLES
@@ -1440,9 +1540,16 @@ class ProjectState:
                 return _text(f"{runner} {sub}")[:64]
         return _text(base)[:64]
 
-    def _detailed_processes(self):
+    def _detailed_processes(self, *, use_cache=True):
+        can_cache = use_cache and self._can_use_process_cache()
+        if can_cache:
+            now = time.monotonic()
+            with _process_cache_guard:
+                if _process_cache["detailed"] is not None and now < _process_cache["expires_at"]:
+                    return _process_cache["detailed"]
         raw = self._run(["ps", "-axo", "pid=,ppid=,uid=,etime=,lstart=,args="]).stdout
         processes = {}
+        basic = {}
         for line in raw.decode("utf-8", "replace").splitlines():
             fields = line.split(None, 9)
             if len(fields) != 10:
@@ -1460,7 +1567,22 @@ class ProjectState:
             processes[pid] = {"parent": parent, "uid": uid, "etime": etime,
                               "elapsed": self._parse_etime(etime), "start": start,
                               "command": command, "args": args}
+            basic[pid] = {"parent": parent, "start": start, "command": command}
+        if can_cache:
+            with _process_cache_guard:
+                _process_cache["detailed"] = processes
+                _process_cache["basic"] = basic
+                _process_cache["expires_at"] = time.monotonic() + PROCESS_CACHE_TTL
         return processes
+
+    def _basic_processes(self):
+        now = time.monotonic()
+        with _process_cache_guard:
+            if _process_cache["basic"] is not None and now < _process_cache["expires_at"]:
+                return _process_cache["basic"]
+        self._detailed_processes(use_cache=True)
+        with _process_cache_guard:
+            return _process_cache["basic"] or {}
 
     @staticmethod
     def _format_elapsed(seconds):
@@ -1796,13 +1918,16 @@ class ProjectState:
             inspect_pids = sorted({pid for pair in fallback_pairs for pid in pair})
             cwds = {}
             try:
-                cwd_text = self._lsof(inspect_pids, "-d", "cwd", "-Fpfn")
-                current_pid = None
-                for line in cwd_text.splitlines():
-                    if line.startswith("p") and line[1:].isdigit():
-                        current_pid = int(line[1:])
-                    elif line.startswith("n") and current_pid is not None:
-                        cwds[current_pid] = line[1:]
+                if self._can_use_process_cache():
+                    cwds = self._cached_cwds(inspect_pids, processes)
+                else:
+                    cwd_text = self._lsof(inspect_pids, "-d", "cwd", "-Fpfn")
+                    current_pid = None
+                    for line in cwd_text.splitlines():
+                        if line.startswith("p") and line[1:].isdigit():
+                            current_pid = int(line[1:])
+                        elif line.startswith("n") and current_pid is not None:
+                            cwds[current_pid] = line[1:]
             except (OSError, ProjectError):
                 pass
             seen = set()
@@ -2092,7 +2217,7 @@ class ProjectState:
         if not record:
             raise ProjectError("任务已停止或无直接可终止的本地进程")
         pid, expected_start, label = record["pid"], record["start"], record["label"]
-        processes = self._detailed_processes()
+        processes = self._detailed_processes(use_cache=False)
         info = processes.get(pid)
         if not info or info["uid"] != os.getuid() or info["start"] != expected_start:
             raise ProjectError("任务进程已退出或身份已变化")
@@ -2112,7 +2237,10 @@ class ProjectState:
     def _servers(self):
         rows, supervisor_error = self._supervisor_rows()
         errors = [supervisor_error] if supervisor_error else []
-        processes = self._process_table(self._run(["ps", "-axo", "pid=,ppid=,lstart=,comm="]).stdout)
+        use_cache = self._can_use_process_cache()
+        processes = self._basic_processes() if use_cache else self._process_table(
+            self._run(["ps", "-axo", "pid=,ppid=,lstart=,comm="]).stdout
+        )
         roots = {self.omp_pid}
         labels = {}
         for row in rows:
@@ -2122,52 +2250,84 @@ class ProjectState:
                     labels[pid] = row.get("name") or processes[pid]["command"]
         with self._lock:
             self._children = [child for child in self._children if child.poll() is None]
-            roots.update(child.pid for child in self._children)
+            child_pids = {child.pid for child in self._children}
+            roots.update(child_pids)
+        if use_cache and any(pid not in processes for pid in child_pids):
+            _invalidate_process_caches()
+            processes = self._basic_processes()
         roots.update(pid for pid, start in self._owned_pids.items()
                      if pid in processes and processes[pid]["start"] == start)
         candidates = sorted(self._descendants(processes, roots) - {self.omp_pid})
         candidates = [pid for pid in candidates if pid in processes and not self._is_agent_process(processes[pid])]
         owned, servers = {}, []
-        for offset in range(0, len(candidates), 128):
-            batch = candidates[offset:offset + 128]
-            # cwd output is also field-oriented; spaces in paths stay intact.
-            cwd_text = self._lsof(batch, "-d", "cwd", "-Fpfn")
-            pid, allowed = None, set()
-            for line in cwd_text.splitlines():
-                if line.startswith("p") and line[1:].isdigit():
-                    pid = int(line[1:])
-                elif line.startswith("n") and pid is not None and _within(line[1:], self.root):
-                    allowed.add(pid)
-            for pid in allowed:
-                owned[pid] = processes[pid]["start"]
-            if not allowed:
-                continue
-            listeners = self._lsof(allowed, "-iTCP", "-sTCP:LISTEN", "-FpnT")
-            pid = None
-            seen = set()
-            for line in listeners.splitlines():
-                if line.startswith("p") and line[1:].isdigit():
-                    pid = int(line[1:])
-                elif line.startswith("n") and pid in allowed:
-                    address = line[1:]
-                    host, separator, port_text = address.rpartition(":")
-                    if not separator or not port_text.isdigit():
-                        raise ProjectError("lsof listener 地址无法解析: " + _text(address))
-                    port = int(port_text)
-                    if not 1 <= port <= 65535 or (pid, port, host) in seen:
-                        continue
-                    seen.add((pid, port, host))
-                    # Use an actual local interface, not an invented external
-                    # hostname; wildcard listeners are reachable via loopback.
-                    url_host = "127.0.0.1" if host in ("*", "0.0.0.0") else host
-                    if url_host in ("[::]", "::"):
-                        url_host = "[::1]"
-                    if ":" in url_host and not url_host.startswith("["):
-                        url_host = "[" + url_host + "]"
-                    servers.append({"id": "server-" + _identity(str(pid), processes[pid]["start"], host, str(port)),
-                                    "label": _text(labels.get(pid) or os.path.basename(processes[pid]["command"])),
-                                    "pid": pid, "port": port, "url": "http://%s:%d" % (url_host, port),
-                                    "status": "listening"})
+        if use_cache:
+            if candidates:
+                cwds = self._cached_cwds(candidates, processes)
+                allowed = {pid for pid in candidates if pid in cwds and _within(cwds[pid], self.root)}
+                for pid in allowed:
+                    owned[pid] = processes[pid]["start"]
+                if allowed:
+                    listeners_by_pid = self._cached_tcp_listeners()
+                    seen = set()
+                    for pid in sorted(allowed):
+                        for address in listeners_by_pid.get(pid, ()):
+                            host, separator, port_text = address.rpartition(":")
+                            if not separator or not port_text.isdigit():
+                                raise ProjectError("lsof listener 地址无法解析: " + _text(address))
+                            port = int(port_text)
+                            if not 1 <= port <= 65535 or (pid, port, host) in seen:
+                                continue
+                            seen.add((pid, port, host))
+                            url_host = "127.0.0.1" if host in ("*", "0.0.0.0") else host
+                            if url_host in ("[::]", "::"):
+                                url_host = "[::1]"
+                            if ":" in url_host and not url_host.startswith("["):
+                                url_host = "[" + url_host + "]"
+                            servers.append({"id": "server-" + _identity(str(pid), processes[pid]["start"], host, str(port)),
+                                            "label": _text(labels.get(pid) or os.path.basename(processes[pid]["command"])),
+                                            "pid": pid, "port": port, "url": "http://%s:%d" % (url_host, port),
+                                            "status": "listening"})
+        else:
+            for offset in range(0, len(candidates), 128):
+                batch = candidates[offset:offset + 128]
+                # cwd output is also field-oriented; spaces in paths stay intact.
+                cwd_text = self._lsof(batch, "-d", "cwd", "-Fpfn")
+                pid, allowed = None, set()
+                for line in cwd_text.splitlines():
+                    if line.startswith("p") and line[1:].isdigit():
+                        pid = int(line[1:])
+                    elif line.startswith("n") and pid is not None and _within(line[1:], self.root):
+                        allowed.add(pid)
+                for pid in allowed:
+                    owned[pid] = processes[pid]["start"]
+                if not allowed:
+                    continue
+                listeners = self._lsof(allowed, "-iTCP", "-sTCP:LISTEN", "-FpnT")
+                pid = None
+                seen = set()
+                for line in listeners.splitlines():
+                    if line.startswith("p") and line[1:].isdigit():
+                        pid = int(line[1:])
+                    elif line.startswith("n") and pid in allowed:
+                        address = line[1:]
+                        host, separator, port_text = address.rpartition(":")
+                        if not separator or not port_text.isdigit():
+                            raise ProjectError("lsof listener 地址无法解析: " + _text(address))
+                        port = int(port_text)
+                        if not 1 <= port <= 65535 or (pid, port, host) in seen:
+                            continue
+                        seen.add((pid, port, host))
+                        # Use an actual local interface, not an invented external
+                        # hostname; wildcard listeners are reachable via loopback.
+                        url_host = "127.0.0.1" if host in ("*", "0.0.0.0") else host
+                        if url_host in ("[::]", "::"):
+                            url_host = "[::1]"
+                        if ":" in url_host and not url_host.startswith("["):
+                            url_host = "[" + url_host + "]"
+                        servers.append({"id": "server-" + _identity(str(pid), processes[pid]["start"], host, str(port)),
+                                        "label": _text(labels.get(pid) or os.path.basename(processes[pid]["command"])),
+                                        "pid": pid, "port": port, "url": "http://%s:%d" % (url_host, port),
+                                        "status": "listening"})
         self._owned_pids = owned
         return sorted(servers, key=lambda item: (item["port"], item["pid"], item["url"])), errors
 

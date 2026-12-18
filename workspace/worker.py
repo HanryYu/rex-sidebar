@@ -32,6 +32,8 @@ PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.
                            "pr.json", "curation-request.json", PREFERENCES_NAME))
 ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
+STALE_SOURCE_PRUNE_INTERVAL = 300
+STALE_SOURCE_MAX_AGE = 600
 PR_HOOK_DEBOUNCE = 1.0
 PR_MIN_AUTO_INTERVAL = 3.0
 LEGACY_SOURCE_PARENT = Path("/private/tmp")
@@ -726,6 +728,7 @@ class Watcher:
         self.discard_input = False
         self.lock_fd = None
         self.stdin_flags = None
+        self.next_prune = 0.0
 
     @staticmethod
     def stdout(event):
@@ -1474,6 +1477,29 @@ class Watcher:
                 self.input.clear()
                 self.discard_input = False
 
+    def prune_stale_sources(self):
+        now = time.time()
+        try:
+            candidates = list(self.scan_dir.iterdir())
+        except OSError:
+            return
+        for path in candidates:
+            match = ROOT_PATTERN.fullmatch(path.name)
+            if not match or int(match[1]) != os.getuid():
+                continue
+            key = str(path)
+            if key in self.roots or alive(int(match[2])):
+                continue
+            try:
+                info = path.lstat()
+                if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+                    continue
+                if now - info.st_mtime < STALE_SOURCE_MAX_AGE:
+                    continue
+                shutil.rmtree(path, ignore_errors=True)
+            except OSError:
+                continue
+
     def run(self):
         try:
             if not self.acquire():
@@ -1496,6 +1522,9 @@ class Watcher:
                     break
                 if self.shutdown_at is None and now >= next_scan:
                     self.scan()
+                    if now >= self.next_prune:
+                        self.prune_stale_sources()
+                        self.next_prune = now + STALE_SOURCE_PRUNE_INTERVAL
                     self.sync_events()
                     next_scan = now + SOURCE_REFRESH_INTERVAL
                 else:
