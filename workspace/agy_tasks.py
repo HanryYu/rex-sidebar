@@ -56,10 +56,16 @@ PR_URL_RE = re.compile(r"https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_
 GH_PR_CMD_RE = re.compile(r"\bgh\s+pr\b")
 GIT_PUSH_CMD_RE = re.compile(r"\bgit\s+(?:[^\n;|&]*\s)?push\b")
 PR_WAKE_CMD_RE = re.compile(r"\b(?:gh\s+pr\b|git\s+(?:[^\n;|&]*\s)?push\b)")
-_GH_PR_SUBCOMMANDS = frozenset((
-    "view", "checks", "comment", "diff", "edit", "merge", "ready", "reopen",
-    "review", "close", "checkout", "status", "update-branch", "lock", "unlock",
+_ACTIONABLE_GH_PR_SUBCOMMANDS = frozenset((
+    "create", "view", "checks", "comment", "diff", "edit", "merge",
+    "ready", "reopen", "review", "close", "checkout", "update-branch",
+    "lock", "unlock",
 ))
+_OUTPUT_URL_GH_PR_SUBCOMMANDS = frozenset((
+    "create", "edit", "merge", "ready", "reopen", "close",
+    "comment", "review", "update-branch",
+))
+_GH_PR_SUBCOMMANDS = _ACTIONABLE_GH_PR_SUBCOMMANDS
 _GH_FLAG_TAKES_VALUE = frozenset((
     "-b", "--body", "-F", "--body-file", "-t", "--title", "-B", "--base", "-H", "--head",
     "-a", "--assignee", "-l", "--label", "-m", "--milestone", "-p", "--project",
@@ -313,8 +319,57 @@ def _merge_recent_list(existing, new_items, limit):
     return merged, merged != prev, has_new
 
 
-def record_pr_activity(state, *, event, tool_name, tool_args, cwd="", output_text="", now=None, failed=False):
-    """Record explicit PR URLs, gh pr / git push repo roots, modes, and wake timestamps into hook state."""
+def _inspect_pr_command(command):
+    """Classify actionable gh pr / git push segments and whether stdout may yield PR URLs."""
+    if not isinstance(command, str) or not command.strip():
+        return False, False, False, []
+    is_gh_pr = False
+    is_git_push = False
+    allow_output_urls = False
+    actionable_segments = []
+    for segment in _CMD_SEGMENT_SPLIT_RE.split(command):
+        seg = segment.strip()
+        if not seg:
+            continue
+        seg_actionable = False
+        if GIT_PUSH_CMD_RE.search(seg):
+            is_git_push = True
+            allow_output_urls = True
+            seg_actionable = True
+        if "gh" in seg and "pr" in seg:
+            tokens = _split_shell_tokens(seg)
+            i = 0
+            while i < len(tokens):
+                if os.path.basename(tokens[i]) == "gh":
+                    j = i + 1
+                    while j < len(tokens):
+                        tok = tokens[j]
+                        if tok in ("-R", "--repo", "--hostname"):
+                            j += 2
+                            continue
+                        if tok.startswith(("--repo=", "--hostname=", "-R")):
+                            j += 1
+                            continue
+                        if tok.startswith("-"):
+                            j += 1
+                            continue
+                        break
+                    if j + 1 < len(tokens) and tokens[j] == "pr":
+                        subcmd = tokens[j + 1]
+                        if subcmd in _ACTIONABLE_GH_PR_SUBCOMMANDS:
+                            is_gh_pr = True
+                            seg_actionable = True
+                            if subcmd in _OUTPUT_URL_GH_PR_SUBCOMMANDS:
+                                allow_output_urls = True
+                    break
+                i += 1
+        if seg_actionable:
+            actionable_segments.append(seg)
+    return is_gh_pr, is_git_push, allow_output_urls, actionable_segments
+
+
+def record_pr_activity(state, *, event, tool_name, tool_args, cwd="", output_text="", now=None, failed=False, wake=True):
+    """Record explicit PR URLs, actionable gh pr / git push repo roots, modes, and wake timestamps into hook state."""
     if not isinstance(state, dict):
         return False
     tool_lower = str(tool_name or "").strip().lower()
@@ -343,10 +398,14 @@ def record_pr_activity(state, *, event, tool_name, tool_args, cwd="", output_tex
         if resolved_cwd:
             effective_cwd = resolved_cwd
 
+    is_gh_pr, is_git_push, allow_output_urls, actionable_segments = _inspect_pr_command(cmd)
+    if not (is_gh_pr or is_git_push):
+        return False
+
     prs = []
-    if cmd:
-        prs.extend(extract_pr_urls(cmd))
-    if isinstance(output_text, str) and output_text:
+    for seg in actionable_segments:
+        prs.extend(extract_pr_urls(seg))
+    if allow_output_urls and isinstance(output_text, str) and output_text:
         prs.extend(extract_pr_urls(output_text))
     if prs:
         merged_prs, prs_changed, _ = _merge_recent_list(state.get("trackedPrs"), prs, MAX_TRACKED_PRS)
@@ -354,34 +413,31 @@ def record_pr_activity(state, *, event, tool_name, tool_args, cwd="", output_tex
             state["trackedPrs"] = merged_prs
             changed = True
 
-    is_gh_pr = bool(cmd and GH_PR_CMD_RE.search(cmd))
-    is_git_push = bool(cmd and GIT_PUSH_CMD_RE.search(cmd))
-    if is_gh_pr or is_git_push:
-        roots = extract_command_repo_roots(cmd, effective_cwd)
-        if roots:
-            merged_repos, repos_changed, _ = _merge_recent_list(state.get("trackedRepos"), roots, MAX_TRACKED_REPOS)
-            if repos_changed:
-                state["trackedRepos"] = merged_repos
-                changed = True
-            modes = state.get("prRepoModes")
-            if not isinstance(modes, dict):
-                modes = {}
-                state["prRepoModes"] = modes
-            for root in roots:
-                if is_gh_pr:
-                    if modes.get(root) != "gh_pr":
-                        modes[root] = "gh_pr"
-                        changed = True
-                elif modes.get(root) != "gh_pr" and modes.get(root) != "git_push":
-                    modes[root] = "git_push"
+    roots = extract_command_repo_roots(cmd, effective_cwd)
+    if roots:
+        merged_repos, repos_changed, _ = _merge_recent_list(state.get("trackedRepos"), roots, MAX_TRACKED_REPOS)
+        if repos_changed:
+            state["trackedRepos"] = merged_repos
+            changed = True
+        modes = state.get("prRepoModes")
+        if not isinstance(modes, dict):
+            modes = {}
+            state["prRepoModes"] = modes
+        for root in roots:
+            if is_gh_pr:
+                if modes.get(root) != "gh_pr":
+                    modes[root] = "gh_pr"
                     changed = True
-            active_repos = set(state.get("trackedRepos") or ())
-            for stale_repo in [r for r in modes if r not in active_repos]:
-                del modes[stale_repo]
+            elif modes.get(root) != "gh_pr" and modes.get(root) != "git_push":
+                modes[root] = "git_push"
                 changed = True
+        active_repos = set(state.get("trackedRepos") or ())
+        for stale_repo in [r for r in modes if r not in active_repos]:
+            del modes[stale_repo]
+            changed = True
 
-    should_wake = bool(prs) or ((is_gh_pr or is_git_push) and not failed)
-    if event == "PostToolUse" and should_wake:
+    should_wake = bool(prs) or not failed
+    if wake and event == "PostToolUse" and should_wake:
         prev_wake = float(state.get("prWakeAt") or 0.0)
         if now >= prev_wake:
             state["prWakeAt"] = now
@@ -1224,40 +1280,50 @@ def reconcile_transcript(state, records=None, now=None):
     if _discover_subagents_from_transcript(state, records, by_subagent_id, now):
         changed = True
 
-    # Backfill trackedPrs / trackedRepos / prRepoModes from command tool calls and their outputs.
+    # Backfill trackedPrs / trackedRepos / prRepoModes from actionable PR command tool calls and their outputs.
     transcript_cwd = state.get("cwd") or ""
-    pending_tool_names = []
+    pending_tool_calls = []
     for record in records:
         rtype = record.get("type") or ""
         if rtype == "PLANNER_RESPONSE":
-            pending_tool_names.clear()
+            pending_tool_calls.clear()
             for call in record.get("tool_calls") or []:
                 if not isinstance(call, dict) or not call.get("name"):
                     continue
                 cname = str(call.get("name") or "")
-                pending_tool_names.append(cname.strip().lower())
+                cargs = call.get("args") or {}
+                pending_tool_calls.append((cname, cargs))
                 if cname.strip().lower() in _PR_COMMAND_TOOLS:
                     if record_pr_activity(
                         state,
                         event="PreToolUse",
                         tool_name=cname,
-                        tool_args=call.get("args") or {},
+                        tool_args=cargs,
                         cwd=transcript_cwd,
                         now=now,
+                        wake=False,
                     ):
                         changed = True
         elif rtype == "GENERIC":
-            matched_tool = pending_tool_names.pop(0) if pending_tool_names else ""
-            if matched_tool and matched_tool not in _PR_COMMAND_TOOLS:
+            matched_tool, matched_args = pending_tool_calls.pop(0) if pending_tool_calls else ("", {})
+            if matched_tool.strip().lower() not in _PR_COMMAND_TOOLS:
                 continue
             content = record.get("content") or ""
             if isinstance(content, str) and content:
-                prs = extract_pr_urls(content)
-                if prs:
-                    merged_prs, prs_changed, _ = _merge_recent_list(state.get("trackedPrs"), prs, MAX_TRACKED_PRS)
-                    if prs_changed:
-                        state["trackedPrs"] = merged_prs
-                        changed = True
+                m_exit = EXIT_CODE_RE.search(content)
+                cmd_failed = bool(m_exit and int(m_exit.group(1)) != 0)
+                if record_pr_activity(
+                    state,
+                    event="PostToolUse",
+                    tool_name=matched_tool,
+                    tool_args=matched_args,
+                    cwd=transcript_cwd,
+                    output_text=content,
+                    now=now,
+                    failed=cmd_failed,
+                    wake=False,
+                ):
+                    changed = True
 
     return changed
 

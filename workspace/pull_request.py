@@ -453,6 +453,56 @@ def _snippet(body, limit=220):
     return cleaned[:limit - 1] + "…"
 
 
+def _parse_gh_hosts_yml(text):
+    """Parse active GitHub username per host from gh CLI hosts.yml without reading tokens."""
+    users = {}
+    if not isinstance(text, str) or not text:
+        return users
+    current_host = None
+    field_indent = None
+    in_users_block = False
+    users_child_indent = None
+    fallback_user = {}
+    for raw_line in text.splitlines():
+        stripped = raw_line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(raw_line) - len(raw_line.lstrip(" "))
+        if indent == 0:
+            if stripped.endswith(":"):
+                host = stripped[:-1].strip().strip("'\"").lower()
+                current_host = host or None
+                field_indent = None
+                in_users_block = False
+                users_child_indent = None
+            else:
+                current_host = None
+            continue
+        if not current_host:
+            continue
+        if field_indent is None:
+            field_indent = indent
+        if indent == field_indent:
+            in_users_block = False
+            users_child_indent = None
+            if stripped.startswith("user:"):
+                val = stripped.split(":", 1)[1].strip().strip("'\"")
+                if val:
+                    users[current_host] = val
+            elif stripped == "users:":
+                in_users_block = True
+        elif in_users_block and indent > field_indent:
+            if users_child_indent is None:
+                users_child_indent = indent
+            if indent == users_child_indent and stripped.endswith(":"):
+                candidate = stripped[:-1].strip().strip("'\"")
+                if candidate and current_host not in fallback_user:
+                    fallback_user[current_host] = candidate
+    for host, login in fallback_user.items():
+        users.setdefault(host, login)
+    return users
+
+
 class PullRequestObserver:
     """Thread-safe observer and cache for single- and multi-repo pull requests."""
 
@@ -465,7 +515,10 @@ class PullRequestObserver:
         self._remotes_cache = {}   # root -> (has_remote: bool, checked_at: float)
         self._remote_repos = {}    # root -> (set[(host, owner, repo)], checked_at: float)
         self._bound_prs = {}       # url -> {"url": url, "checkoutRoot": str}
+        self._ignored_pr_urls = set()  # PR URLs rejected (e.g. foreign author) in current session
         self._probed_repos = {}    # repo_root -> float wake_at
+        self._hosts_yml_cache = {} # path_str -> (mtime_ns, size, dict[host_lower, login])
+        self._viewer_api_cache = {}  # host_lower -> (login, checked_at)
         self._session_token = ""
         self._unchanged_polls = 0
         self._error_streak = 0
@@ -474,6 +527,7 @@ class PullRequestObserver:
     def reset(self):
         with self._lock:
             self._bound_prs = {}
+            self._ignored_pr_urls = set()
             self._probed_repos = {}
             self._by_key = {}
             self._ordered_keys = []
@@ -602,6 +656,80 @@ class PullRequestObserver:
         if root:
             kwargs["cwd"] = root
         return subprocess.run(args, **kwargs)
+
+    def _viewer_login(self, hostname, env):
+        """Resolve the authenticated gh username for `hostname` from hosts.yml (or cached gh api for token auth)."""
+        host = (hostname or "github.com").lower()
+        if not isinstance(env, dict):
+            return ""
+        candidates = []
+        gh_cfg = env.get("GH_CONFIG_DIR")
+        if isinstance(gh_cfg, str) and gh_cfg:
+            candidates.append(Path(gh_cfg) / "hosts.yml")
+        xdg = env.get("XDG_CONFIG_HOME")
+        if isinstance(xdg, str) and xdg:
+            candidates.append(Path(xdg) / "gh" / "hosts.yml")
+        home = env.get("HOME")
+        if isinstance(home, str) and home:
+            candidates.append(Path(home) / ".config" / "gh" / "hosts.yml")
+            candidates.append(Path(home) / "Library" / "Application Support" / "gh" / "hosts.yml")
+
+        seen_paths = set()
+        for path in candidates:
+            path_str = str(path)
+            if path_str in seen_paths:
+                continue
+            seen_paths.add(path_str)
+            try:
+                info = path.stat()
+            except OSError:
+                continue
+            stamp = (info.st_mtime_ns, info.st_size)
+            with self._lock:
+                cached = self._hosts_yml_cache.get(path_str)
+            if cached is not None and cached[0] == stamp[0] and cached[1] == stamp[1]:
+                mapping = cached[2]
+            else:
+                try:
+                    raw_text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                mapping = _parse_gh_hosts_yml(raw_text)
+                with self._lock:
+                    self._hosts_yml_cache[path_str] = (stamp[0], stamp[1], mapping)
+            login = mapping.get(host, "")
+            if login:
+                return login
+
+        has_token_env = any(isinstance(env.get(k), str) and env.get(k) for k in ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN"))
+        if not has_token_env:
+            return ""
+        now = time.monotonic()
+        with self._lock:
+            api_cached = self._viewer_api_cache.get(host)
+            if api_cached is not None and (now - api_cached[1]) < 300.0:
+                return api_cached[0]
+        cmd = ["gh", "api"]
+        if host != "github.com":
+            cmd += ["--hostname", host]
+        cmd += ["user", "--jq", ".login"]
+        login = ""
+        try:
+            res = self._run_gh(cmd, None, env, timeout=4)
+            if res.returncode == 0:
+                login = res.stdout.decode("utf-8", "replace").strip().splitlines()[0].strip() if res.stdout else ""
+        except (OSError, subprocess.TimeoutExpired, IndexError):
+            login = ""
+        with self._lock:
+            self._viewer_api_cache[host] = (login, now)
+        return login
+
+    def _is_own_pr(self, raw, hostname, env):
+        viewer = self._viewer_login(hostname, env)
+        if not viewer:
+            return True
+        author = _author_login(raw.get("author"))
+        return bool(author) and author.lower() == viewer.lower()
 
     def _fetch_threads(self, root, env, hostname, owner, repo, number, pr_url):
         if not owner or not repo or not number:
@@ -788,7 +916,8 @@ class PullRequestObserver:
             return self._handle_transient_error(branch, "Unexpected gh pr view payload", force)
 
         head_ref = str(raw.get("headRefName") or "")
-        if head_ref != branch:
+        pr_host = _parse_pr_url(raw.get("url") or "")[0] or "github.com"
+        if head_ref != branch or not self._is_own_pr(raw, pr_host, env):
             with self._lock:
                 removed = self._cache.pop(branch, None)
                 if removed and removed["summary"].get("key"):
@@ -910,7 +1039,7 @@ class PullRequestObserver:
                 hostname, owner, repo, number = _parse_pr_url(pr_url)
                 if not (owner and repo and number):
                     continue
-                if pr_url not in self._bound_prs:
+                if pr_url not in self._bound_prs and pr_url not in self._ignored_pr_urls:
                     self._bound_prs[pr_url] = {"url": pr_url, "checkoutRoot": ""}
                     newly_bound_urls.add(pr_url)
 
@@ -951,6 +1080,9 @@ class PullRequestObserver:
                 had_error = True
                 return
             if raw is None:
+                return
+            pr_host = _parse_pr_url(raw.get("url") or "")[0] or "github.com"
+            if not self._is_own_pr(raw, pr_host, env):
                 return
             norm_state = _normalize_state(raw.get("state"), raw.get("isDraft"))
             if mode == "git_push" and norm_state not in ("open", "draft"):
@@ -1055,6 +1187,12 @@ class PullRequestObserver:
                     })
                 continue
             if raw is None:
+                continue
+            pr_host = _parse_pr_url(raw.get("url") or bound_url)[0] or hostname or "github.com"
+            if not self._is_own_pr(raw, pr_host, env):
+                with self._lock:
+                    self._bound_prs.pop(bound_url, None)
+                    self._ignored_pr_urls.add(bound_url)
                 continue
 
             matched_root = bound_root

@@ -792,6 +792,89 @@ class PullRequestObserverTests(unittest.TestCase):
             self.assertEqual(self.observer.fetch_all(new_targets, self.env), [])
             self.assertEqual(self.observer.cached_summaries(), [])
 
+    def test_author_ownership_filters_out_other_users_prs_and_caches_ignored(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            gh_dir = Path(tmp)
+            (gh_dir / "hosts.yml").write_text(
+                "github.com:\n"
+                "    git_protocol: https\n"
+                "    users:\n"
+                "        HanryYu:\n"
+                "            oauth_token: gho_redacted\n"
+                "    user: HanryYu\n"
+                "git.corp.example.com:\n"
+                "    users:\n"
+                "        henry-corp:\n"
+                "            oauth_token: gho_corp\n",
+                encoding="utf-8",
+            )
+            env = {"PATH": "/usr/bin:/bin", "GH_CONFIG_DIR": str(gh_dir)}
+
+            own_pr = _sample_pr_json(
+                number=100, title="My own PR", author={"login": "hanryyu"},
+                url="https://github.com/beejmaxx/awesome-rex/pull/100",
+                statusCheckRollup=[{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+            )
+            other_pr = _sample_pr_json(
+                number=99, title="Someone else PR", author={"login": "yuyongyan29-dev"},
+                url="https://github.com/beejmaxx/awesome-rex/pull/99",
+            )
+            corp_own_pr = _sample_pr_json(
+                number=7, title="Corp PR", author={"login": "henry-corp"},
+                url="https://git.corp.example.com/team/app/pull/7",
+            )
+
+            fetched_urls = []
+
+            def fake_run(args, **kwargs):
+                if args[:3] == ["git", "--no-pager", "remote"]:
+                    return _completed(stdout="origin\n")
+                if args[:3] == ["gh", "pr", "view"]:
+                    if len(args) > 3 and args[3].startswith("https://"):
+                        url = args[3]
+                        fetched_urls.append(url)
+                        if url.endswith("/100"):
+                            return _completed(stdout=json.dumps(own_pr))
+                        if url.endswith("/99"):
+                            return _completed(stdout=json.dumps(other_pr))
+                        if url.endswith("/7"):
+                            return _completed(stdout=json.dumps(corp_own_pr))
+                    return _completed(stdout=json.dumps(other_pr))
+                if args[:3] == ["gh", "api", "graphql"]:
+                    return _completed(stdout=json.dumps({"data": {}}))
+                return _completed(stdout="")
+
+            targets = {
+                "session_token": "sess-own",
+                "pr_urls": [
+                    "https://github.com/beejmaxx/awesome-rex/pull/99",
+                    "https://github.com/beejmaxx/awesome-rex/pull/100",
+                    "https://git.corp.example.com/team/app/pull/7",
+                ],
+                "probe_repos": [],
+                "repo_modes": {},
+                "wake_at": 10.0,
+                "workspace_cwd": "/ws",
+            }
+            with mock.patch.object(pull_request.shutil, "which", return_value="/usr/bin/gh"), \
+                 mock.patch.object(pull_request.subprocess, "run", side_effect=fake_run):
+                # fetch() rejects someone else's PR on checkout branch
+                self.assertIsNone(self.observer.fetch("/repo", "feat/pr-sidebar", "abc", env))
+
+                # fetch_all() keeps only HanryYu & henry-corp PRs, drops #99
+                details = self.observer.fetch_all(targets, env)
+                self.assertEqual([d["key"] for d in details], [
+                    "beejmaxx/awesome-rex#100",
+                    "git.corp.example.com/team/app#7",
+                ])
+
+                # Subsequent poll must NOT re-fetch rejected foreign PR #99
+                fetched_urls.clear()
+                self.observer.fetch_all(targets, env)
+                self.assertNotIn("https://github.com/beejmaxx/awesome-rex/pull/99", fetched_urls)
+                self.assertIn("https://github.com/beejmaxx/awesome-rex/pull/100", fetched_urls)
+
 
 if __name__ == "__main__":
     unittest.main()

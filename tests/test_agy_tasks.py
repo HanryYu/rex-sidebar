@@ -661,6 +661,50 @@ class AgyTasksHookTests(unittest.TestCase):
         self.assertEqual(state["prRepoModes"], {repo_a_real: "git_push"})
         self.assertEqual(state["trackedPrs"], ["https://github.com/org/b2b_agent/pull/101"])
 
+        # Non-actionable commands (gh pr list, gh pr status, gh api, curl, cat) and gh pr view body URLs must NOT pollute trackedPrs
+        clean_state = {"v": 1, "conversationId": new_conv, "artifactDir": str(self.artifact_dir), "cwd": str(self.root), "tasks": {}}
+        for cmd, out in (
+            ("gh pr list --repo beejmaxx/awesome-rex --state all --limit 5", "https://github.com/beejmaxx/awesome-rex/pull/99\nhttps://github.com/beejmaxx/awesome-rex/pull/98\n"),
+            ("gh pr status", "https://github.com/org/other/pull/12\n"),
+            ("gh api repos/beejmaxx/awesome-rex/pulls", '{"html_url":"https://github.com/beejmaxx/awesome-rex/pull/70"}'),
+            ("curl -fsSI https://github.com/org/other/pull/19", "https://github.com/org/other/pull/19"),
+        ):
+            self.assertFalse(agy_tasks.record_pr_activity(
+                clean_state, event="PostToolUse", tool_name="run_command",
+                tool_args={"CommandLine": cmd}, cwd=str(repo_a), output_text=out, now=320.0,
+            ))
+        self.assertNotIn("trackedPrs", clean_state)
+        self.assertNotIn("trackedRepos", clean_state)
+        self.assertNotIn("prWakeAt", clean_state)
+
+        # gh pr view stdout mentioning another PR in body/comments must NOT scrape that incidental URL
+        self.assertTrue(agy_tasks.record_pr_activity(
+            clean_state, event="PostToolUse", tool_name="run_command",
+            tool_args={"CommandLine": "cd b2b_agent && gh pr view 88 --repo org/b2b_agent"},
+            cwd=str(self.root),
+            output_text="See also https://github.com/bedirhangull/rex-plugin-registry/pull/19 for context\n",
+            now=330.0,
+        ))
+        self.assertEqual(clean_state["trackedPrs"], ["https://github.com/org/b2b_agent/pull/88"])
+
+        # reconcile_transcript also ignores gh pr list and gh api outputs
+        tx_noisy = [
+            {
+                "step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE",
+                "tool_calls": [
+                    {"name": "run_command", "args": {"CommandLine": '"gh pr list --repo beejmaxx/awesome-rex --limit 5"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"gh api repos/beejmaxx/awesome-rex/pulls"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"gh pr create --repo beejmaxx/awesome-rex --title test"'}},
+                ],
+            },
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "content": "https://github.com/beejmaxx/awesome-rex/pull/99"},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "https://github.com/beejmaxx/awesome-rex/pull/98"},
+            {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "https://github.com/beejmaxx/awesome-rex/pull/100\n"},
+        ]
+        tx_state = {"v": 1, "conversationId": new_conv, "artifactDir": str(self.artifact_dir), "cwd": str(self.root), "tasks": {}}
+        self.assertTrue(agy_tasks.reconcile_transcript(tx_state, records=tx_noisy, now=340.0))
+        self.assertEqual(tx_state["trackedPrs"], ["https://github.com/beejmaxx/awesome-rex/pull/100"])
+
 
 if __name__ == "__main__":
     unittest.main()
