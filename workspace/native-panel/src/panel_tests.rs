@@ -316,23 +316,50 @@ fn companions_views_and_interactive_script_panes_dispatch_exact_actions() {
 }
 
 #[test]
-fn agy_tasks_appear_under_running_and_open_preview_without_draft_button() {
-    let mut f = Fixture::new(40, 30);
+fn agy_tasks_appear_under_running_and_subagents_under_subagents_group() {
+    let mut f = Fixture::new(42, 30);
     f.snapshot["provider"] = json!("agy");
+    f.snapshot["agents"] = json!([]);
     f.snapshot["project"]["agentTasks"] = json!([
         {"id": "agy-123", "label": "Run backend tests", "command": "cargo test", "cwd": "/project",
          "pid": 4242, "started": "Fri Dec 5 01:00:00 2026", "elapsed": "05:12", "detail": "05:12",
          "state": "running", "kind": "command", "stoppable": true},
-        {"id": "agy-sub", "label": "Codebase Researcher", "command": "Audit hooks", "cwd": "/project",
+        {"id": "agy-sub-legacy", "label": "Legacy Subagent", "command": "Audit", "cwd": "/project",
          "detail": "agent", "state": "running", "kind": "subagent", "stoppable": false}
+    ]);
+    f.snapshot["project"]["subagents"] = json!([
+        {"id": "agy-sub", "label": "Codebase Researcher", "command": "Audit hooks", "cwd": "/project",
+         "detail": "2/5", "activity": "● Inspecting hook lifecycle", "stepsDone": 2, "stepsTotal": 5,
+         "elapsed": "03:10", "state": "running", "kind": "subagent", "stoppable": false},
+        {"id": "agy-sub-done", "label": "Security Auditor", "command": "Review auth", "cwd": "/project",
+         "detail": "done", "activity": "▸ All checks passed", "stepsDone": 3, "stepsTotal": 3,
+         "elapsed": "01:45", "state": "done", "kind": "subagent", "stoppable": false}
     ]);
     f.refresh();
     assert!(!f.screen().contains("AGY /tasks"));
-    assert!(f.screen().contains("Running · 2"));
+    assert!(f.screen().contains("Subagents"));
+    assert!(f.screen().contains("Codebase Researcher"));
+    assert!(f.screen().contains("2/5"));
+    assert!(f.screen().contains("Security Auditor"));
+    assert!(f.screen().contains("done"));
+    assert!(f.screen().contains("Legacy Subagent"));
+    assert!(f.screen().contains("Running · 1"));
     assert!(f.screen().contains("05:12"));
-    assert!(f.screen().contains("agent"));
     assert_eq!(f.click("Run backend tests"), Some(json!({"type":"open-agent-task","id":"agy-123"})));
     assert_eq!(f.click("Codebase Researcher"), Some(json!({"type":"open-agent-task","id":"agy-sub"})));
+    assert_eq!(f.click("Security Auditor"), Some(json!({"type":"open-agent-task","id":"agy-sub-done"})));
+    // Keyboard focus on a subagent previews its current activity in the footer.
+    for _ in 0..12 {
+        if f.lines().last().unwrap().contains("Inspecting hook lifecycle") { break; }
+        f.key(KeyCode::Up);
+    }
+    assert!(f.lines().last().unwrap().contains("Inspecting hook lifecycle"));
+    // Disabling the subagents entry hides AGY subagents cleanly.
+    f.snapshot["project"]["entries"] = json!(["editor", "changes", "tasks"]);
+    f.refresh();
+    assert!(!f.screen().contains("Subagents"));
+    assert!(!f.screen().contains("Codebase Researcher"));
+    assert!(f.screen().contains("Running · 1"));
 }
 
 #[test]
@@ -391,4 +418,242 @@ fn open_picker_supports_split_click_finder_and_default_switching() {
     assert!(s.screen().contains("○ Ghostty"));
     assert!(!s.screen().contains("VS Code"));
     assert_eq!(s.click("○ Antigravity"), Some(json!({"type":"set-editor","id":"antigravity"})));
+}
+
+#[test]
+fn pr_sidebar_rows_settings_toggle_and_narrow_layout() {
+    let mut f = Fixture::new(40, 28);
+    f.snapshot["project"]["pr"] = json!({
+        "number": 42,
+        "title": "Add PR panel view",
+        "state": "open",
+        "baseRefName": "main",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "CHANGES_REQUESTED",
+        "checks": {"total": 4, "passed": 3, "failed": 1, "pending": 0},
+        "comments": {"total": 5, "unresolved": 2}
+    });
+    f.refresh();
+
+    // Primary PR row, indented title, and secondary status row appear above Changes.
+    let pr_row = f.row("PR #42 · Open");
+    let title_row = f.row("Add PR panel view");
+    let status_row = f.row("Changes requested · 2 unresolved");
+    let changes_row = f.row("Changes ·");
+    assert!(pr_row < title_row && title_row < status_row && status_row < changes_row);
+    assert!(f.lines()[pr_row as usize].trim_end().ends_with("✗ 3/4"));
+    assert_eq!(f.click("PR #42 · Open"), Some(json!({"type":"open-pr"})));
+
+    // Focusing PR row via keyboard shows PR title in footer.
+    f.key(KeyCode::Down);
+    f.key(KeyCode::Up);
+    assert!(f.lines().last().unwrap().contains("Add PR panel view"));
+
+    // Conflicts take top priority on detail and status.
+    f.terminal.backend_mut().resize(56, 28);
+    f.snapshot["project"]["pr"]["mergeable"] = json!("CONFLICTING");
+    f.refresh();
+    let pr_row = f.row("PR #42 · Open");
+    assert!(f.lines()[pr_row as usize].trim_end().ends_with("conflicts"));
+    assert!(f.screen().contains("Conflicts · Changes requested · 2 unresolved"));
+    f.terminal.backend_mut().resize(40, 28);
+
+    // Merged PR with passing checks and approved review.
+    f.snapshot["project"]["pr"] = json!({
+        "number": 99,
+        "title": "",
+        "state": "merged",
+        "baseRefName": "main",
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "APPROVED",
+        "checks": {"total": 2, "passed": 2, "failed": 0, "pending": 0},
+        "comments": {"total": 1, "unresolved": 0}
+    });
+    f.refresh();
+    let pr_row = f.row("PR #99 · Merged");
+    assert!(f.lines()[pr_row as usize].trim_end().ends_with("✓ 2/2"));
+    assert!(f.screen().contains("Approved · 1 comment"));
+
+    // Narrow layout preserves PR label before right-aligned status.
+    f.terminal.backend_mut().resize(18, 28);
+    f.redraw();
+    let pr_row = f.row("PR #99");
+    assert!(f.lines()[pr_row as usize].contains("PR #99"));
+
+    // Disabling "pr" entry hides PR section completely.
+    f.terminal.backend_mut().resize(40, 28);
+    f.snapshot["project"]["entries"] = json!(["editor", "changes", "commit"]);
+    f.refresh();
+    assert!(!f.screen().contains("PR #99"));
+
+    // Settings screen includes "Pull request" entry right after "Commit staged".
+    let mut s = Fixture::new(40, 32);
+    s.panel = Panel::settings();
+    s.snapshot = json!({"v":2, "autoShow":["agy"], "editor":"auto", "entries":["changes", "pr"]});
+    s.refresh();
+    let commit_row = s.row("Commit staged");
+    let pr_toggle_row = s.row("☑ Pull request");
+    assert_eq!(pr_toggle_row, commit_row + 1);
+    assert_eq!(s.click("☑ Pull request"), Some(json!({"type":"toggle-entry","id":"pr"})));
+}
+
+#[test]
+fn multi_repo_parent_directory_renders_prs_group_folding_and_ids() {
+    let mut f = Fixture::new(48, 30);
+    f.snapshot["project"]["cwd"] = json!("/workspace/parent");
+    f.snapshot["project"]["git"] = json!(false);
+    f.snapshot["project"]["prs"] = json!([
+        {
+            "key": "org/biz-tenon#42",
+            "repo": "biz-tenon",
+            "repoFullName": "org/biz-tenon",
+            "number": 42,
+            "title": "Wire multi-PR sidebar",
+            "state": "open",
+            "baseRefName": "main",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "checks": {"total": 4, "passed": 3, "failed": 1, "pending": 0},
+            "comments": {"total": 3, "unresolved": 1}
+        },
+        {
+            "key": "org/b2b_agent#88",
+            "repo": "b2b_agent",
+            "repoFullName": "org/b2b_agent",
+            "number": 88,
+            "title": "Add agent PR endpoint",
+            "state": "open",
+            "baseRefName": "main",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "APPROVED",
+            "checks": {"total": 2, "passed": 2, "failed": 0, "pending": 0},
+            "comments": {"total": 1, "unresolved": 0}
+        }
+    ]);
+    f.refresh();
+
+    // Non-git parent directory hides local git rows but still renders Pull requests group.
+    assert!(!f.screen().contains("Changes ·"));
+    assert!(!f.screen().contains("Commit staged"));
+    let group_row = f.row("Pull requests");
+    let first_pr_row = f.row("biz-tenon #42 · Open");
+    let second_pr_row = f.row("b2b_agent #88 · Open");
+    assert!(group_row < first_pr_row && first_pr_row < second_pr_row);
+    assert!(f.lines()[group_row as usize].trim_end().ends_with('2'));
+    assert!(f.lines()[first_pr_row as usize].trim_end().ends_with("✗ 3/4"));
+    assert!(f.lines()[second_pr_row as usize].trim_end().ends_with("✓ 2/2"));
+    assert!(f.screen().contains("Wire multi-PR sidebar"));
+    assert!(f.screen().contains("Add agent PR endpoint"));
+
+    // Clicking a PR emits its unique key id.
+    assert_eq!(
+        f.click("b2b_agent #88 · Open"),
+        Some(json!({"type":"open-pr","id":"org/b2b_agent#88"}))
+    );
+
+    // Keyboard focus on a multi-PR row shows repoFullName: title in footer.
+    f.key(KeyCode::Up);
+    f.key(KeyCode::Down);
+    assert!(f.lines().last().unwrap().contains("org/b2b_agent: Add agent PR endpoint"));
+
+    // Folding and expanding the Pull requests group hides and restores PR rows.
+    assert_eq!(f.click("Pull requests"), None);
+    assert!(!f.screen().contains("biz-tenon #42"));
+    assert!(!f.screen().contains("b2b_agent #88"));
+    f.key(KeyCode::Right);
+    assert!(f.screen().contains("biz-tenon #42 · Open"));
+    assert!(f.screen().contains("b2b_agent #88 · Open"));
+}
+
+#[test]
+fn single_pr_from_different_repo_displays_repo_prefix_and_key() {
+    let mut f = Fixture::new(48, 28);
+    f.snapshot["project"]["cwd"] = json!("/workspace/biz-tenon");
+    f.snapshot["project"]["git"] = json!(false);
+    f.snapshot["project"]["prs"] = json!([
+        {
+            "key": "org/b2b_agent#88",
+            "repo": "b2b_agent",
+            "repoFullName": "org/b2b_agent",
+            "number": 88,
+            "title": "Sync agent tools",
+            "state": "open",
+            "baseRefName": "main",
+            "mergeable": "MERGEABLE",
+            "reviewDecision": "APPROVED",
+            "checks": {"total": 2, "passed": 2, "failed": 0, "pending": 0},
+            "comments": {"total": 0, "unresolved": 0}
+        }
+    ]);
+    f.refresh();
+
+    assert!(!f.screen().contains("Pull requests"));
+    assert!(f.screen().contains("b2b_agent #88 · Open"));
+    assert_eq!(
+        f.click("b2b_agent #88 · Open"),
+        Some(json!({"type":"open-pr","id":"org/b2b_agent#88"}))
+    );
+    f.key(KeyCode::Down);
+    f.key(KeyCode::Up);
+    assert!(f.lines().last().unwrap().contains("org/b2b_agent: Sync agent tools"));
+
+    // Single PR matching cwd_name preserves the classic "PR #N" label and title-only footer.
+    f.snapshot["project"]["prs"] = json!([
+        {
+            "key": "org/biz-tenon#42",
+            "repo": "biz-tenon",
+            "repoFullName": "org/biz-tenon",
+            "number": 42,
+            "title": "Local repo PR",
+            "state": "open"
+        }
+    ]);
+    f.refresh();
+    assert!(f.screen().contains("PR #42 · Open"));
+    assert!(!f.screen().contains("biz-tenon #42"));
+    assert_eq!(
+        f.click("PR #42 · Open"),
+        Some(json!({"type":"open-pr","id":"org/biz-tenon#42"}))
+    );
+    f.key(KeyCode::Down);
+    f.key(KeyCode::Up);
+    let footer = f.lines().last().unwrap().clone();
+    assert!(footer.contains("Local repo PR"));
+    assert!(!footer.contains("org/biz-tenon:"));
+}
+
+#[test]
+fn pressing_r_on_pr_row_refreshes_pr_and_ignores_non_pr_rows() {
+    let mut f = Fixture::new(40, 28);
+    f.snapshot["project"]["pr"] = json!({
+        "number": 42,
+        "title": "Add PR panel view",
+        "state": "open",
+        "baseRefName": "main"
+    });
+    f.refresh();
+
+    // Pressing 'r' on non-PR rows ("Open in Cursor", "Terminal") returns None.
+    assert_eq!(f.key(KeyCode::Char('r')), None);
+    f.key(KeyCode::Down); // Terminal
+    assert_eq!(f.key(KeyCode::Char('r')), None);
+
+    // Focus the PR row via keyboard and press 'r' to trigger refresh-pr.
+    f.key(KeyCode::Down); // PR #42 · Open
+    assert!(f.lines().last().unwrap().contains("Add PR panel view"));
+    assert_eq!(f.key(KeyCode::Char('r')), Some(json!({"type": "refresh-pr"})));
+    assert!(f.lines().last().unwrap().contains("Refreshing PR…"));
+
+    // Move focus to Changes (non-PR) and verify pressing 'r' returns None.
+    f.key(KeyCode::Down); // Changes
+    assert_eq!(f.key(KeyCode::Char('r')), None);
+
+    // When PR has no title, focusing the PR row falls back to "↵ PR details  r Refresh".
+    f.snapshot["project"]["pr"]["title"] = json!("");
+    f.snapshot["notice"] = json!("Done");
+    f.refresh();
+    f.snapshot["notice"] = json!("");
+    f.refresh();
+    f.key(KeyCode::Up); // Back to PR #42 · Open
+    assert!(f.lines().last().unwrap().contains("↵ PR details  r Refresh"));
 }

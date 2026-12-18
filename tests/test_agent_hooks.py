@@ -1,0 +1,429 @@
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+WORKSPACE = Path(__file__).resolve().parents[1] / "workspace"
+if str(WORKSPACE) not in sys.path:
+    sys.path.insert(0, str(WORKSPACE))
+
+import agent_hooks
+import project
+import worker
+
+
+class MultiAgentHooksTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="rex-agent-hooks-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.state_dir = self.root / "state"
+        self.state_dir.mkdir(mode=0o700)
+        self.block_id = "block:55555555-5555-4555-8555-555555555555"
+
+    def _write_jsonl(self, path, records):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("w", encoding="utf-8") as stream:
+            for item in records:
+                stream.write(json.dumps(item, ensure_ascii=False) + "\n")
+
+    def test_claude_code_subagent_lifecycle_transcript_and_background_bash(self):
+        parent_tx = self.root / "claude-proj/47572cb7-e524-4d63-93d6-8884c8d54716.jsonl"
+        sub_id = "a810da3dddacba4c0"
+        sub_tx = parent_tx.with_suffix("") / "subagents" / f"agent-{sub_id}.jsonl"
+        self._write_jsonl(sub_tx, [
+            {
+                "type": "user", "timestamp": "2026-12-10T10:00:00Z", "isSidechain": True, "agentId": sub_id,
+                "message": {"role": "user", "content": "Audit OAuth revocation paths"},
+            },
+            {
+                "type": "user", "timestamp": "2026-12-10T10:00:01Z", "isMeta": True,
+                "message": {"role": "user", "content": "<system-reminder>meta</system-reminder>"},
+            },
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:00:03Z",
+                "message": {
+                    "id": "msg_1", "role": "assistant", "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 3000, "cache_read_input_tokens": 9000, "output_tokens": 220},
+                    "content": [{"type": "thinking", "thinking": "Inspecting token revocation handlers."}],
+                },
+            },
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:00:04Z",
+                "message": {
+                    "id": "msg_1", "role": "assistant", "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 3000, "cache_read_input_tokens": 9000, "output_tokens": 220},
+                    "content": [
+                        {"type": "tool_use", "id": "tu_1", "name": "TodoWrite", "input": {"todos": [
+                            {"content": "Read OAuth controller", "status": "completed"},
+                            {"content": "Verify family revocation", "status": "in_progress"},
+                        ]}},
+                        {"type": "tool_use", "id": "tu_2", "name": "Read", "input": {"file_path": "/repo/src/oauth.ts"}},
+                    ],
+                },
+            },
+            {
+                "type": "user", "timestamp": "2026-12-10T10:00:05Z",
+                "message": {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_2", "content": "ok", "is_error": False},
+                ]},
+            },
+            {
+                "type": "assistant", "timestamp": "2026-12-10T10:00:08Z",
+                "message": {
+                    "id": "msg_2", "role": "assistant", "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 4000, "cache_read_input_tokens": 11000, "output_tokens": 180},
+                    "content": [{"type": "text", "text": "Found missing sid validation in oauth.ts."}],
+                },
+            },
+        ])
+
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "SessionStart", {
+                "session_id": "47572cb7-e524-4d63-93d6-8884c8d54716",
+                "transcript_path": str(parent_tx),
+                "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "PreToolUse", {
+                "session_id": "47572cb7-e524-4d63-93d6-8884c8d54716",
+                "tool_name": "Agent",
+                "tool_use_id": "call_agent_1",
+                "tool_input": {
+                    "description": "OAuth Security Auditor",
+                    "subagent_type": "Explore",
+                    "prompt": "Audit OAuth revocation paths",
+                    "run_in_background": True,
+                },
+                "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "SubagentStart", {
+                "session_id": "47572cb7-e524-4d63-93d6-8884c8d54716",
+                "agent_id": sub_id,
+                "agent_type": "Explore",
+                "transcript_path": str(parent_tx),
+                "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "PreToolUse", {
+                "session_id": "47572cb7-e524-4d63-93d6-8884c8d54716",
+                "tool_name": "Bash",
+                "tool_use_id": "call_bash_bg",
+                "tool_input": {"command": "npm run dev", "description": "Dev server", "run_in_background": True},
+                "cwd": str(self.root),
+            })
+
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-claude"),
+                provider="claude", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, b"", b"")):
+                tasks, subs, errors = proj._agent_observations()
+                self.assertEqual(errors, [])
+                self.assertEqual(len(tasks), 1)
+                self.assertEqual(tasks[0]["label"], "Dev server")
+                self.assertEqual(len(subs), 1)
+                sub = subs[0]
+                self.assertEqual(sub["label"], "OAuth Security Auditor")
+                self.assertEqual(sub["state"], "running")
+                self.assertEqual(sub["detail"], "1/2")
+                self.assertEqual(sub["model"], "claude-sonnet-4-6")
+                self.assertEqual(sub["logFile"], str(sub_tx))
+                self.assertEqual(sub["turnCount"], 2)
+                self.assertIn(sub_tx, proj.agy_watch_paths())
+
+                opened = proj.open_agent_task(sub["id"])
+                snap = proj.agent_task_snapshot(opened)
+                self.assertEqual(snap["stepsDone"], 1)
+                self.assertEqual(snap["stepsTotal"], 2)
+                self.assertIn("→ Read  src/oauth.ts  ✓", snap["text"])
+                self.assertIn("Found missing sid validation", snap["text"])
+                self.assertNotIn("system-reminder", snap["text"])
+
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "SubagentStop", {
+                "session_id": "47572cb7-e524-4d63-93d6-8884c8d54716",
+                "agent_id": sub_id,
+                "last_assistant_message": "Audit complete.",
+            })
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, b"", b"")):
+                _, subs, _ = proj._agent_observations()
+                self.assertEqual(subs[0]["state"], "done")
+                self.assertEqual(subs[0]["detail"], "done")
+
+            # SendMessage wakes the completed subagent back to running.
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "PreToolUse", {
+                "session_id": "47572cb7-e524-4d63-93d6-8884c8d54716",
+                "tool_name": "SendMessage",
+                "tool_use_id": "call_wake",
+                "tool_input": {"to": sub_id, "message": "Check token rotation too"},
+            })
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, b"", b"")):
+                _, subs, _ = proj._agent_observations()
+                self.assertEqual(subs[0]["state"], "running")
+
+    def test_codex_subagent_rollout_parsing_and_followup_lifecycle(self):
+        rollout = self.root / "codex-sessions/rollout-2026-12-10-01a24e42-17fd-7043-a723-32bc985cbb0f.jsonl"
+        sub_thread = "01a24e42-17fd-7043-a723-32bc985cbb0f"
+        self._write_jsonl(rollout, [
+            {"timestamp": "2026-12-10T11:00:00Z", "type": "session_meta", "payload": {"id": sub_thread, "cwd": str(self.root)}},
+            {"timestamp": "2026-12-10T11:00:01Z", "type": "turn_context", "payload": {"model": "gpt-6.1-terra"}},
+            {"timestamp": "2026-12-10T11:00:01Z", "type": "event_msg", "payload": {"type": "task_started"}},
+            {"timestamp": "2026-12-10T11:00:02Z", "type": "response_item", "payload": {
+                "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Implement cache invalidation"}],
+            }},
+            {"timestamp": "2026-12-10T11:00:03Z", "type": "response_item", "payload": {
+                "type": "function_call", "name": "update_plan", "call_id": "c1",
+                "arguments": json.dumps({"plan": [
+                    {"step": "Read cache module", "status": "completed"},
+                    {"step": "Patch invalidation", "status": "in_progress"},
+                    {"step": "Run tests", "status": "pending"},
+                ]}),
+            }},
+            {"timestamp": "2026-12-10T11:00:04Z", "type": "response_item", "payload": {
+                "type": "function_call", "name": "exec_command", "call_id": "c2",
+                "arguments": json.dumps({"cmd": "pytest tests/test_cache.py"}),
+            }},
+            {"timestamp": "2026-12-10T11:00:06Z", "type": "response_item", "payload": {
+                "type": "function_call_output", "call_id": "c2", "output": "Command exited with code 0",
+            }},
+            {"timestamp": "2026-12-10T11:00:08Z", "type": "token_usage_record", "payload": {
+                "model": "gpt-6.1-terra", "thread_token_usage": {"input_tokens": 18000, "output_tokens": 900},
+            }},
+            {"timestamp": "2026-12-10T11:00:09Z", "type": "response_item", "payload": {
+                "type": "message", "id": "m1", "role": "assistant",
+                "content": [{"type": "output_text", "text": "Cache unit tests passed."}],
+            }},
+        ])
+
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "SessionStart", {
+                "session_id": "root-thread-1", "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "PreToolUse", {
+                "session_id": "root-thread-1", "tool_name": "spawn_agent", "tool_use_id": "spawn_1",
+                "tool_input": {"role": "Cache Worker", "prompt": "Implement cache invalidation"},
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "SubagentStart", {
+                "session_id": sub_thread, "parent_thread_id": "root-thread-1", "agent_id": sub_thread,
+                "transcript_path": str(rollout), "cwd": str(self.root),
+            })
+
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-codex"),
+                provider="codex", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            _, subs, _ = proj._agent_observations()
+            self.assertEqual(len(subs), 1)
+            self.assertEqual(subs[0]["label"], "Cache Worker")
+            self.assertEqual(subs[0]["detail"], "1/3")
+            self.assertEqual(subs[0]["model"], "gpt-6.1-terra")
+
+            snap = proj.agent_task_snapshot(proj.open_agent_task(subs[0]["id"]))
+            self.assertEqual(snap["turnCount"], 1)
+            self.assertEqual(snap["stepsDone"], 1)
+            self.assertEqual(snap["stepsTotal"], 3)
+            self.assertIn("18.0k ctx", snap["tokens"])
+            self.assertIn("→ exec_command  pytest tests/test_cache.py  ✓", snap["text"])
+            self.assertIn("Cache unit tests passed.", snap["text"])
+
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "PreToolUse", {
+                "session_id": "root-thread-1", "tool_name": "close_agent", "tool_input": {"target": sub_thread},
+            })
+            _, subs, _ = proj._agent_observations()
+            self.assertEqual(subs[0]["state"], "stopped")
+
+    def test_opencode_pi_and_stock_omp_live_hook_events_without_transcript_files(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            # OpenCode child session with todos and tool calls (no transcript file required).
+            agent_hooks.handle_hook(str(self.state_dir), "opencode", "SessionStart", {"session_id": "oc-root", "cwd": str(self.root)})
+            agent_hooks.handle_hook(str(self.state_dir), "opencode", "SubagentStart", {
+                "session_id": "oc-sub-1", "parent_session_id": "oc-root", "agent_id": "oc-sub-1",
+                "label": "Docs Reviewer", "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "opencode", "TodoUpdate", {
+                "session_id": "oc-sub-1", "agent_id": "oc-sub-1",
+                "todos": [{"content": "Check README", "status": "done"}, {"content": "Fix links", "status": "in_progress"}],
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "opencode", "PreToolUse", {
+                "session_id": "oc-sub-1", "agent_id": "oc-sub-1", "tool_name": "read",
+                "tool_use_id": "c1", "tool_input": {"filePath": "/repo/README.md"},
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "opencode", "PostToolUse", {
+                "session_id": "oc-sub-1", "agent_id": "oc-sub-1", "tool_name": "read", "tool_use_id": "c1",
+            })
+
+            oc_proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-oc"),
+                provider="opencode", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(oc_proj.close)
+            _, oc_subs, _ = oc_proj._agent_observations()
+            self.assertEqual(len(oc_subs), 1)
+            self.assertEqual(oc_subs[0]["label"], "Docs Reviewer")
+            self.assertEqual(oc_subs[0]["detail"], "1/2")
+            oc_snap = oc_proj.agent_task_snapshot(oc_proj.open_agent_task(oc_subs[0]["id"]))
+            self.assertEqual(oc_snap["stepsDone"], 1)
+            self.assertEqual(oc_snap["stepsTotal"], 2)
+            self.assertIn("→ read  repo/README.md  ✓", oc_snap["text"])
+
+            # Pi extension subagent tool + stock OMP extension subagent.
+            agent_hooks.handle_hook(str(self.state_dir), "pi", "SessionStart", {"session_id": "pi-root", "cwd": str(self.root)})
+            agent_hooks.handle_hook(str(self.state_dir), "pi", "PreToolUse", {
+                "session_id": "pi-root", "tool_name": "subagent", "tool_use_id": "pi-sub-call",
+                "tool_input": {"agent": "scout", "task": "Inspect build scripts"},
+            })
+            pi_proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-pi"),
+                provider="pi", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(pi_proj.close)
+            _, pi_subs, _ = pi_proj._agent_observations()
+            self.assertEqual(len(pi_subs), 1)
+            self.assertEqual(pi_subs[0]["label"], "scout")
+
+            # Stock OMP (omp-cli) observes omp hooks; native rex-omp (provider="omp") stays untouched.
+            agent_hooks.handle_hook(str(self.state_dir), "omp", "SubagentStart", {
+                "session_id": "omp-sub-1", "parent_session_id": "omp-root", "is_subagent": True,
+                "label": "Test Runner", "cwd": str(self.root),
+            })
+            omp_cli_proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-omp-cli"),
+                provider="omp-cli", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(omp_cli_proj.close)
+            _, omp_cli_subs, _ = omp_cli_proj._agent_observations()
+            self.assertEqual(len(omp_cli_subs), 1)
+            self.assertEqual(omp_cli_subs[0]["label"], "Test Runner")
+
+            native_omp_proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-omp-native"),
+                provider="omp", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(native_omp_proj.close)
+            _, native_omp_subs, _ = native_omp_proj._agent_observations()
+            self.assertEqual(native_omp_subs, [])
+
+            # Worker ProjectSlot opens Claude/OpenCode subagent via open-agent-task.
+            source_root = self.root / "slot-root"
+            source_root.mkdir(mode=0o700)
+            slot = worker.ProjectSlot(
+                {"pid": os.getpid(), "sessionId": "oc-s1", "anchor": self.block_id, "provider": "opencode", "main": {"cwd": str(self.root)}},
+                source_root, 1, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(slot.project.close)
+            slot.snapshot = slot.project.refresh()
+            self.assertEqual(len(slot.snapshot["subagents"]), 1)
+            opened = slot.execute("open-agent-task", {"id": slot.snapshot["subagents"][0]["id"], "taskToken": 3})
+            self.assertEqual(opened["task"]["label"], "Docs Reviewer")
+
+    def test_pr_activity_tracking_for_root_subagent_and_omitted_post_tool_input(self):
+        repo_a = self.root / "b2b_agent"
+        repo_b = self.root / "tenon"
+        (repo_a / ".git").mkdir(parents=True)
+        (repo_b / ".git").mkdir(parents=True)
+        repo_a_real = os.path.realpath(str(repo_a))
+        repo_b_real = os.path.realpath(str(repo_b))
+
+        state = {}
+        # Root SessionStart
+        agent_hooks.apply_event(state, "claude", "SessionStart", {"session_id": "s1", "cwd": str(self.root)}, now=100.0)
+
+        # Root Edit / Write and ordinary git status/commit must NOT populate trackedRepos, prRepoModes, or prWakeAt
+        self.assertFalse(agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "tool_name": "Edit", "tool_use_id": "e1",
+            "tool_input": {"file_path": str(repo_a / "app.py")},
+        }, now=102.0))
+        self.assertFalse(agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "tool_name": "Write", "tool_use_id": "w1",
+            "tool_input": {"file_path": str(repo_b / "index.ts")},
+        }, now=103.0))
+        agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-0",
+            "tool_input": {"command": "cd b2b_agent && git status && git commit -m 'test'"},
+        }, now=104.0)
+        agent_hooks.apply_event(state, "claude", "PostToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-0",
+            "output": "nothing to commit",
+        }, now=105.0)
+        self.assertNotIn("trackedRepos", state)
+        self.assertNotIn("prRepoModes", state)
+        self.assertNotIn("prWakeAt", state)
+
+        # Failed git push (PostToolUseFailure) with no PR URL must NOT set prWakeAt
+        agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-fail",
+            "tool_input": {"command": "cd b2b_agent && git push origin feat/pr"},
+        }, now=108.0)
+        agent_hooks.apply_event(state, "claude", "PostToolUseFailure", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-fail",
+            "output": "fatal: rejected",
+        }, now=109.0)
+        self.assertEqual(state["trackedRepos"], [repo_a_real])
+        self.assertEqual(state["prRepoModes"], {repo_a_real: "git_push"})
+        self.assertNotIn("prWakeAt", state)
+
+        # OpenCode-style PreToolUse + PostToolUse where tool_input is omitted on PostToolUse
+        agent_hooks.apply_event(state, "opencode", "PreToolUse", {
+            "session_id": "s1", "tool_name": "bash", "tool_use_id": "cmd-1",
+            "tool_input": {"command": "cd b2b_agent && git push origin feat/pr"},
+        }, now=110.0)
+        self.assertNotIn("prWakeAt", state)
+        agent_hooks.apply_event(state, "opencode", "PostToolUse", {
+            "session_id": "s1", "tool_name": "bash", "tool_use_id": "cmd-1",
+            "output": "remote: https://github.com/org/b2b_agent/pull/88",
+        }, now=115.0)
+        self.assertEqual(state["trackedPrs"], ["https://github.com/org/b2b_agent/pull/88"])
+        self.assertEqual(state["prRepoModes"], {repo_a_real: "git_push"})
+        self.assertEqual(state["prWakeAt"], 115.0)
+
+        # gh pr checks upgrades repo_a from "git_push" -> "gh_pr" and never downgrades on later git push
+        agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-2",
+            "tool_input": {"command": "cd b2b_agent && gh pr checks"},
+        }, now=116.0)
+        agent_hooks.apply_event(state, "claude", "PostToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-2",
+            "output": "All checks passing",
+        }, now=117.0)
+        self.assertEqual(state["prRepoModes"][repo_a_real], "gh_pr")
+        self.assertEqual(state["prWakeAt"], 117.0)
+
+        agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-3",
+            "tool_input": {"command": "cd b2b_agent && git push"},
+        }, now=118.0)
+        agent_hooks.apply_event(state, "claude", "PostToolUse", {
+            "session_id": "s1", "tool_name": "Bash", "tool_use_id": "cmd-3",
+            "output": "ok",
+        }, now=119.0)
+        self.assertEqual(state["prRepoModes"][repo_a_real], "gh_pr")
+        self.assertEqual(state["prWakeAt"], 119.0)
+
+        # Subagent Bash also records repo & PR with "gh_pr" mode (even when PostToolUse omits tool_input)
+        agent_hooks.apply_event(state, "claude", "PreToolUse", {
+            "session_id": "s1", "agent_id": "sub-1", "tool_name": "Bash", "tool_use_id": "sc1",
+            "tool_input": {"command": "cd tenon && gh pr view 12 -R org/tenon"},
+        }, now=120.0)
+        agent_hooks.apply_event(state, "claude", "PostToolUse", {
+            "session_id": "s1", "agent_id": "sub-1", "tool_name": "Bash", "tool_use_id": "sc1",
+            "output": "title: Tenon PR",
+        }, now=125.0)
+        self.assertIn(repo_b_real, state["trackedRepos"])
+        self.assertEqual(state["prRepoModes"][repo_b_real], "gh_pr")
+        self.assertIn("https://github.com/org/tenon/pull/12", state["trackedPrs"])
+        self.assertEqual(state["prWakeAt"], 125.0)
+
+        # New root SessionStart clears trackedPrs, trackedRepos, prRepoModes, and prWakeAt
+        agent_hooks.apply_event(state, "claude", "SessionStart", {"session_id": "s2", "cwd": str(self.root)}, now=200.0)
+        self.assertNotIn("trackedPrs", state)
+        self.assertNotIn("trackedRepos", state)
+        self.assertNotIn("prRepoModes", state)
+        self.assertNotIn("prWakeAt", state)
+
+
+if __name__ == "__main__":
+    unittest.main()

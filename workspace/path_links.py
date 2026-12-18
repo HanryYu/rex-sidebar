@@ -126,6 +126,22 @@ def main(argv=None):
             mode = os.stat(result["local_path"]).st_mode
             if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
                 raise ValueError("Only regular files and directories can be opened")
+            md_preview = Path.home() / ".config/rex/rex-md-preview/preview.py"
+            if (
+                stat.S_ISREG(mode)
+                and Path(result["local_path"]).suffix.lower() in {".md", ".markdown", ".mkd", ".mdown"}
+                and md_preview.is_file()
+            ):
+                window_id = result.get("window_id")
+                preview_cmd = (
+                    ["/usr/bin/python3", "-B", str(md_preview), "open-window", request["session_id"], window_id, result["local_path"]]
+                    if isinstance(window_id, str) and window_id.startswith("window:")
+                    else ["/usr/bin/python3", "-B", str(md_preview), "open-block", request["session_id"], request["anchor"], result["local_path"]]
+                )
+                opened = subprocess.run(preview_cmd, check=False, capture_output=True, text=True, encoding="utf-8")
+                if opened.returncode == 0:
+                    print(json.dumps(result, ensure_ascii=False))
+                    return 0
             opened = subprocess.run(["/usr/bin/open", result["local_path"]], check=False,
                                     capture_output=True, text=True, encoding="utf-8")
             if opened.returncode:

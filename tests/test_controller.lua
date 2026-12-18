@@ -696,4 +696,214 @@ before_calls = #calls
 ok = pcall(actions.rex_sidebar_show.run, {session_id = "session"})
 check(not ok and #calls == before_calls, "missing exact anchor never requests another window's workspace")
 rex = native_rex
+local pr_fx = fixture(false)
+pr_fx.source.provider, pr_fx.source.agents = "codex", {}
+local pr_input = {canonical = false, echo = false}
+local pr_modes = {modes = {{number = 2004, set = true}}}
+local pr_proc = {foreground = {pid = 101}}
+local pr_delivered, pr_layers = {}, {}
+pr_fx.api.block.call = function(_, method)
+  if method == "process" then return clone(pr_proc) end
+  if method == "input_mode" then return clone(pr_input) end
+  if method == "modes" then return clone(pr_modes) end
+  error("Unexpected terminal request " .. method)
+end
+local pr_original_api = pr_fx.api.call
+pr_fx.api.call = function(method, args)
+  if method == "block.event" then
+    pr_delivered[#pr_delivered + 1] = clone(args)
+    return {}
+  end
+  if method == "session.new_layer" then
+    pr_layers[#pr_layers + 1] = clone(args)
+  end
+  return pr_original_api(method, args)
+end
+pr_fx.update()
+
+local function last_publish(messages, name)
+  for index = #messages, 1, -1 do
+    local msg = messages[index]
+    if msg.type == "publish" and msg.name == name then return msg.data end
+  end
+end
+
+for _, action in ipairs({"refresh-pr", "open-pr-url", "draft-pr", "select-pr"}) do
+  pr_fx.c:request {root = "/private/root", view = "preview", request = {type = action}}
+  check(pr_fx.state().notice_error == true and pr_fx.state().notice == "No pull request preview is open",
+    action .. " fails when no PR preview is open")
+end
+
+pr_fx.c:request {root = "/private/root", view = "panel", request = {type = "refresh-pr"}}
+local panel_refresh_cmd = pr_fx.messages[#pr_fx.messages]
+check(panel_refresh_cmd.type == "project" and panel_refresh_cmd.request.type == "refresh-pr",
+  "refresh-pr from panel forwards to project worker when sidebar is open")
+
+pr_fx.c:request {root = "/private/root", view = "panel", request = {type = "open-pr"}}
+local open_pr_cmd = pr_fx.messages[#pr_fx.messages]
+check(open_pr_cmd.type == "project" and open_pr_cmd.request.type == "open-pr" and open_pr_cmd.request.prToken == 1,
+  "open-pr from panel emits project request with prToken = 1")
+pr_fx.c:event {type = "response", root = "/private/root", event = {
+  type = "pr", prToken = 1, pr = {number = 42, title = "Add PR view", state = "OPEN"},
+}}
+local pr_state = pr_fx.state()
+local pr_block = pr_state.preview
+local pr_data = last_publish(pr_fx.messages, "pr.json")
+local ws_data = last_publish(pr_fx.messages, "workspace.json")
+local pr_layer_args = pr_layers[1]
+local pr_cmd = pr_layer_args and pr_layer_args.layout.block.options.command or {}
+check(pr_block ~= nil and pr_state.preview_kind == "pr" and ws_data and ws_data.previewKind == "pr",
+  "pr response opens floating preview and publishes previewKind = pr")
+check(pr_data and pr_data.v == 1 and pr_data.pr and pr_data.pr.number == 42,
+  "pr response writes pr.json")
+check(pr_layer_args and pr_layer_args.layout.block.label == "Pull Request"
+    and pr_cmd[1] == "/module/tui-entry" and pr_cmd[2] == "pr",
+  "PR floating layer uses label Pull Request and tui-entry pr command")
+
+pr_fx.view.windows[1].focused_block_id = "main"
+local layer_count_before = #pr_layers
+pr_fx.c:event {type = "response", root = "/private/root", event = {
+  type = "pr", prToken = 1, pr = {number = 42, title = "Add PR view", state = "OPEN", checks = "passing"},
+}}
+local pr_data_updated = last_publish(pr_fx.messages, "pr.json")
+check(#pr_layers == layer_count_before and pr_state.preview == pr_block
+    and pr_fx.view.windows[1].focused_block_id == "main"
+    and pr_data_updated and pr_data_updated.pr and pr_data_updated.pr.checks == "passing",
+  "subsequent pr response updates pr.json without creating another layer or stealing focus")
+
+for _, action in ipairs({"refresh-pr", "open-pr-url", "draft-pr"}) do
+  pr_fx.c:request {root = "/private/root", view = "preview", request = {type = action, mode = "ci"}}
+  local forwarded = pr_fx.messages[#pr_fx.messages]
+  check(forwarded.type == "project" and forwarded.request.type == action,
+    action .. " forwards to project worker when PR preview is open")
+end
+
+local msg_count_before_draft = #pr_fx.messages
+pr_fx.c:event {type = "response", root = "/private/root", event = {
+  type = "draft-input", text = "Please fix the failing CI check on PR #42", notice = "Drafted PR fix in agent",
+}}
+local sent_close_pr = false
+for index = msg_count_before_draft + 1, #pr_fx.messages do
+  local msg = pr_fx.messages[index]
+  if msg.type == "project" and msg.request and msg.request.type == "close-pr" and msg.request.prToken == 1 then
+    sent_close_pr = true
+  end
+end
+check(#pr_delivered == 1 and pr_delivered[1].block_id == "main"
+    and pr_delivered[1].event.type == "paste"
+    and pr_delivered[1].event.payload.text == "Please fix the failing CI check on PR #42",
+  "draft-input pastes text into the main anchor")
+check(pr_state.preview == nil and pr_state.preview_kind == nil and not pr_fx.locate(pr_block)
+    and sent_close_pr and pr_fx.view.windows[1].focused_block_id == "main",
+  "draft-input closes PR floating layer, sends close-pr, and leaves focus on main anchor")
+
+pr_fx.c:request {root = "/private/root", view = "panel", request = {type = "open-pr"}}
+local open_pr_cmd2 = pr_fx.messages[#pr_fx.messages]
+check(open_pr_cmd2.request.prToken == 2, "reopening PR increments prToken")
+pr_fx.c:event {type = "response", root = "/private/root", event = {
+  type = "pr", prToken = 2, pr = {number = 42, title = "Add PR view"},
+}}
+local pr_block2 = pr_state.preview
+check(pr_block2 ~= nil and pr_state.preview_kind == "pr", "second PR preview opens")
+local msg_count_before_close = #pr_fx.messages
+pr_fx.c:request {root = "/private/root", view = "preview", request = {type = "close-preview"}}
+local closed_pr2 = false
+for index = msg_count_before_close + 1, #pr_fx.messages do
+  local msg = pr_fx.messages[index]
+  if msg.type == "project" and msg.request and msg.request.type == "close-pr" and msg.request.prToken == 2 then
+    closed_pr2 = true
+  end
+end
+check(pr_state.preview == nil and not pr_fx.locate(pr_block2) and closed_pr2
+    and pr_fx.view.windows[1].focused_block_id == pr_state.panel,
+  "close-preview sends close-pr and returns focus to the panel")
+
+local stale_pr = fixture(false)
+stale_pr.view.windows[1].layers[#stale_pr.view.windows[1].layers + 1] = {
+  layer_id = "float-stale-pr",
+  blocks = {{block_id = "stale-pr", label = "Pull Request"}},
+  layout = block("stale-pr"),
+}
+stale_pr.api.block.call = function(_, _, args)
+  if args.block_id == "stale-pr" then return {foreground = {name = "zsh"}} end
+  return {foreground = {pid = 101}}
+end
+stale_pr.update()
+check(stale_pr.locate("stale-pr") == nil and stale_pr.state().panel ~= nil,
+  "stale Pull Request idle floating layer is reclaimed on show")
+
+do
+  local multi_pr = fixture(false)
+  multi_pr.source.provider, multi_pr.source.agents = "codex", {}
+  local multi_pr_layers = {}
+  local multi_pr_orig_api = multi_pr.api.call
+  multi_pr.api.call = function(method, args)
+    if method == "session.new_layer" then
+      multi_pr_layers[#multi_pr_layers + 1] = clone(args)
+    end
+    return multi_pr_orig_api(method, args)
+  end
+  multi_pr.update()
+  multi_pr.c:request {root = "/private/root", view = "preview", request = {type = "select-pr", id = "org/b2b_agent#88"}}
+  check(multi_pr.state().notice_error == true and multi_pr.state().notice == "No pull request preview is open",
+    "select-pr from preview errors when no PR preview is open")
+  multi_pr.c:request {root = "/private/root", view = "panel", request = {type = "open-pr", id = "org/b2b_agent#88"}}
+  local multi_open_cmd = multi_pr.messages[#multi_pr.messages]
+  check(multi_open_cmd.type == "project" and multi_open_cmd.request.type == "open-pr"
+      and multi_open_cmd.request.id == "org/b2b_agent#88" and multi_open_cmd.request.prToken == 1,
+    "open-pr with id forwards id and prToken to project worker")
+  local multi_prs = {
+    {key = "org/b2b_agent#88", repo = "b2b_agent", number = 88, title = "Agent PR"},
+    {key = "org/tenon#42", repo = "tenon", number = 42, title = "Tenon PR"},
+  }
+  multi_pr.c:event {type = "response", root = "/private/root", event = {
+    type = "pr", prToken = 1,
+    pr = {number = 88, title = "Agent PR", state = "OPEN"},
+    prs = multi_prs,
+    activeKey = "org/b2b_agent#88",
+  }}
+  local multi_state = multi_pr.state()
+  local multi_block = multi_state.preview
+  local multi_data = last_publish(multi_pr.messages, "pr.json")
+  check(multi_block ~= nil and multi_state.preview_kind == "pr" and #multi_pr_layers == 1,
+    "multi-PR response opens a floating PR layer")
+  check(multi_data and multi_data.v == 1 and multi_data.pr and multi_data.pr.number == 88
+      and type(multi_data.prs) == "table" and #multi_data.prs == 2
+      and multi_data.activeKey == "org/b2b_agent#88",
+    "multi-PR response writes pr, prs, and activeKey to pr.json")
+  multi_pr.view.windows[1].focused_block_id = "main"
+  local msg_count_before_switch = #multi_pr.messages
+  multi_pr.c:request {root = "/private/root", view = "panel", request = {type = "open-pr", id = "org/tenon#42"}}
+  local switch_cmd = multi_pr.messages[#multi_pr.messages]
+  local sent_close_on_switch = false
+  for index = msg_count_before_switch + 1, #multi_pr.messages do
+    local msg = multi_pr.messages[index]
+    if msg.type == "project" and msg.request and msg.request.type == "close-pr" then
+      sent_close_on_switch = true
+    end
+  end
+  check(switch_cmd.type == "project" and switch_cmd.request.type == "select-pr"
+      and switch_cmd.request.id == "org/tenon#42" and not sent_close_on_switch
+      and multi_state.preview == multi_block and #multi_pr_layers == 1
+      and multi_pr.view.windows[1].focused_block_id == multi_block,
+    "clicking another PR while PR preview is open sends select-pr and focuses existing layer without recreating it")
+  multi_pr.c:event {type = "response", root = "/private/root", event = {
+    type = "pr", prToken = 1,
+    pr = {number = 42, title = "Tenon PR", state = "OPEN"},
+    prs = multi_prs,
+    activeKey = "org/tenon#42",
+  }}
+  local multi_data_switched = last_publish(multi_pr.messages, "pr.json")
+  check(#multi_pr_layers == 1 and multi_state.preview == multi_block
+      and multi_data_switched and multi_data_switched.pr and multi_data_switched.pr.number == 42
+      and type(multi_data_switched.prs) == "table" and #multi_data_switched.prs == 2
+      and multi_data_switched.activeKey == "org/tenon#42",
+    "already-open PR fast path updates pr, prs, and activeKey in pr.json")
+  multi_pr.c:request {root = "/private/root", view = "preview", request = {type = "select-pr", id = "org/b2b_agent#88"}}
+  local preview_select_cmd = multi_pr.messages[#multi_pr.messages]
+  check(preview_select_cmd.type == "project" and preview_select_cmd.request.type == "select-pr"
+      and preview_select_cmd.request.id == "org/b2b_agent#88",
+    "select-pr from preview forwards to project worker when PR preview is open")
+end
+
 print("Lua controller behavior checks passed")

@@ -11,6 +11,8 @@ local idle_shells = {
 local floating_observer_labels = {
   Changes = true,
   Task = true,
+  Subagent = true,
+  ["Pull Request"] = true,
   ["Sidebar Settings"] = true,
 }
 local dir = debug.getinfo(1, "S").source:match("^@?(.*/)") or "./"
@@ -626,10 +628,17 @@ function Controller:stop_task(state)
   if token then self:emit(state, "project", { request = { type = "close-task", taskToken = token } }) end
 end
 
+function Controller:stop_pr(state)
+  local token = state.pr_token
+  state.pr_token = nil
+  if token then self:emit(state, "project", { request = { type = "close-pr", prToken = token } }) end
+end
+
 function Controller:close_preview(state, restore_focus)
   local id, layer = state.preview, state.preview_layer
   state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
   self:stop_task(state)
+  self:stop_pr(state)
   local active = false
   if restore_focus and id then
     local ok, view = pcall(self.view, self, state)
@@ -1145,15 +1154,35 @@ function Controller:open_agent_task(state, id)
   self:open_task(state, id, "open-agent-task")
 end
 
+function Controller:open_pr(state, id)
+  if not state.panel or state.hidden then error("The workspace panel is closed", 0) end
+  local view, window = self:valid_anchor(state)
+  if window_of(view, state.panel) ~= window or state.window ~= window.window_id then
+    error("The workspace panel is no longer in its source window", 0)
+  end
+  if state.preview and state.preview_kind == "pr" and state.pr_token
+      and type(id) == "string" and id ~= "" and window_of(view, state.preview) == window then
+    self:emit(state, "project", { request = { type = "select-pr", id = id } })
+    self:call("session.focus_block", { session_id = state.source.session, block_id = state.preview })
+    return
+  end
+  self:close_preview(state, false)
+  state.pr_seq = (state.pr_seq or 0) + 1
+  state.pr_token = state.pr_seq
+  local req = { type = "open-pr", prToken = state.pr_token }
+  if type(id) == "string" and id ~= "" then req.id = id end
+  self:emit(state, "project", { request = req })
+end
+
 -- OpenCode folds pastes longer than 150 characters into an opaque placeholder.
 local SCRIPT_REQUEST = "Please configure project scripts for this Rex sidebar. " ..
   "Read `rex-sidebar scripts guide` for instructions. Preserve saved scripts and do not run them."
 
-function Controller:draft_input(state, text, notice_text)
+function Controller:draft_input(state, text, notice_text, inactive_error)
   if not state.panel or state.hidden then error("The sidebar is closed", 0) end
   local view, window = self:valid_anchor(state)
   if window_of(view, state.panel) ~= window or view.active_window_id ~= window.window_id then
-    error("Open this agent's tab to add scripts", 0)
+    error(inactive_error or "Open this agent's tab to add scripts", 0)
   end
   local target = {session_id = state.source.session, block_id = state.source.anchor}
   local function terminal_call(method)
@@ -1187,17 +1216,30 @@ function Controller:draft_scripts(state)
   self:draft_input(state, SCRIPT_REQUEST, "Review in agent, then press Enter")
 end
 
+local function pr_payload(event)
+  local payload = { v = 1, pr = event.pr }
+  if type(event.prs) == "table" then payload.prs = event.prs end
+  if type(event.activeKey) == "string" and event.activeKey ~= "" then payload.activeKey = event.activeKey end
+  return payload
+end
+
 function Controller:preview(state, event)
   local task = event.type == "task"
+  local pr = event.type == "pr"
   if task and (not state.task_token or event.taskToken ~= state.task_token) then return end
+  if pr and (not state.pr_token or event.prToken ~= state.pr_token) then return end
   if not state.panel or state.hidden then return end
   if task and state.preview and state.preview_kind == "task" then
     self:write(state, "task.json", { v = 1, task = event.task })
     return
   end
+  if pr and state.preview and state.preview_kind == "pr" then
+    self:write(state, "pr.json", pr_payload(event))
+    return
+  end
   local view, window = self:valid_anchor(state)
   if window_of(view, state.panel) ~= window or state.window ~= window.window_id then return end
-  if not task and state.task_token then
+  if not task and not pr and (state.task_token or state.pr_token) then
     self:close_preview(state, false)
     self:notice(state, "")
   end
@@ -1205,15 +1247,30 @@ function Controller:preview(state, event)
     state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
   end
   local program, label, kind = "diff", "Changes", "diff"
-  if task then program, label, kind = "task", "Task", "task" end
-  if task then
+  if pr then
+    program, label, kind = "pr", "Pull Request", "pr"
+  elseif task then
+    program, kind = "task", "task"
+    label = (type(event.task) == "table" and event.task.kind == "subagent") and "Subagent" or "Task"
+  end
+  if state.preview and state.preview_kind ~= kind then
+    local keep_task, keep_pr = task and state.task_token or nil, pr and state.pr_token or nil
+    if keep_task then state.task_token = nil end
+    if keep_pr then state.pr_token = nil end
+    self:close_preview(state, false)
+    if keep_task then state.task_token = keep_task end
+    if keep_pr then state.pr_token = keep_pr end
+  end
+  if pr then
+    self:write(state, "pr.json", pr_payload(event))
+  elseif task then
     self:write(state, "task.json", { v = 1, task = event.task })
   else
     self:write(state, "preview.json", { v = 1, title = label, text = event.text or "", diff = true })
   end
   if state.preview then
     -- Live output must not repeatedly steal focus from the user's current pane.
-    if not task then self:call("session.focus_block", { session_id = state.source.session, block_id = state.preview }) end
+    if not task and not pr then self:call("session.focus_block", { session_id = state.source.session, block_id = state.preview }) end
     return
   end
   local created = self:call("session.new_layer", { session_id = state.source.session,
@@ -1311,6 +1368,11 @@ function Controller:request(event)
         error("No task preview is open", 0)
       end
       self:emit(state, "project", { request = request })
+    elseif view == "preview" and (kind == "refresh-pr" or kind == "open-pr-url" or kind == "draft-pr" or kind == "select-pr") then
+      if state.hidden or not state.panel or state.preview_kind ~= "pr" then
+        error("No pull request preview is open", 0)
+      end
+      self:emit(state, "project", { request = request })
     elseif view ~= "panel" then error("This view is read-only", 0)
     elseif kind == "show" then self:show(state, request.keepWindow == true)
     elseif kind == "hide" then self:hide(state)
@@ -1331,6 +1393,7 @@ function Controller:request(event)
     elseif kind == "select" then self:select(state, request.key)
     elseif kind == "open-task" then self:open_task(state, request.id)
     elseif kind == "open-agent-task" then self:open_agent_task(state, request.id)
+    elseif kind == "open-pr" then self:open_pr(state, request.id)
     elseif kind == "open-settings" then self:open_settings(state)
     elseif kind == "focus-companion" then self:focus_companion(state, request.id)
     elseif kind == "focus-script-pane" then self:focus_script_pane(state, request.id)
@@ -1343,7 +1406,8 @@ function Controller:request(event)
       self:emit(state, "curate-scripts")
     elseif kind == "open-terminal" then self:open_terminal(state)
     elseif kind == "diff" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
-        kind == "stop-task" or kind == "open-editor" or kind == "set-editor" or kind == "open-url" then
+        kind == "stop-task" or kind == "open-editor" or kind == "set-editor" or kind == "open-url" or
+        kind == "refresh-pr" then
       if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
       self:emit(state, "project", { request = request })
     else error("Unknown workspace action", 0) end
@@ -1371,7 +1435,22 @@ function Controller:event(event)
     local state = self.roots[event.root]
     if not state then return end
     local response = event.event or {}
-    if response.type == "diff" or response.type == "task" then self:preview(state, response)
+    if response.type == "diff" or response.type == "task" or response.type == "pr" then self:preview(state, response)
+    elseif response.type == "draft-input" then
+      local ok, err = pcall(self.draft_input, self, state, response.text or "",
+        response.notice or "Review in agent, then press Enter", "Open this agent's tab first")
+      if ok then
+        if state.preview_kind == "pr" then
+          self:close_preview(state, false)
+          local view = self:view(state)
+          if view.active_window_id == state.window then
+            self:call("session.focus_block", { session_id = state.source.session, block_id = state.source.anchor })
+          end
+          self:publish(state)
+        end
+      else
+        self:notice(state, err, true)
+      end
     elseif response.type == "script-terminal" then
       local ok, err = pcall(self.open_script_terminal, self, state, response.spec)
       if not ok then self:notice(state, err, true) end
@@ -1394,6 +1473,7 @@ function Controller:block_closed(session, id)
       elseif id == state.preview then
         state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
         self:stop_task(state)
+        self:stop_pr(state)
         self:publish(state)
       else
         local updated = false

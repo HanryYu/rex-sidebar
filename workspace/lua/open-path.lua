@@ -102,8 +102,8 @@ local function open(api, args)
     local window = source_window(require_call(target, "session.view", {session_id = args.session_id}), args.anchor, args.session_id)
     if not window then error("The source pane disappeared; no path was opened", 0) end
     if selected.local_source then
-        return {server = selected.label, session_id = args.session_id, local_path = args.path,
-            line = args.line, col = args.col}
+        return {server = selected.label, session_id = args.session_id, window_id = window.window_id,
+            local_path = args.path, line = args.line, col = args.col}
     end
     local file, read_err = io.open(dir .. "../path_opener.py", "rb")
     if not file then error(tostring(read_err), 0) end

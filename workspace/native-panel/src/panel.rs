@@ -47,6 +47,120 @@ fn script<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
     records(property(property(snapshot, "project"), "scripts"))
         .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
 }
+fn project_subagent<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
+    let project = property(snapshot, "project");
+    records(property(project, "subagents"))
+        .chain(records(property(project, "agentTasks")).filter(|t| t["kind"] == "subagent"))
+        .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
+}
+fn project_prs(project: &Value) -> Vec<&Value> {
+    let prs: Vec<&Value> = records(property(project, "prs"))
+        .filter(|pr| pr["number"].as_u64().unwrap_or(0) > 0)
+        .collect();
+    if !prs.is_empty() {
+        return prs;
+    }
+    let pr = property(project, "pr");
+    if pr.is_object() && pr["number"].as_u64().unwrap_or(0) > 0 {
+        vec![pr]
+    } else {
+        Vec::new()
+    }
+}
+fn add_pr_rows(
+    rows: &mut Rows,
+    pr: &Value,
+    label_prefix: &str,
+    identity: String,
+    title_identity: String,
+    status_identity: String,
+) {
+    let pr_number = pr["number"].as_u64().unwrap_or(0);
+    let state_raw = pr["state"].as_str().unwrap_or("open").to_ascii_lowercase();
+    let (state_label, state_role) = match state_raw.as_str() {
+        "merged" => ("Merged", Role::Good),
+        "closed" => ("Closed", Role::Muted),
+        "draft" => ("Draft", Role::Accent),
+        _ if pr["isDraft"] == true => ("Draft", Role::Accent),
+        _ => ("Open", Role::Accent),
+    };
+    let checks = property(pr, "checks");
+    let checks_total = checks["total"].as_u64().unwrap_or(0);
+    let checks_passed = checks["passed"].as_u64().unwrap_or(0);
+    let checks_failed = checks["failed"].as_u64().unwrap_or(0);
+    let checks_pending = checks["pending"].as_u64().unwrap_or(0);
+    let mergeable = pr["mergeable"].as_str().unwrap_or("");
+    let review = pr["reviewDecision"].as_str().unwrap_or("");
+    let comments = property(pr, "comments");
+    let unresolved = comments["unresolved"].as_u64().unwrap_or(0);
+    let total_comments = comments["total"].as_u64().unwrap_or(0);
+    let base = field(pr, "baseRefName", "", 128);
+    let (detail, detail_role) = if mergeable == "CONFLICTING" {
+        (Some("conflicts".to_owned()), Role::Error)
+    } else if checks_failed > 0 {
+        (Some(format!("✗ {checks_passed}/{checks_total}")), Role::Error)
+    } else if review == "CHANGES_REQUESTED" && checks_total == 0 {
+        (Some("changes req".to_owned()), Role::Error)
+    } else if checks_pending > 0 {
+        (Some(format!("● {checks_passed}/{checks_total}")), Role::Accent)
+    } else if checks_total > 0 {
+        (Some(format!("✓ {checks_passed}/{checks_total}")), Role::Good)
+    } else if review == "APPROVED" {
+        (Some("✓ approved".to_owned()), Role::Good)
+    } else if unresolved > 0 {
+        (Some(format!("{unresolved} open")), Role::Accent)
+    } else if !base.is_empty() {
+        (Some(format!("→ {base}")), Role::Muted)
+    } else {
+        (None, Role::Muted)
+    };
+    let action = pr["key"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| Action::new("open-pr"), |key| Action::id("open-pr", key));
+    let item = rows.add(
+        format!("{label_prefix} #{pr_number} · {state_label}"),
+        state_role,
+        identity,
+        Some(action),
+        detail,
+    );
+    item.detail_role = detail_role;
+    let title = field(pr, "title", "", 256);
+    if !title.is_empty() {
+        rows.plain(format!("    {title}"), Role::Muted, title_identity);
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if mergeable == "CONFLICTING" {
+        parts.push("Conflicts".to_owned());
+    }
+    match review {
+        "CHANGES_REQUESTED" => parts.push("Changes requested".to_owned()),
+        "APPROVED" => parts.push("Approved".to_owned()),
+        "REVIEW_REQUIRED" => parts.push("Review required".to_owned()),
+        _ => {}
+    }
+    if unresolved > 0 {
+        parts.push(format!("{unresolved} unresolved"));
+    } else if total_comments > 0 {
+        parts.push(format!(
+            "{total_comments} {}",
+            if total_comments == 1 { "comment" } else { "comments" }
+        ));
+    }
+    if !parts.is_empty() {
+        let status_role = if mergeable == "CONFLICTING" || review == "CHANGES_REQUESTED" {
+            Role::Error
+        } else if unresolved > 0 {
+            Role::Accent
+        } else if review == "APPROVED" {
+            Role::Good
+        } else {
+            Role::Muted
+        };
+        rows.plain(format!("    {}", parts.join(" · ")), status_role, status_identity);
+    }
+}
 
 #[derive(Clone, Copy, Default)]
 enum Role {
@@ -283,8 +397,8 @@ impl Panel {
         ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         let entry_choices: Vec<(String, String)> = [
             ("editor", "Open in editor"), ("terminal", "Terminal"), ("changes", "Changes"),
-            ("commit", "Commit staged"), ("subagents", "Subagents"), ("scripts", "Scripts"),
-            ("servers", "Servers"), ("tasks", "Running tasks"),
+            ("commit", "Commit staged"), ("pr", "Pull request"), ("subagents", "Subagents"),
+            ("scripts", "Scripts"), ("servers", "Servers"), ("tasks", "Running tasks"),
         ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         for (section, heading, action, choices) in [
             ("autoShow", "Show automatically", "toggle-auto", auto_choices.as_slice()),
@@ -345,7 +459,8 @@ impl Panel {
         }
         let cwd = field(project, "cwd", &field(main, "cwd", "", 4096), 4096);
         let cwd = cwd.trim_end_matches('/');
-        rows.plain(format!("▌ {}", cwd.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("/")), Role::Project, "project");
+        let cwd_name = cwd.rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("/");
+        rows.plain(format!("▌ {cwd_name}"), Role::Project, "project");
         let git = project["git"] == true;
         if git {
             rows.plain(format!("  ⎇ {}", field(project, "branch", &field(project, "head", "No commits", 256), 256)), Role::Muted, "branch");
@@ -399,30 +514,79 @@ impl Panel {
         if show("terminal") {
             rows.add("Terminal", Role::Accent, "terminal", Some(Action::new("open-terminal")), None);
         }
-        if git && (show("changes") || show("commit")) {
+        let prs = project_prs(project);
+        let has_pr = show("pr") && !prs.is_empty();
+        let has_local_git = git && (show("changes") || show("commit"));
+        if has_pr || has_local_git {
             rows.plain(format!("  {}", "─".repeat(self.width.saturating_sub(2))), Role::Muted, "gap:git");
-            let changes = property(project, "changes");
-            let files = match property(changes, "files") {
-                Value::Number(n) => n.as_f64().unwrap_or(0.0),
-                Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
-                _ => 0.0,
-            };
-            let files = if files.is_finite() { files } else { 0.0 };
-            let mut summary = format!("Changes · {files} {}", if files == 1.0 { "file" } else { "files" });
-            let mut detail = format!("+{} -{}", scalar(property(changes, "added")), scalar(property(changes, "removed")));
-            if truthy(property(changes, "incomplete")) { summary = "Changes".to_owned(); detail = "incomplete".to_owned(); }
-            else if changes["headExists"] == false { summary = "Changes · empty tree".to_owned(); }
-            if show("changes") {
-                rows.add(summary, Role::Text, "changes", Some(Action::new("diff")), Some(detail));
+            if has_pr {
+                if prs.len() == 1 {
+                    let pr = prs[0];
+                    let repo = field(pr, "repo", "", 128);
+                    let prefix = if !repo.is_empty() && repo != cwd_name { repo.as_str() } else { "PR" };
+                    add_pr_rows(
+                        &mut rows,
+                        pr,
+                        prefix,
+                        "pr".to_owned(),
+                        "pr:title".to_owned(),
+                        "pr:status".to_owned(),
+                    );
+                } else if rows.group("prs", "Pull requests", Some(prs.len()), &self.collapsed) {
+                    for (idx, pr) in prs.iter().enumerate() {
+                        let id_part = pr["key"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map_or_else(|| idx.to_string(), str::to_owned);
+                        let repo = field(pr, "repo", "", 128);
+                        let prefix = if !repo.is_empty() { repo.as_str() } else { "PR" };
+                        add_pr_rows(
+                            &mut rows,
+                            pr,
+                            prefix,
+                            format!("pr:{id_part}"),
+                            format!("pr:{id_part}:title"),
+                            format!("pr:{id_part}:status"),
+                        );
+                    }
+                }
             }
-            if show("commit") {
-                rows.add("Commit staged", Role::Accent, "commit", Some(Action::new("commit")), changes.get("staged").map(scalar));
+            if has_local_git {
+                let changes = property(project, "changes");
+                let files = match property(changes, "files") {
+                    Value::Number(n) => n.as_f64().unwrap_or(0.0),
+                    Value::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                    _ => 0.0,
+                };
+                let files = if files.is_finite() { files } else { 0.0 };
+                let mut summary = format!("Changes · {files} {}", if files == 1.0 { "file" } else { "files" });
+                let mut detail = format!("+{} -{}", scalar(property(changes, "added")), scalar(property(changes, "removed")));
+                if truthy(property(changes, "incomplete")) { summary = "Changes".to_owned(); detail = "incomplete".to_owned(); }
+                else if changes["headExists"] == false { summary = "Changes · empty tree".to_owned(); }
+                if show("changes") {
+                    rows.add(summary, Role::Text, "changes", Some(Action::new("diff")), Some(detail));
+                }
+                if show("commit") {
+                    rows.add("Commit staged", Role::Accent, "commit", Some(Action::new("commit")), changes.get("staged").map(scalar));
+                }
             }
         }
-        let agent_count = records(property(s, "agents")).filter(|a| a["key"].is_string()).count();
-        if show("subagents") && agent_count > 0 && rows.group("agents", "Subagents", Some(agent_count), &self.collapsed) {
-            for agent in records(property(s, "agents")) {
-                let Some(key) = agent["key"].as_str() else { continue; };
+        let omp_agents: Vec<&Value> = records(property(s, "agents")).filter(|a| a["key"].is_string()).collect();
+        let mut seen_subagents: HashSet<&str> = HashSet::new();
+        let mut project_subagents: Vec<&Value> = Vec::new();
+        for sub in records(property(project, "subagents"))
+            .chain(records(property(project, "agentTasks")).filter(|t| t["kind"] == "subagent"))
+        {
+            if let Some(id) = sub["id"].as_str() {
+                if seen_subagents.insert(id) {
+                    project_subagents.push(sub);
+                }
+            }
+        }
+        let subagent_total = omp_agents.len() + project_subagents.len();
+        if show("subagents") && subagent_total > 0 && rows.group("agents", "Subagents", Some(subagent_total), &self.collapsed) {
+            for agent in omp_agents {
+                let key = agent["key"].as_str().unwrap();
                 let status = field(agent, "status", "unknown", 64);
                 let (detail, detail_role) = match status.as_str() {
                     "working" => ("running", Role::Muted),
@@ -437,6 +601,41 @@ impl Panel {
                 item.selected = selected;
                 item.detail_role = detail_role;
             }
+            for sub in project_subagents {
+                let id = sub["id"].as_str().unwrap();
+                let state = field(sub, "state", "running", 32);
+                let steps_total = sub["stepsTotal"].as_u64().unwrap_or(0);
+                let steps_done = sub["stepsDone"].as_u64().unwrap_or(0);
+                let (detail, detail_role) = match state.as_str() {
+                    "running" => {
+                        if steps_total > 0 {
+                            (format!("{steps_done}/{steps_total}"), Role::Accent)
+                        } else {
+                            let label = sub.get("detail").and_then(Value::as_str).filter(|d| !d.is_empty() && *d != "agent")
+                                .or_else(|| sub.get("elapsed").and_then(Value::as_str).filter(|e| !e.is_empty()))
+                                .unwrap_or("running");
+                            (clean(label, true), Role::Muted)
+                        }
+                    }
+                    "done" | "completed" | "idle" => ("done".to_owned(), Role::Good),
+                    "failed" | "error" => ("failed".to_owned(), Role::Error),
+                    "stopped" => ("stopped".to_owned(), Role::Muted),
+                    other => (other.to_owned(), Role::Muted),
+                };
+                let role = match state.as_str() {
+                    "failed" | "error" => Role::Error,
+                    "stopped" => Role::Muted,
+                    _ => Role::Text,
+                };
+                let item = rows.add(
+                    field(sub, "label", id, 256),
+                    role,
+                    format!("subagent:{id}"),
+                    Some(Action::id("open-agent-task", id)),
+                    Some(detail),
+                );
+                item.detail_role = detail_role;
+            }
         }
         let explicit_tasks = project.get("tasks").filter(|v| !v.is_null());
         let tasks: Vec<&Value> = records(explicit_tasks.unwrap_or_else(|| property(project, "scripts")))
@@ -444,7 +643,7 @@ impl Panel {
         let script_panes: Vec<&Value> = records(property(s, "scriptPanes"))
             .filter(|p| p["id"].is_string() && p["blockId"].is_string()).collect();
         let agent_tasks: Vec<&Value> = records(property(project, "agentTasks"))
-            .filter(|t| t["id"].is_string()).collect();
+            .filter(|t| t["id"].is_string() && t["kind"] != "subagent").collect();
         let task_ids: HashSet<&str> = tasks.iter().chain(script_panes.iter())
             .filter_map(|t| t["id"].as_str()).collect();
         let is_script = |v: &&Value| v["id"].as_str().is_some_and(|id| !task_ids.contains(id));
@@ -694,6 +893,37 @@ impl Panel {
                 else if room >= 14 { "↵ Open  → Apps" }
                 else { "↵  →" }.to_owned();
         }
+        if let Some(action) = self.focus.as_ref().filter(|a| a.kind == "open-pr") {
+            let project = property(&self.snapshot, "project");
+            let main = property(&self.snapshot, "main");
+            let cwd = field(project, "cwd", &field(main, "cwd", "", 4096), 4096);
+            let cwd_name = cwd.trim_end_matches('/').rsplit('/').next().filter(|s| !s.is_empty()).unwrap_or("/");
+            let prs = project_prs(project);
+            let pr = match action.id.as_deref() {
+                Some(key) => prs.iter().copied().find(|p| p["key"].as_str() == Some(key)).or_else(|| prs.first().copied()),
+                None => prs.first().copied(),
+            };
+            if let Some(pr) = pr {
+                let title = field(pr, "title", "", 256);
+                let repo = field(pr, "repo", "", 128);
+                let repo_full = field(pr, "repoFullName", "", 256);
+                if !repo_full.is_empty() && !title.is_empty() && (prs.len() > 1 || repo != cwd_name) {
+                    return format!("{repo_full}: {title}");
+                }
+                if !title.is_empty() {
+                    return title;
+                }
+            }
+            return "↵ PR details  r Refresh".to_owned();
+        }
+        if let Some(sub) = self.focus.as_ref().filter(|a| a.kind == "open-agent-task")
+            .and_then(|a| a.id.as_deref()).and_then(|id| project_subagent(&self.snapshot, id))
+        {
+            let activity = field(sub, "activity", "", 256);
+            if !activity.is_empty() { return activity; }
+            let model = field(sub, "model", "", 128);
+            if !model.is_empty() { return model; }
+        }
         let script = self.focus.as_ref().filter(|a| a.kind == "run-script")
             .and_then(|a| a.id.as_deref()).and_then(|id| script(&self.snapshot, id));
         let main = property(&self.snapshot, "main");
@@ -878,6 +1108,13 @@ impl Panel {
                     }
                 } else if let Some(row) = self.rows.iter().find(|r| r.identity == "editor") {
                     self.focus.clone_from(&row.action);
+                }
+            }
+            KeyCode::Char('r') if !self.settings => {
+                if self.focus.as_ref().is_some_and(|a| a.kind == "open-pr") {
+                    self.notice = "Refreshing PR…".to_owned();
+                    self.notice_error = false;
+                    return Some(Action::new("refresh-pr").json());
                 }
             }
             KeyCode::Char('d') if !self.settings => {

@@ -9,7 +9,7 @@ use crate::text::{clean, fit, wrap};
 mod tests;
 
 #[derive(Clone, Copy)]
-enum Role { Text, Muted, Error }
+enum Role { Text, Muted, Error, Accent, Good, Heading }
 
 impl Role {
     fn style(self) -> Style {
@@ -18,6 +18,9 @@ impl Role {
             Self::Text => base,
             Self::Muted => base.fg(Color::Indexed(8)),
             Self::Error => base.fg(Color::Indexed(1)),
+            Self::Accent => base.fg(Color::Indexed(6)),
+            Self::Good => base.fg(Color::Indexed(2)),
+            Self::Heading => base.add_modifier(Modifier::BOLD),
         }
     }
 }
@@ -54,8 +57,10 @@ fn field(task: &Value, name: &str, single_line: bool) -> String {
 pub struct Detail {
     task: Value,
     title: String,
+    header_lines: Vec<Row>,
     lines: Vec<Row>,
     width: usize,
+    height: usize,
     dirty: bool,
     page: usize,
     // None follows the tail. An explicit offset remains anchored when logs arrive.
@@ -68,13 +73,19 @@ impl Detail {
         Self {
             task: Value::Null,
             title: "Task".to_owned(),
+            header_lines: Vec::new(),
             lines: Vec::new(),
             width: 0,
+            height: 0,
             dirty: true,
             page: 1,
             offset: None,
             confirm_stop: false,
         }
+    }
+
+    fn is_subagent(&self) -> bool {
+        self.task["kind"].as_str() == Some("subagent")
     }
 
     fn can_stop(&self) -> bool {
@@ -104,11 +115,23 @@ impl Detail {
                 _ => format!("Exited {}", if task["exitCode"].is_null() { "?".to_owned() } else { scalar(&task["exitCode"]) }),
             };
             let kind = field(&task, "kind", true);
-            if !kind.is_empty() {
+            let mut title = if !kind.is_empty() {
                 format!("{label} · {kind} · {state}")
             } else {
                 format!("{label} · {state}")
+            };
+            if kind == "subagent" {
+                let elapsed = field(&task, "elapsed", true);
+                if !elapsed.is_empty() {
+                    title.push_str(&format!(" · {elapsed}"));
+                }
+                let total = task["stepsTotal"].as_u64().unwrap_or(0);
+                if total > 0 {
+                    let done = task["stepsDone"].as_u64().unwrap_or(0);
+                    title.push_str(&format!(" · {done}/{total}"));
+                }
             }
+            title
         } else {
             "Task".to_owned()
         };
@@ -123,46 +146,228 @@ impl Detail {
         if error { self.receive(json!({"task": {"error": message}})); }
     }
 
-    fn append(&mut self, text: &str, role: Role) {
-        self.lines.extend(wrap(text, self.width).into_iter().map(|text| Row { text, role }));
+    fn append_to(target: &mut Vec<Row>, width: usize, text: &str, role: Role) {
+        target.extend(wrap(text, width).into_iter().map(|text| Row { text, role }));
     }
 
-    fn rebuild(&mut self, width: usize) {
-        if !self.dirty && self.width == width { return; }
+    fn append(&mut self, text: &str, role: Role) {
+        Self::append_to(&mut self.lines, self.width, text, role);
+    }
+
+    fn subagent_summary_line(&self) -> String {
+        let mut parts = Vec::new();
+        let model = field(&self.task, "model", true);
+        if !model.is_empty() { parts.push(format!("Model {model}")); }
+        let total = self.task["stepsTotal"].as_u64().unwrap_or(0);
+        if total > 0 {
+            let done = self.task["stepsDone"].as_u64().unwrap_or(0);
+            parts.push(format!("Steps {done}/{total}"));
+        }
+        let turns = self.task["turnCount"].as_u64().unwrap_or(0);
+        if turns > 0 { parts.push(format!("Turns {turns}")); }
+        let tools = self.task["toolCount"].as_u64().unwrap_or(0);
+        if tools > 0 { parts.push(format!("Tools {tools}")); }
+        let tokens = field(&self.task, "tokens", true);
+        if !tokens.is_empty() { parts.push(tokens); }
+        let updated = field(&self.task, "lastUpdated", true);
+        if !updated.is_empty() { parts.push(format!("Updated {updated}")); }
+        parts.join(" · ")
+    }
+
+    fn subagent_step_rows(&self, width: usize, max_rows: usize) -> Vec<Row> {
+        let Some(steps) = self.task["steps"].as_array().filter(|items| !items.is_empty()) else {
+            return Vec::new();
+        };
+        let mut selected: Vec<usize> = Vec::new();
+        if steps.len() <= max_rows {
+            selected.extend(0..steps.len());
+        } else {
+            let budget = max_rows.saturating_sub(1).max(1);
+            let active_idx = steps.iter().position(|s| matches!(s["status"].as_str(), Some("in_progress" | "failed")))
+                .unwrap_or_else(|| steps.len().saturating_sub(1));
+            let half = budget / 2;
+            let start = active_idx.saturating_sub(half).min(steps.len().saturating_sub(budget));
+            selected.extend(start..(start + budget).min(steps.len()));
+        }
+        let mut rows = Vec::new();
+        for idx in &selected {
+            let step = &steps[*idx];
+            let title = field(step, "title", true);
+            if title.is_empty() { continue; }
+            let (icon, role) = match step["status"].as_str() {
+                Some("done") => ("✓", Role::Good),
+                Some("in_progress") => ("●", Role::Accent),
+                Some("failed") => ("✗", Role::Error),
+                Some("skipped") => ("−", Role::Muted),
+                _ => ("○", Role::Muted),
+            };
+            rows.push(Row { text: fit(&format!("  {icon} {title}"), width).into_owned(), role });
+        }
+        let hidden = steps.len().saturating_sub(selected.len());
+        if hidden > 0 {
+            rows.push(Row { text: fit(&format!("  … +{hidden} more steps"), width).into_owned(), role: Role::Muted });
+        }
+        rows
+    }
+
+    fn build_subagent(&mut self, width: usize, height: usize) {
+        let summary = self.subagent_summary_line();
+        let activity = field(&self.task, "currentActivity", true);
+        let active_tasks: Vec<String> = self.task["activeTasks"].as_array().into_iter().flatten()
+            .filter_map(|item| {
+                let label = field(item, "label", true);
+                if label.is_empty() { None } else { Some(label) }
+            }).collect();
+        let has_steps = self.task["steps"].as_array().is_some_and(|s| !s.is_empty());
+        let has_progress = !summary.is_empty() || !activity.is_empty() || !active_tasks.is_empty() || has_steps;
+
+        // Pin the compact progress summary when there is room for at least 5 activity rows below.
+        let pin_header = has_progress && height >= 10;
+        if pin_header {
+            let max_header = (height.saturating_sub(7)).min(11).max(3);
+            if !summary.is_empty() && self.header_lines.len() + 1 < max_header {
+                self.header_lines.push(Row { text: fit(&summary, width).into_owned(), role: Role::Muted });
+            }
+            if !activity.is_empty() && self.header_lines.len() + 1 < max_header {
+                self.header_lines.push(Row { text: fit(&format!("Now  {activity}"), width).into_owned(), role: Role::Accent });
+            }
+            if let Some(bg) = active_tasks.last() {
+                if !activity.contains(bg.as_str()) && self.header_lines.len() + 1 < max_header {
+                    self.header_lines.push(Row { text: fit(&format!("Bg   {bg}"), width).into_owned(), role: Role::Muted });
+                }
+            }
+            let step_budget = max_header.saturating_sub(self.header_lines.len() + 1);
+            if has_steps && step_budget > 0 {
+                self.header_lines.extend(self.subagent_step_rows(width, step_budget));
+            }
+            if !self.header_lines.is_empty() {
+                self.header_lines.push(Row { text: "─".repeat(width), role: Role::Muted });
+            }
+        } else if !summary.is_empty() {
+            self.append(&summary, Role::Muted);
+        }
+
+        // Scrollable top details (accessible with Home or p).
+        let subagent_id = field(&self.task, "subagentId", true);
+        if !subagent_id.is_empty() {
+            self.append(&format!("Agent  {subagent_id}"), Role::Muted);
+        }
+        let type_name = field(&self.task, "typeName", true);
+        if !type_name.is_empty() {
+            self.append(&format!("Type   {type_name}"), Role::Muted);
+        }
+        let cwd = field(&self.task, "cwd", true);
+        if !cwd.is_empty() {
+            self.append(&format!("Directory  {cwd}"), Role::Muted);
+        }
+        let elapsed = field(&self.task, "elapsed", true);
+        if !elapsed.is_empty() {
+            self.append(&format!("Elapsed  {elapsed}"), Role::Muted);
+        }
+        let log_file = field(&self.task, "logFile", true);
+        if !log_file.is_empty() {
+            self.append(&format!("Transcript  {log_file}"), Role::Muted);
+        }
+        let prompt = field(&self.task, "command", false);
+        if !prompt.is_empty() {
+            self.append("", Role::Text);
+            self.append("Prompt", Role::Heading);
+            self.append(&prompt, Role::Text);
+        }
+        if !pin_header && has_steps {
+            self.append("", Role::Text);
+            self.append("Steps", Role::Heading);
+            let rows = self.subagent_step_rows(width, 20);
+            self.lines.extend(rows);
+        }
+        if truthy(&self.task["truncated"]) {
+            self.append("", Role::Text);
+            self.append("[Earlier transcript omitted · showing recent progress]", Role::Muted);
+        }
+        self.append("", Role::Text);
+        self.append("Activity", Role::Heading);
+
+        if let Some(events) = self.task["events"].as_array().filter(|items| !items.is_empty()) {
+            for event in events {
+                let text = field(event, "text", false);
+                if text.is_empty() { continue; }
+                let time = field(event, "time", true);
+                let role = match event["kind"].as_str() {
+                    Some("thinking" | "bg") => Role::Muted,
+                    Some("tool" | "step") => Role::Accent,
+                    Some("ok") => Role::Good,
+                    Some("error") => Role::Error,
+                    _ => Role::Text,
+                };
+                if time.is_empty() {
+                    Self::append_to(&mut self.lines, width, &text, role);
+                } else {
+                    let mut iter = text.lines();
+                    if let Some(first) = iter.next() {
+                        Self::append_to(&mut self.lines, width, &format!("{time}  {first}"), role);
+                    }
+                    for rest in iter {
+                        Self::append_to(&mut self.lines, width, &format!("          {rest}"), role);
+                    }
+                }
+            }
+        } else {
+            let log = field(&self.task, "text", false);
+            if log.is_empty() {
+                let placeholder = if self.task["state"].as_str() == Some("running") {
+                    "[Waiting for subagent activity…]"
+                } else {
+                    "[No output yet]"
+                };
+                self.append(placeholder, Role::Muted);
+            } else {
+                self.append(&log, Role::Text);
+            }
+        }
+    }
+
+    fn rebuild(&mut self, width: usize, height: usize) {
+        if !self.dirty && self.width == width && self.height == height { return; }
         self.width = width;
+        self.height = height;
         self.dirty = false;
+        self.header_lines.clear();
         self.lines.clear();
         let has_details = truthy(&self.task["pid"]) || !field(&self.task, "label", true).is_empty();
         if has_details {
-            let kind = field(&self.task, "kind", true);
-            if !kind.is_empty() {
-                self.append(&format!("Kind  {kind}"), Role::Muted);
-            }
-            let command = field(&self.task, "command", true);
-            if !command.is_empty() {
-                self.append(&format!("Command  {command}"), Role::Text);
-            }
-            let cwd = field(&self.task, "cwd", true);
-            if !cwd.is_empty() {
-                self.append(&format!("Directory  {cwd}"), Role::Text);
-            }
-            let elapsed = field(&self.task, "elapsed", true);
-            if !elapsed.is_empty() {
-                self.append(&format!("Elapsed  {elapsed}"), Role::Muted);
-            }
-            let log_file = field(&self.task, "logFile", true);
-            if !log_file.is_empty() {
-                self.append(&format!("Log  {log_file}"), Role::Muted);
-            }
-            if truthy(&self.task["truncated"]) {
-                self.append("[Earlier output omitted · showing recent log tail]", Role::Muted);
-            }
-            self.append("", Role::Text);
-            let log = field(&self.task, "text", false);
-            if log.is_empty() {
-                self.append("[No output yet]", Role::Muted);
+            if self.is_subagent() {
+                self.build_subagent(width, height);
             } else {
-                self.append(&log, Role::Text);
+                let kind = field(&self.task, "kind", true);
+                if !kind.is_empty() {
+                    self.append(&format!("Kind  {kind}"), Role::Muted);
+                }
+                let command = field(&self.task, "command", true);
+                if !command.is_empty() {
+                    self.append(&format!("Command  {command}"), Role::Text);
+                }
+                let cwd = field(&self.task, "cwd", true);
+                if !cwd.is_empty() {
+                    self.append(&format!("Directory  {cwd}"), Role::Text);
+                }
+                let elapsed = field(&self.task, "elapsed", true);
+                if !elapsed.is_empty() {
+                    self.append(&format!("Elapsed  {elapsed}"), Role::Muted);
+                }
+                let log_file = field(&self.task, "logFile", true);
+                if !log_file.is_empty() {
+                    self.append(&format!("Log  {log_file}"), Role::Muted);
+                }
+                if truthy(&self.task["truncated"]) {
+                    self.append("[Earlier output omitted · showing recent log tail]", Role::Muted);
+                }
+                self.append("", Role::Text);
+                let log = field(&self.task, "text", false);
+                if log.is_empty() {
+                    self.append("[No output yet]", Role::Muted);
+                } else {
+                    self.append(&log, Role::Text);
+                }
             }
         }
         if truthy(&self.task["error"]) {
@@ -179,22 +384,31 @@ impl Detail {
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
-        self.page = usize::from(area.height.saturating_sub(2));
         let width = usize::from(area.width.saturating_sub(1));
-        self.rebuild(width);
+        let height = usize::from(area.height);
+        self.rebuild(width, height);
+        let body_total = height.saturating_sub(2);
+        let header_count = self.header_lines.len().min(body_total);
+        self.page = body_total.saturating_sub(header_count);
         if area.height == 0 || width == 0 { return; }
         let buffer = frame.buffer_mut();
         let heading = Role::Text.style().add_modifier(Modifier::BOLD);
         buffer.set_stringn(area.x, area.y, fit(&self.title, width).as_ref(), width, heading);
+        for (index, line) in self.header_lines.iter().take(header_count).enumerate() {
+            buffer.set_stringn(area.x, area.y + 1 + index as u16, &line.text, width, line.role.style());
+        }
+        let body_y = area.y + 1 + header_count as u16;
         let start = self.offset.unwrap_or_else(|| self.maximum()).min(self.maximum());
         for (index, line) in self.lines.iter().skip(start).take(self.page).enumerate() {
-            buffer.set_stringn(area.x, area.y + 1 + index as u16, &line.text, width, line.role.style());
+            buffer.set_stringn(area.x, body_y + index as u16, &line.text, width, line.role.style());
         }
         if area.height >= 2 {
             let (hint, role) = if self.confirm_stop && self.can_stop() {
                 ("Press x again to stop task · Esc Cancel", Role::Error)
             } else if self.can_stop() {
                 ("↑↓ Scroll · End Follow · x Stop · Esc Close", Role::Muted)
+            } else if self.is_subagent() {
+                ("↑↓ Scroll · p Prompt · End Follow · Esc Close", Role::Muted)
             } else {
                 ("↑↓ Scroll · Home Details · End Follow · Esc Close", Role::Muted)
             };
@@ -227,6 +441,9 @@ impl Detail {
                 }
                 self.confirm_stop = false;
                 match key.code {
+                    KeyCode::Char('p') if key.modifiers.is_empty() && self.is_subagent() => {
+                        self.offset = if self.offset == Some(0) { None } else { Some(0) };
+                    }
                     KeyCode::Home => self.offset = Some(0),
                     KeyCode::End | KeyCode::Char('G') => self.offset = None,
                     KeyCode::Up | KeyCode::Char('k') => self.move_by(-1),

@@ -7,6 +7,9 @@ mod palette;
 mod panel;
 #[cfg(test)]
 mod panel_tests;
+mod pr;
+#[cfg(test)]
+mod pr_tests;
 mod text;
 
 use std::env;
@@ -32,7 +35,7 @@ use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 use wait_timeout::ChildExt;
 
-const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task|settings /snapshot/root [request|observer /command …]";
+const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task|pr|settings /snapshot/root [request|observer /command …]";
 const SNAPSHOT_LIMIT: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
 const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
@@ -41,7 +44,7 @@ const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
 enum Mode { Request, Observer }
 
 #[derive(Clone, Copy)]
-enum Kind { Panel, Diff, Task, Settings }
+enum Kind { Panel, Diff, Task, Pr, Settings }
 
 impl Kind {
     fn snapshot(self) -> &'static str {
@@ -49,6 +52,7 @@ impl Kind {
             Self::Panel => "view.json",
             Self::Diff => "preview.json",
             Self::Task => "task.json",
+            Self::Pr => "pr.json",
             Self::Settings => "preferences.json",
         }
     }
@@ -58,6 +62,7 @@ enum View {
     Panel(panel::Panel),
     Diff(diff::Diff),
     Task(detail::Detail),
+    Pr(pr::PrView),
 }
 
 impl View {
@@ -66,6 +71,7 @@ impl View {
             Self::Panel(view) => view.receive(snapshot),
             Self::Diff(view) => view.receive(snapshot),
             Self::Task(view) => view.receive(snapshot),
+            Self::Pr(view) => view.receive(snapshot),
         }
     }
 
@@ -74,6 +80,7 @@ impl View {
             Self::Panel(view) => view.report(message, true),
             Self::Diff(view) => view.report(message, true),
             Self::Task(view) => view.report(message, true),
+            Self::Pr(view) => view.report(message, true),
         }
     }
 
@@ -82,6 +89,7 @@ impl View {
             Self::Panel(view) => view.event(event),
             Self::Diff(view) => view.event(event),
             Self::Task(view) => view.event(event),
+            Self::Pr(view) => view.event(event),
         }
     }
 
@@ -90,6 +98,7 @@ impl View {
             Self::Panel(view) => view.draw(frame),
             Self::Diff(view) => view.draw(frame),
             Self::Task(view) => view.draw(frame),
+            Self::Pr(view) => view.draw(frame),
         }
     }
 }
@@ -305,6 +314,7 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
             View::Diff(view)
         }
         Kind::Task => View::Task(detail::Detail::new()),
+        Kind::Pr => View::Pr(pr::PrView::new()),
         Kind::Settings => View::Panel(panel::Panel::settings()),
     };
     let mut snapshot = Snapshot { path: root.join(kind.snapshot()), version: None };
@@ -397,6 +407,7 @@ fn main() -> io::Result<()> {
         Some("panel") => Kind::Panel,
         Some("diff") => Kind::Diff,
         Some("task") => Kind::Task,
+        Some("pr") => Kind::Pr,
         Some("settings") => Kind::Settings,
         _ => return Err(invalid()),
     };
@@ -405,7 +416,7 @@ fn main() -> io::Result<()> {
     let mode = match mode_arg.as_deref().and_then(std::ffi::OsStr::to_str) {
         Some("request") => Some(Mode::Request),
         Some("observer") if !matches!(kind, Kind::Settings) => Some(Mode::Observer),
-        None if mode_arg.is_none() && matches!(kind, Kind::Diff | Kind::Task) => None,
+        None if mode_arg.is_none() && matches!(kind, Kind::Diff | Kind::Task | Kind::Pr) => None,
         _ => return Err(invalid()),
     };
     let helper_args: Vec<_> = args.collect();

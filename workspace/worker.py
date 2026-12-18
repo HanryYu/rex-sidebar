@@ -29,9 +29,11 @@ from project import PROJECT_EVENT_DELAY, PROJECT_REFRESH_INTERVAL, PathEvents, P
 FRAME_LIMIT = 1024 * 1024
 PREFERENCES_NAME = "preferences.json"
 PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json",
-                           "curation-request.json", PREFERENCES_NAME))
+                           "pr.json", "curation-request.json", PREFERENCES_NAME))
 ROOT_PATTERN = re.compile(r"rsv-(\d+)-(\d+)-([a-f0-9]{10})\Z")
 SOURCE_REFRESH_INTERVAL = 4
+PR_HOOK_DEBOUNCE = 1.0
+PR_MIN_AUTO_INTERVAL = 3.0
 LEGACY_SOURCE_PARENT = Path("/private/tmp")
 ADOPTED_ROOTS_NAME = "adopted-roots.json"
 PENDING_NATIVE_NAME = "pending-native.json"
@@ -43,8 +45,9 @@ AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
 EDITORS = ("auto", *(spec[0] for spec in ProjectState.EDITOR_SPECS))
 EDITOR_LABELS = {"auto": "Automatic", **{spec[0]: spec[1] for spec in ProjectState.EDITOR_SPECS}}
-ENTRIES = ("editor", "terminal", "changes", "commit", "subagents", "scripts", "servers", "tasks")
-DEFAULT_PREFERENCES = {"v": 2, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
+ENTRIES = ("editor", "terminal", "changes", "commit", "pr", "subagents", "scripts", "servers", "tasks")
+ADDED_ENTRIES_IN_PREFERENCES_V3 = ("pr",)
+DEFAULT_PREFERENCES = {"v": 3, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
 
 
 def digest(value):
@@ -445,16 +448,23 @@ def read_preferences(state, *, ensure_file=False):
         value = DEFAULT_PREFERENCES
         changed = True
     else:
-        if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] not in (1, 2)
+        if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] not in (1, 2, 3)
                 or value["editor"] not in EDITORS
                 or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
                        for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
             raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
-        changed = value["v"] == 1
-        if changed:
-            # Enable newly supported agents without resetting any existing choice.
-            enabled = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
-            value = dict(value, v=2, autoShow=[agent for agent in AGENTS if agent in enabled])
+        changed = value["v"] in (1, 2)
+        if value["v"] == 1:
+            # Enable newly supported agents and entries without resetting any existing choice.
+            enabled_agents = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
+            enabled_entries = set(value["entries"]).union(ADDED_ENTRIES_IN_PREFERENCES_V3)
+            value = dict(value, v=3,
+                         autoShow=[agent for agent in AGENTS if agent in enabled_agents],
+                         entries=[entry for entry in ENTRIES if entry in enabled_entries])
+        elif value["v"] == 2:
+            enabled_entries = set(value["entries"]).union(ADDED_ENTRIES_IN_PREFERENCES_V3)
+            value = dict(value, v=3,
+                         entries=[entry for entry in ENTRIES if entry in enabled_entries])
     # The interactive editor also reads this file directly. Persist under its lock.
     if ensure_file and changed:
         atomic_json(state, PREFERENCES_NAME, value)
@@ -577,6 +587,15 @@ class ProjectSlot:
         self.retired = False
         self.task = None
         self.task_at = 0
+        self.pr_future = None
+        self.pr_wake_due_at = None
+        self.pr_next_poll_at = None
+        self.pr_last_fetch_at = 0.0
+        self.pr_pending_wake = False
+        self.pr_key = None
+        self.pr_token = None
+        self.pr_force = False
+        self.pr_summary_digest = None
         self.preferences = DEFAULT_PREFERENCES
 
     def enqueue(self, kind, request=None):
@@ -663,6 +682,16 @@ class ProjectSlot:
             if not program:
                 raise ProjectError("无法打开系统浏览器")
             argument = server["url"]
+        elif kind == "open-pr-url":
+            pr_ref = request.get("prKey") or self.pr_key or self.snapshot.get("branch", "")
+            argument = project.resolve_pull_request_url(pr_ref, request)
+            program = shutil.which("open" if sys.platform == "darwin" else "xdg-open")
+            if not program:
+                raise ProjectError("无法打开系统浏览器")
+        elif kind == "draft-pr":
+            pr_ref = request.get("prKey") or self.pr_key or self.snapshot.get("branch", "")
+            prompt = project.build_pull_request_prompt(pr_ref, request)
+            return {"text": prompt, "notice": "Review PR prompt in agent, then press Enter"}
         else:
             raise ValueError("unknown project action")
         subprocess.Popen([program, argument], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -683,6 +712,7 @@ class Watcher:
         self.adopted_roots = set()
         self.pending_native = {}
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-project")
+        self.pr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rex-pr")
         self.emit = emit or self.stdout
         self.roots = {}
         self.clients = {}
@@ -770,11 +800,36 @@ class Watcher:
             return  # Preserve the last valid preferences if the file is edited by hand.
         if value == self.preferences:
             return
+        pr_enabled = "pr" not in self.preferences["entries"] and "pr" in value["entries"]
+        pr_disabled = "pr" in self.preferences["entries"] and "pr" not in value["entries"]
         self.preferences = value
+        now = time.monotonic()
         for entry in self.roots.values():
             if slot := entry["project"]:
                 slot.preferences = value
+                if pr_disabled:
+                    slot.pr_next_poll_at = None
+                    slot.pr_wake_due_at = None
+                    slot.pr_pending_wake = False
+                elif pr_enabled and slot.visible:
+                    if slot.project.consume_pr_wake():
+                        self._schedule_pr_wake(slot, now)
+                    else:
+                        interval = slot.project.pull_request_poll_interval(detail_open=(slot.pr_token is not None))
+                        if interval is not None:
+                            min_at = (slot.pr_last_fetch_at + PR_MIN_AUTO_INTERVAL) if slot.pr_last_fetch_at > 0 else 0.0
+                            slot.pr_next_poll_at = max(now + 1.0, min_at)
                 slot.refresh_soon()
+
+    def _schedule_pr_wake(self, slot, now=None):
+        if not slot.visible or "pr" not in slot.preferences["entries"]:
+            return
+        now = time.monotonic() if now is None else now
+        if slot.pr_future is not None:
+            slot.pr_pending_wake = True
+        else:
+            min_at = (slot.pr_last_fetch_at + PR_MIN_AUTO_INTERVAL) if slot.pr_last_fetch_at > 0 else 0.0
+            slot.pr_wake_due_at = max(now + PR_HOOK_DEBOUNCE, min_at)
 
     def sync_events(self):
         paths = {self.scan_dir, self.state} | self.pending_sources | self.adopted_roots
@@ -813,9 +868,17 @@ class Watcher:
             self.scan(source_paths)
         for entry in self.roots.values():
             slot = entry["project"]
-            if slot and slot.visible and not changed.isdisjoint(slot.watch_paths):
-                slot.project.invalidate_git()
-                slot.refresh_soon(PROJECT_EVENT_DELAY)
+            if slot and slot.visible:
+                hits = changed & slot.watch_paths
+                if hits:
+                    agy_paths = slot.project.agy_watch_paths()
+                    if (hits & agy_paths) and slot.project.consume_pr_wake():
+                        self._schedule_pr_wake(slot)
+                    if not hits.issubset(agy_paths):
+                        slot.project.invalidate_git()
+                        slot.refresh_soon(PROJECT_EVENT_DELAY)
+                    else:
+                        slot.refresh_soon(0.4)
         self.sync_events()  # Rearm files replaced by atomic rename.
 
     def _has_scan_conflict(self, session, anchor):
@@ -1027,14 +1090,27 @@ class Watcher:
                 entry["project"] = ProjectSlot(entry["source"], entry["root"], self.generation, hook_state_dir=self.state)
                 entry["project"].preferences = self.preferences
             slot = entry["project"]
-            if not slot.visible:
-                slot.project.invalidate_git()
+            was_hidden = not slot.visible
             slot.visible = True
+            if was_hidden:
+                slot.project.invalidate_git()
+                if "pr" in slot.preferences["entries"]:
+                    now = time.monotonic()
+                    if slot.project.consume_pr_wake():
+                        self._schedule_pr_wake(slot, now)
+                    else:
+                        interval = slot.project.pull_request_poll_interval(detail_open=(slot.pr_token is not None))
+                        if interval is not None:
+                            min_at = (slot.pr_last_fetch_at + PR_MIN_AUTO_INTERVAL) if slot.pr_last_fetch_at > 0 else 0.0
+                            slot.pr_next_poll_at = max(now + 1.0, min_at)
             slot.refresh_soon()
             self.sync_events()
         elif kind == "suspend":
             if slot := entry["project"]:
                 slot.visible = False
+                slot.pr_next_poll_at = None
+                slot.pr_wake_due_at = None
+                slot.pr_pending_wake = False
                 slot.pending = deque(item for item in slot.pending if item[0] not in ("refresh", "task-tail"))
                 self.sync_events()
         elif kind == "curate-scripts":
@@ -1060,14 +1136,105 @@ class Watcher:
                 self.emit({"type": "response", "root": root, "event": {
                     "type": "notice", "text": "默认打开方式: " + EDITOR_LABELS.get(target_id, target_id)}})
                 return
+            if action == "open-pr":
+                if type(request.get("prToken")) is not int or request["prToken"] < 1:
+                    raise ValueError("invalid pr view token")
+                slot.pr_token = request["prToken"]
+                req_id = request.get("id")
+                if isinstance(req_id, str) and req_id:
+                    slot.pr_key = req_id
+                slot.project.reset_pull_request_backoff()
+                branch = slot.snapshot.get("branch", "")
+                summaries = slot.project.cached_pull_request_summaries()
+                lookup = slot.pr_key or (branch if branch not in ("", "detached") else None)
+                cached = slot.project.cached_pull_request_detail(lookup)
+                has_targets = slot.project.has_pr_targets()
+                if cached is not None:
+                    if cached.get("key"):
+                        slot.pr_key = cached["key"]
+                    self.emit({"type": "response", "root": root, "event": {
+                        "type": "pr", "prToken": slot.pr_token, "pr": cached,
+                        "prs": summaries, "activeKey": cached.get("key", "")}})
+                    if slot.pr_future is None and has_targets:
+                        slot.pr_wake_due_at = None
+                        slot.pr_next_poll_at = None
+                        slot.pr_force = False
+                        slot.pr_future = self.pr_pool.submit(
+                            slot.project.poll_pull_request,
+                            active_key=slot.pr_key, include_details=True, force=False)
+                else:
+                    if not has_targets:
+                        slot.pr_token = None
+                        self.emit({"type": "response", "root": root, "event": {
+                            "type": "notice", "error": True, "text": "No pull request available"}})
+                    elif slot.pr_future is None:
+                        slot.pr_wake_due_at = None
+                        slot.pr_next_poll_at = None
+                        slot.pr_force = True
+                        slot.pr_future = self.pr_pool.submit(
+                            slot.project.poll_pull_request,
+                            active_key=slot.pr_key, include_details=True, force=True)
+                    else:
+                        slot.pr_force = True
+                return
+            if action == "select-pr":
+                req_id = request.get("id")
+                if slot.pr_token is None or not isinstance(req_id, str) or not req_id:
+                    raise ValueError("invalid pr selection")
+                slot.pr_key = req_id
+                summaries = slot.project.cached_pull_request_summaries()
+                cached = slot.project.cached_pull_request_detail(slot.pr_key)
+                if cached is not None:
+                    self.emit({"type": "response", "root": root, "event": {
+                        "type": "pr", "prToken": slot.pr_token, "pr": cached,
+                        "prs": summaries, "activeKey": cached.get("key", "")}})
+                if slot.pr_future is None and slot.project.has_pr_targets():
+                    slot.pr_wake_due_at = None
+                    slot.pr_next_poll_at = None
+                    slot.pr_force = False
+                    slot.pr_future = self.pr_pool.submit(
+                        slot.project.poll_pull_request,
+                        active_key=slot.pr_key, include_details=True, force=False)
+                return
+            if action == "close-pr":
+                if type(request.get("prToken")) is not int or request["prToken"] < 1:
+                    raise ValueError("invalid pr view token")
+                if slot.pr_token == request["prToken"]:
+                    slot.pr_token = None
+                    interval = slot.project.pull_request_poll_interval(detail_open=False)
+                    slot.pr_next_poll_at = (
+                        (time.monotonic() + interval)
+                        if (interval is not None and slot.visible and "pr" in slot.preferences["entries"])
+                        else None
+                    )
+                return
+            if action == "refresh-pr":
+                slot.project.reset_pull_request_backoff()
+                if not slot.project.has_pr_targets():
+                    self.emit({"type": "response", "root": root, "event": {
+                        "type": "notice", "error": True, "text": "No pull request available"}})
+                    return
+                if slot.pr_future is None:
+                    slot.pr_wake_due_at = None
+                    slot.pr_next_poll_at = None
+                    slot.pr_force = True
+                    slot.pr_future = self.pr_pool.submit(
+                        slot.project.poll_pull_request,
+                        active_key=slot.pr_key,
+                        include_details=(slot.pr_token is not None), force=True)
+                else:
+                    slot.pr_force = True
+                return
             if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
-                              "close-task", "stop-task", "open-editor", "open-url"):
+                              "close-task", "stop-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
                 raise ValueError("unknown project action")
             if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task"):
                 if action == "open-url":
                     rows = slot.snapshot.get("servers", [])
-                elif action in ("stop-task", "open-agent-task"):
+                elif action == "stop-task":
                     rows = slot.snapshot.get("agentTasks", [])
+                elif action == "open-agent-task":
+                    rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("subagents", [])]
                 else:
                     rows = slot.snapshot.get("scripts", [])
                 if not isinstance(request.get("id"), str) or not any(row.get("id") == request["id"] for row in rows):
@@ -1090,7 +1257,10 @@ class Watcher:
                 try:
                     result = future.result()
                     if kind == "refresh":
+                        initial_refresh = not slot.snapshot
                         slot.snapshot = result
+                        if initial_refresh and slot.project.consume_pr_wake():
+                            self._schedule_pr_wake(slot, now)
                         if slot.visible:
                             self.emit({"type": "project", "root": key, "project": result})
                             slot.watch_paths = slot.project.watch_paths()
@@ -1101,15 +1271,84 @@ class Watcher:
                     elif kind == "run-script-terminal":
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": {"type": "script-terminal", "spec": result}})
+                    elif kind == "draft-pr":
+                        if result is not None:
+                            self.emit({"type": "response", "root": key, "event": {
+                                "type": "draft-input", "text": result["text"], "notice": result["notice"]}})
                     elif kind != "close-task":
                         self.emit({"type": "response", "root": key, "event": {
                             "type": "diff" if kind == "diff" else "notice", "text": text(result, 120000 if kind == "diff" else 2000)}})
                 except Exception as error:
                     self.emit({"type": "response", "root": key, "event": {"type": "notice", "error": True, "text": text(error)}})
-                if kind not in ("refresh", "task-tail", "close-task"):
+                if kind not in ("refresh", "task-tail", "close-task", "open-pr-url", "draft-pr"):
                     slot.refresh_soon()
                 if kind == "stop-task" and slot.task is not None:
                     slot.enqueue("task-tail")
+            if slot.pr_future and slot.pr_future.done():
+                pr_future = slot.pr_future
+                was_force = slot.pr_force
+                slot.pr_future = None
+                slot.pr_force = False
+                slot.pr_last_fetch_at = now
+                try:
+                    detail = pr_future.result()
+                    summaries = slot.project.cached_pull_request_summaries()
+                    summary_digest = json.dumps(summaries, sort_keys=True, ensure_ascii=False) if summaries else None
+                    if summary_digest != slot.pr_summary_digest:
+                        slot.pr_summary_digest = summary_digest
+                        slot.refresh_soon(0)
+                    if detail is None and summaries:
+                        detail = slot.project.cached_pull_request_detail(slot.pr_key)
+                    if slot.pr_token is not None:
+                        if detail is not None:
+                            if detail.get("key"):
+                                slot.pr_key = detail["key"]
+                            self.emit({"type": "response", "root": key, "event": {
+                                "type": "pr", "prToken": slot.pr_token, "pr": detail,
+                                "prs": summaries, "activeKey": detail.get("key", "")}})
+                        elif was_force:
+                            self.emit({"type": "response", "root": key, "event": {
+                                "type": "notice", "error": True, "text": "No pull request found"}})
+                    elif was_force:
+                        if detail is not None:
+                            self.emit({"type": "response", "root": key, "event": {
+                                "type": "notice", "text": "PR #%s refreshed" % detail["number"]}})
+                        else:
+                            self.emit({"type": "response", "root": key, "event": {
+                                "type": "notice", "text": "No pull request found"}})
+                except Exception as error:
+                    if was_force:
+                        self.emit({"type": "response", "root": key, "event": {
+                            "type": "notice", "error": True, "text": text(error)}})
+                if slot.pr_pending_wake:
+                    slot.pr_pending_wake = False
+                    if slot.visible and "pr" in slot.preferences["entries"]:
+                        slot.pr_wake_due_at = now + PR_MIN_AUTO_INTERVAL
+                else:
+                    interval = slot.project.pull_request_poll_interval(detail_open=(slot.pr_token is not None))
+                    slot.pr_next_poll_at = (
+                        (now + interval)
+                        if (interval is not None and slot.visible and "pr" in slot.preferences["entries"])
+                        else None
+                    )
+            wake_due = slot.pr_wake_due_at is not None and now >= slot.pr_wake_due_at
+            poll_due = slot.pr_next_poll_at is not None and now >= slot.pr_next_poll_at
+            if (slot.visible and "pr" in slot.preferences["entries"]
+                    and slot.pr_future is None
+                    and (wake_due or poll_due)):
+                slot.pr_wake_due_at = None
+                slot.pr_next_poll_at = None
+                if slot.project.has_pr_targets():
+                    slot.pr_force = False
+                    slot.pr_future = self.pr_pool.submit(
+                        slot.project.poll_pull_request,
+                        active_key=slot.pr_key,
+                        include_details=(slot.pr_token is not None),
+                        force=False,
+                    )
+                elif slot.pr_summary_digest is not None:
+                    slot.pr_summary_digest = None
+                    slot.refresh_soon(0)
             if slot.visible and slot.kind != "refresh" and now >= slot.refresh_at:
                 slot.enqueue("refresh")
                 slot.refresh_at = now + PROJECT_REFRESH_INTERVAL
@@ -1121,7 +1360,7 @@ class Watcher:
                 slot.future = self.pool.submit(slot.execute, slot.kind, request)
         remaining = []
         for slot in self.retired:
-            if slot.future and not slot.future.done():
+            if (slot.future and not slot.future.done()) or (slot.pr_future and not slot.pr_future.done()):
                 remaining.append(slot)
             else:
                 slot.project.close()
@@ -1262,7 +1501,8 @@ class Watcher:
                 else:
                     self.check_pending_native()
                 self.project_tick()
-                busy = any(entry["project"] and entry["project"].future for entry in self.roots.values())
+                busy = any(entry["project"] and (entry["project"].future or entry["project"].pr_future)
+                           for entry in self.roots.values())
                 for key, mask in self.selector.select(0.05 if busy else 0.25):
                     kind, payload = key.data
                     try:
@@ -1322,6 +1562,7 @@ class Watcher:
         # Never close ProjectState while a serial action holds its lock; drain
         # queued OS work before releasing observers, without signaling services.
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.pr_pool.shutdown(wait=True, cancel_futures=True)
         for slot in self.retired:
             slot.project.close()
         if self.lock_fd is not None:

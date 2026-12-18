@@ -336,3 +336,69 @@ fn agy_task_without_pid_renders_details_and_stoppable_task_confirms_before_stopp
     assert_eq!(fixture.key(KeyCode::Char('x')), None);
     assert_eq!(fixture.key(KeyCode::Char('x')), Some(json!({"type": "stop-task", "id": "agy-cmd"})));
 }
+
+#[test]
+fn subagent_progress_view_pins_checklist_and_toggles_prompt_with_p() {
+    let mut fixture = Fixture::new(84, 18);
+    fixture.receive(json!({"task": {
+        "id": "agy-sub-1",
+        "label": "OAuth Revocation Developer",
+        "kind": "subagent",
+        "subagentId": "354ef0f5-81c8-4003-a393-60efe89db91d",
+        "typeName": "self",
+        "model": "gemini-4-pro",
+        "state": "running",
+        "elapsed": "04:20",
+        "lastUpdated": "18:16:19",
+        "command": "Implement family-scoped revocation across swan and magpie.",
+        "cwd": "/project",
+        "logFile": "/brain/354ef0f5/transcript.jsonl",
+        "stoppable": false,
+        "turnCount": 12,
+        "toolCount": 28,
+        "tokens": "120k ctx · 4.2k out",
+        "stepsDone": 1,
+        "stepsTotal": 3,
+        "currentActivity": "● Implement swan changes",
+        "steps": [
+            {"title": "Create git worktrees", "status": "done"},
+            {"title": "Implement swan changes", "status": "in_progress"},
+            {"title": "Run verification tests", "status": "pending"}
+        ],
+        "events": [
+            {"time": "18:10:01", "kind": "thinking", "text": "💭 Checking branch baselines"},
+            {"time": "18:10:02", "kind": "tool", "text": "→ run_command  Create worktree  ✓"},
+            {"time": "18:12:15", "kind": "step", "text": "☑ Steps 1/3 · Implement swan changes"},
+            {"time": "18:14:00", "kind": "ok", "text": "✓ Run magpie tests (11s, exit 0)"},
+            {"time": "18:16:19", "kind": "reply", "text": "▸ magpie tests passed (79/79)"}
+        ],
+        "text": "fallback"
+    }}));
+
+    let screen = fixture.screen();
+    assert!(screen.contains("OAuth Revocation Developer · subagent · Running · 04:20 · 1/3"));
+    assert!(screen.contains("Model gemini-4-pro · Steps 1/3 · Turns 12 · Tools 28"));
+    assert!(screen.contains("Now  ● Implement swan changes"));
+    assert!(screen.contains("✓ Create git worktrees"));
+    assert!(screen.contains("● Implement swan changes"));
+    assert!(screen.contains("○ Run verification tests"));
+    assert!(screen.contains("magpie tests passed (79/79)"));
+    assert!(screen.contains("p Prompt"));
+
+    // Pressing 'p' jumps to the top to inspect the full Prompt while keeping the pinned header.
+    assert_eq!(fixture.key(KeyCode::Char('p')), None);
+    let prompt_screen = fixture.screen();
+    assert!(prompt_screen.contains("Prompt"));
+    assert!(prompt_screen.contains("Implement family-scoped revocation"));
+    assert!(prompt_screen.contains("✓ Create git worktrees"));
+
+    // Pressing 'p' again returns to follow-tail mode.
+    assert_eq!(fixture.key(KeyCode::Char('p')), None);
+    assert_eq!(fixture.view.offset, None);
+    assert!(fixture.screen().contains("magpie tests passed (79/79)"));
+
+    // Tiny view degrades gracefully without panicking.
+    let mut tiny = Fixture::new(24, 6);
+    tiny.receive(fixture.view.task.clone());
+    assert!(tiny.screen().contains("Task") || tiny.screen().contains("OAuth"));
+}

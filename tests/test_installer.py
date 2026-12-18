@@ -256,6 +256,76 @@ class InstallerTests(unittest.TestCase):
             self.installed("--agy-hooks", str(hooks))
         self.assertEqual(hooks.read_bytes(), before)
 
+    def test_all_coding_agent_hooks_merge_preserve_existing_and_uninstall_cleanly(self):
+        claude_settings = self.home / ".claude/settings.json"
+        claude_settings.parent.mkdir(parents=True)
+        claude_original = {
+            "env": {"ANTHROPIC_MODEL": "claude-sonnet-4-6"},
+            "hooks": {
+                "SubagentStart": [{"hooks": [{"type": "command", "command": "/usr/local/bin/other-hook"}]}],
+                "Notification": [{"matcher": "*", "hooks": [{"type": "command", "command": "/usr/local/bin/notify"}]}],
+            },
+        }
+        claude_settings.write_text(json.dumps(claude_original))
+
+        codex_hooks = self.home / ".codex/hooks.json"
+        codex_hooks.parent.mkdir(parents=True)
+        codex_original = {
+            "hooks": {
+                "SubagentStart": [{"hooks": [{"type": "command", "command": "/usr/local/bin/codex-other", "timeout": 5}]}],
+            },
+        }
+        codex_hooks.write_text(json.dumps(codex_original))
+
+        agy_hooks = self.home / ".gemini/config/hooks.json"
+        agy_hooks.parent.mkdir(parents=True)
+        agy_original = {"other-plugin": {"Stop": [{"type": "command", "command": "true"}]}}
+        agy_hooks.write_text(json.dumps(agy_original))
+
+        state = self.installed("--all-hooks")
+        self.assertTrue(installer.status(self.prefix, state)["healthy"])
+
+        # Verify Claude Code and Codex preserved existing config and appended rex-sidebar hooks.
+        claude_after = json.loads(claude_settings.read_text())
+        self.assertEqual(claude_after["env"], claude_original["env"])
+        self.assertEqual(claude_after["hooks"]["Notification"], claude_original["hooks"]["Notification"])
+        self.assertEqual(len(claude_after["hooks"]["SubagentStart"]), 2)
+        self.assertEqual(claude_after["hooks"]["SubagentStart"][0], claude_original["hooks"]["SubagentStart"][0])
+        self.assertEqual(claude_after["hooks"]["SubagentStart"][1]["hooks"][0]["statusMessage"], "rex-sidebar")
+
+        codex_after = json.loads(codex_hooks.read_text())
+        self.assertEqual(len(codex_after["hooks"]["SubagentStart"]), 2)
+        self.assertTrue(codex_after["hooks"]["SubagentStart"][1]["hooks"][0]["async"])
+
+        # Verify OpenCode, Pi, and OMP standalone plugins/extensions were created.
+        opencode_plugin = self.home / ".config/opencode/plugins/rex-sidebar.ts"
+        pi_ext = self.home / ".pi/agent/extensions/rex-sidebar.ts"
+        omp_ext = self.home / ".omp/agent/extensions/rex-sidebar.ts"
+        for target in (opencode_plugin, pi_ext, omp_ext):
+            self.assertTrue(target.is_file(), f"missing {target}")
+            self.assertIn("agent_hooks.py", target.read_text())
+
+        # Reinstall without repeating --all-hooks retains and updates all configured hooks idempotently.
+        reinstalled = self.installed()
+        self.assertEqual(reinstalled["paths"], state["paths"])
+        self.assertTrue(installer.status(self.prefix, reinstalled)["healthy"])
+
+        # Tampering with a managed Claude hook entry is detected and blocks unsafe uninstall.
+        tampered = json.loads(claude_settings.read_text())
+        tampered["hooks"]["SubagentStart"][1]["hooks"][0]["command"] = "tampered"
+        claude_settings.write_text(json.dumps(tampered))
+        self.assertFalse(installer.status(self.prefix, reinstalled)["healthy"])
+        with self.assertRaisesRegex(installer.InstallError, "modified"):
+            self.perform(self.arguments("uninstall"))
+        # Restore managed entry and verify uninstall cleanly restores every config file.
+        claude_settings.write_text(json.dumps(claude_after))
+        self.perform(self.arguments("uninstall"))
+        self.assertEqual(json.loads(claude_settings.read_text()), claude_original)
+        self.assertEqual(json.loads(codex_hooks.read_text()), codex_original)
+        self.assertEqual(json.loads(agy_hooks.read_text()), agy_original)
+        for target in (opencode_plugin, pi_ext, omp_ext):
+            self.assertFalse(target.exists(), f"stale {target}")
+
     def test_skills_are_opt_in_repeated_and_shell_quoted(self):
         first = self.home / "custom skills/rex-sidebar"
         second = self.home / "other skills/rex-sidebar"

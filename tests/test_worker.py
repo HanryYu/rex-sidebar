@@ -121,12 +121,28 @@ class PreferencesTests(Fixture):
         previous = {"v": 1, "autoShow": ["agy", "pi"], "editor": "zed", "entries": ["changes"]}
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
-        self.assertEqual(upgraded, {"v": 2, "autoShow": ["claude", "opencode", "pi", "agy"],
-                                   "editor": "zed", "entries": ["changes"]})
+        self.assertEqual(upgraded, {"v": 3, "autoShow": ["claude", "opencode", "pi", "agy"],
+                                   "editor": "zed", "entries": ["changes", "pr"]})
         self.assertEqual(worker.read_json(path), upgraded)
         muted = dict(upgraded, autoShow=["opencode", "pi", "agy"])
         private_write(path, muted)
         self.assertEqual(worker.read_preferences(self.watcher.state), muted)
+
+    def test_upgrade_v2_to_v3_adds_pr_entry_without_resetting_user_choices(self):
+        path = self.watcher.state / worker.PREFERENCES_NAME
+        previous = {"v": 2, "autoShow": ["claude"], "editor": "cursor", "entries": ["editor", "changes", "tasks"]}
+        private_write(path, previous)
+        upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
+        self.assertEqual(upgraded, {
+            "v": 3,
+            "autoShow": ["claude"],
+            "editor": "cursor",
+            "entries": ["editor", "changes", "pr", "tasks"],
+        })
+        self.assertEqual(worker.read_json(path), upgraded)
+        disabled_pr = dict(upgraded, entries=["editor", "changes", "tasks"])
+        private_write(path, disabled_pr)
+        self.assertEqual(worker.read_preferences(self.watcher.state), disabled_pr)
 
 
 class SecurityTests(Fixture):
@@ -1139,6 +1155,319 @@ class CliTests(Fixture):
         self.assertEqual(restarted.ready["managed"], [final_entry])
         restarted.send({"type": "stop"})
         self.assertEqual(restarted.process.wait(timeout=5), 0)
+
+
+class PullRequestWorkerTests(Fixture):
+    def _sample_detail(self):
+        summary = {
+            "number": 42,
+            "title": "Add PR sidebar",
+            "state": "open",
+            "url": "https://github.com/octo/rex-sidebar/pull/42",
+            "headRefName": "topic",
+            "baseRefName": "main",
+            "headRefOid": "a1b2c3d",
+            "author": "henry",
+            "additions": 10,
+            "deletions": 2,
+            "changedFiles": 1,
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "CHANGES_REQUESTED",
+            "checks": {"state": "failing", "total": 1, "passed": 0, "failed": 1, "pending": 0, "skipped": 0},
+            "comments": {"total": 1, "threadsTotal": 1, "unresolved": 1, "resolved": 0},
+            "updatedAt": "2026-12-18T02:30:00Z",
+        }
+        detail = dict(summary, loading=False, fetchedAt="02:30:00", error="", body="Details", labels=[],
+                      reviewers=[], checkItems=[{
+                          "id": "check-0", "name": "ci", "workflow": "CI", "state": "fail",
+                          "statusText": "Failure", "description": "", "url": "https://github.com/octo/rex-sidebar/actions/runs/1",
+                      }], threads=[{
+                          "id": "T1", "path": "tracked", "line": 1, "startLine": None,
+                          "isResolved": False, "isOutdated": False, "diffHunk": "",
+                          "url": "https://github.com/octo/rex-sidebar/pull/42#discussion_r1",
+                          "comments": [{"id": "C1", "author": "alice", "time": "2026-12-18T02:00:00Z",
+                                        "body": "Fix typo", "url": "https://github.com/octo/rex-sidebar/pull/42#discussion_r1"}],
+                      }], conversation=[])
+        return summary, detail
+
+    def test_pr_json_publish_allowed(self):
+        self.assertIn("pr.json", worker.PUBLISH_NAMES)
+        worker.atomic_json(self.root, "pr.json", {"v": 1, "pr": {"number": 42}})
+        self.assertEqual(worker.read_json(self.root / "pr.json")["pr"]["number"], 42)
+
+    def test_pr_actions_open_close_refresh_url_and_draft(self):
+        self.repository()
+        summary, detail = self._sample_detail()
+        slot = self.observe()
+        self.pump(lambda: slot.pr_future is None)
+        # Seed observer cache directly to verify zero-latency open-pr and action routing
+        with slot.project._pr._lock:
+            slot.project._pr._cache["topic"] = {"summary": summary, "detail": detail}
+
+        with mock.patch.object(slot.project, "poll_pull_request", return_value=detail) as poll_mock:
+            # Invalid token rejected
+            with self.assertRaises(ValueError):
+                self.watcher.command({"type": "project", "root": str(self.root),
+                                      "request": {"type": "open-pr", "prToken": 0}})
+
+            start = len(self.events)
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "open-pr", "prToken": 7}})
+            first = next(e["event"] for e in self.events[start:] if e["type"] == "response")
+            self.assertEqual(first["type"], "pr")
+            self.assertEqual(first["prToken"], 7)
+            self.assertEqual(first["pr"]["number"], 42)
+            self.pump(lambda: slot.pr_future is None)
+            self.assertTrue(poll_mock.called)
+
+            # refresh-pr forces fetch and emits updated pr event while open
+            start = len(self.events)
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "refresh-pr"}})
+            self.pump(lambda: any(e["type"] == "response" and e["event"].get("type") == "pr"
+                                  for e in self.events[start:]))
+
+            # close-pr clears token
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "close-pr", "prToken": 7}})
+            self.assertIsNone(slot.pr_token)
+
+        # draft-pr emits draft-input
+        event = self.action({"type": "draft-pr", "intent": "address-thread", "id": "T1"})
+        self.assertEqual(event["type"], "draft-input")
+        self.assertIn("PR #42", event["text"])
+        self.assertIn("tracked:1", event["text"])
+        self.assertIn("Review PR prompt", event["notice"])
+
+        # open-pr-url invokes system opener with validated https URL
+        with mock.patch.object(worker.subprocess, "Popen") as popen_mock:
+            event = self.action({"type": "open-pr-url", "target": "check", "id": "check-0"})
+            self.assertEqual(event["type"], "notice")
+            self.assertFalse(event.get("error", False))
+            popen_mock.assert_called_once()
+            self.assertEqual(popen_mock.call_args[0][0][1], "https://github.com/octo/rex-sidebar/actions/runs/1")
+
+    def test_multi_repo_select_pr_non_git_workspace_and_wake_triggers(self):
+        # Non-git workspace with two cached PRs
+        summary_a, detail_a = self._sample_detail()
+        summary_a = dict(summary_a, key="org/alpha#42", repo="alpha", repoFullName="org/alpha", checkoutRoot="/ws/alpha")
+        detail_a = dict(detail_a, key="org/alpha#42", repo="alpha", repoFullName="org/alpha", checkoutRoot="/ws/alpha")
+        summary_b = dict(summary_a, key="org/beta#88", repo="beta", repoFullName="org/beta", checkoutRoot="/ws/beta",
+                         number=88, title="Beta PR", url="https://github.com/org/beta/pull/88")
+        detail_b = dict(detail_a, key="org/beta#88", repo="beta", repoFullName="org/beta", checkoutRoot="/ws/beta",
+                        number=88, title="Beta PR", url="https://github.com/org/beta/pull/88")
+
+        slot = self.observe()
+        self.pump(lambda: slot.pr_future is None)
+        self.assertFalse(slot.snapshot["git"])
+
+        with slot.project._pr._lock:
+            slot.project._pr._by_key = {
+                "org/alpha#42": {"summary": summary_a, "detail": detail_a},
+                "org/beta#88": {"summary": summary_b, "detail": detail_b},
+            }
+            slot.project._pr._ordered_keys = ["org/alpha#42", "org/beta#88"]
+
+        with mock.patch.object(slot.project, "has_pr_targets", return_value=True), \
+             mock.patch.object(slot.project, "poll_pull_request", return_value=detail_b):
+            # open-pr works in non-git workspace and accepts optional id
+            start = len(self.events)
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "open-pr", "prToken": 3, "id": "org/beta#88"}})
+            first = next(e["event"] for e in self.events[start:] if e["type"] == "response")
+            self.assertEqual(first["type"], "pr")
+            self.assertEqual(first["activeKey"], "org/beta#88")
+            self.assertEqual([p["key"] for p in first["prs"]], ["org/alpha#42", "org/beta#88"])
+            self.pump(lambda: slot.pr_future is None)
+
+            # select-pr switches activeKey immediately
+            start = len(self.events)
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "select-pr", "id": "org/alpha#42"}})
+            switched = next(e["event"] for e in self.events[start:] if e["type"] == "response")
+            self.assertEqual(switched["type"], "pr")
+            self.assertEqual(switched["activeKey"], "org/alpha#42")
+            self.assertEqual(switched["pr"]["number"], 42)
+            self.pump(lambda: slot.pr_future is None)
+
+        # draft-pr uses slot.pr_key even when git is False
+        event = self.action({"type": "draft-pr", "intent": "fix-checks", "prKey": "org/beta#88"})
+        self.assertEqual(event["type"], "draft-input")
+        self.assertIn("org/beta PR #88", event["text"])
+        self.assertIn("(local checkout: /ws/beta)", event["text"])
+
+        # file_events on refs/remotes does NOT blindly schedule PR wake
+        slot.pr_wake_due_at = None
+        remotes_path = Path(slot.project.cwd) / ".git" / "refs" / "remotes"
+        slot.watch_paths.add(remotes_path)
+        with mock.patch.object(self.watcher.events, "drain", return_value={remotes_path}), \
+             mock.patch.object(self.watcher, "sync_events"):
+            self.watcher.file_events()
+        self.assertIsNone(slot.pr_wake_due_at)
+
+    def test_no_hook_prs_means_zero_polling_on_startup_edits_commits_and_idle(self):
+        self.repository()
+        self.watcher.scan()
+        self.watcher.command({"type": "observe", "root": str(self.root)})
+        slot = self.watcher.roots[str(self.root)]["project"]
+        srv_patch = mock.patch.object(slot.project, "_servers", return_value=([], []))
+        srv_patch.start()
+        self.addCleanup(srv_patch.stop)
+
+        with mock.patch.object(slot.project, "poll_pull_request") as poll_mock:
+            # 1. Initial refresh completes with 0 PR polls and no timer
+            self.pump(lambda: bool(slot.snapshot) and slot.future is None)
+            self.assertEqual(poll_mock.call_count, 0)
+            self.assertIsNone(slot.pr_next_poll_at)
+            self.assertIsNone(slot.pr_wake_due_at)
+
+            # 2. File edit + commit + file_events -> still 0 PR polls
+            (self.repo / "tracked").write_text("edited line\n", encoding="utf-8")
+            self.git("add", "tracked")
+            self.git("commit", "-m", "edit")
+            with mock.patch.object(self.watcher.events, "drain", return_value={self.repo / ".git" / "HEAD"}), \
+                 mock.patch.object(self.watcher, "sync_events"):
+                self.watcher.file_events()
+            slot.refresh_soon(0)
+            self.pump(lambda: slot.future is None and slot.pr_future is None)
+            self.assertEqual(poll_mock.call_count, 0)
+            self.assertIsNone(slot.pr_next_poll_at)
+
+            # 3. Advance time +1000s and tick repeatedly -> still 0 PR polls
+            fake_now = time.monotonic() + 1000.0
+            with mock.patch.object(worker.time, "monotonic", return_value=fake_now):
+                for _ in range(5):
+                    self.watcher.project_tick()
+            self.pump(lambda: slot.future is None and slot.pr_future is None)
+            self.assertEqual(poll_mock.call_count, 0)
+            self.assertIsNone(slot.pr_next_poll_at)
+
+    def test_hook_burst_throttling_coalesces_into_single_poll(self):
+        self.repository()
+        _, detail = self._sample_detail()
+        slot = self.observe()
+        self.pump(lambda: bool(slot.snapshot) and slot.future is None)
+
+        hook_file = slot.project._hook_pr_state_path()
+        self.assertIsNotNone(hook_file)
+        hook_file.parent.mkdir(parents=True, exist_ok=True)
+        slot.watch_paths.add(hook_file)
+
+        base_t = 5000.0
+        with mock.patch.object(slot.project, "poll_pull_request", return_value=detail) as poll_mock:
+            # 4 rapid hook wake events within 0.5s
+            for idx in range(4):
+                t = base_t + idx * 0.15
+                hook_file.write_text(json.dumps({
+                    "v": 1,
+                    "sessionId": "sess-burst",
+                    "trackedPrs": ["https://github.com/octo/rex-sidebar/pull/42"],
+                    "prWakeAt": 100.0 + idx,
+                }))
+                with mock.patch.object(worker.time, "monotonic", return_value=t), \
+                     mock.patch.object(self.watcher.events, "drain", return_value={hook_file}), \
+                     mock.patch.object(self.watcher, "sync_events"):
+                    self.watcher.file_events()
+                    self.watcher.project_tick()
+
+            # Before PR_HOOK_DEBOUNCE elapses after last event, 0 polls launched
+            self.assertEqual(poll_mock.call_count, 0)
+            self.assertIsNotNone(slot.pr_wake_due_at)
+
+            # After PR_HOOK_DEBOUNCE elapses, exactly 1 poll fires
+            with mock.patch.object(worker.time, "monotonic", return_value=base_t + 0.45 + worker.PR_HOOK_DEBOUNCE + 0.1):
+                self.watcher.project_tick()
+            self.pump(lambda: slot.pr_future is None)
+            self.assertEqual(poll_mock.call_count, 1)
+
+    def test_git_push_no_pr_stops_polling_and_active_timer_teardown(self):
+        self.repository()
+        slot = self.observe()
+        self.pump(lambda: bool(slot.snapshot) and slot.future is None)
+
+        hook_file = slot.project._hook_pr_state_path()
+        hook_file.parent.mkdir(parents=True, exist_ok=True)
+        slot.watch_paths.add(hook_file)
+
+        # 1. git_push hook with no open PR -> probes once, pr_next_poll_at becomes None
+        hook_file.write_text(json.dumps({
+            "v": 1,
+            "sessionId": "sess-teardown",
+            "trackedRepos": [str(self.repo)],
+            "prRepoModes": {str(self.repo): "git_push"},
+            "prWakeAt": 200.0,
+        }))
+        base_t = 6000.0
+        with mock.patch.object(slot.project, "poll_pull_request", return_value=None) as poll_mock:
+            with mock.patch.object(worker.time, "monotonic", return_value=base_t), \
+                 mock.patch.object(self.watcher.events, "drain", return_value={hook_file}), \
+                 mock.patch.object(self.watcher, "sync_events"):
+                self.watcher.file_events()
+            with mock.patch.object(worker.time, "monotonic", return_value=base_t + worker.PR_HOOK_DEBOUNCE + 0.1):
+                self.watcher.project_tick()
+            self.pump(lambda: slot.pr_future is None)
+            self.assertEqual(poll_mock.call_count, 1)
+            self.assertIsNone(slot.pr_next_poll_at)
+
+            # Advancing +1000s causes 0 further polls
+            with mock.patch.object(worker.time, "monotonic", return_value=base_t + 1000.0):
+                self.watcher.project_tick()
+            self.assertEqual(poll_mock.call_count, 1)
+
+        # 2. Bind two open PRs, open detail overlay (pr_token=5), verify timer is active
+        summary_a, detail_a = self._sample_detail()
+        summary_a = dict(summary_a, key="org/alpha#42", state="open")
+        detail_a = dict(detail_a, key="org/alpha#42", state="open")
+        summary_b = dict(summary_a, key="org/beta#88", number=88, state="open",
+                         url="https://github.com/org/beta/pull/88")
+        detail_b = dict(detail_a, key="org/beta#88", number=88, state="open",
+                        url="https://github.com/org/beta/pull/88")
+
+        with slot.project._pr._lock:
+            slot.project._pr._by_key = {
+                "org/alpha#42": {"summary": summary_a, "detail": detail_a},
+                "org/beta#88": {"summary": summary_b, "detail": detail_b},
+            }
+            slot.project._pr._ordered_keys = ["org/alpha#42", "org/beta#88"]
+
+        with mock.patch.object(slot.project, "poll_pull_request", return_value=detail_a):
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "open-pr", "prToken": 5, "id": "org/alpha#42"}})
+            self.pump(lambda: slot.pr_future is None)
+        self.assertEqual(slot.pr_token, 5)
+        self.assertIsNotNone(slot.pr_next_poll_at)
+
+        # 3. Both PRs merge -> after poll completes, pr_next_poll_at is actively removed (None) EVEN WITH pr_token open!
+        def mark_all_merged(*args, **kwargs):
+            with slot.project._pr._lock:
+                for entry in slot.project._pr._by_key.values():
+                    entry["summary"]["state"] = "merged"
+                    entry["detail"]["state"] = "merged"
+            return dict(detail_a, state="merged")
+
+        with mock.patch.object(slot.project, "poll_pull_request", side_effect=mark_all_merged):
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "refresh-pr"}})
+            self.pump(lambda: slot.pr_future is None)
+        self.assertEqual(slot.pr_token, 5)
+        self.assertIsNone(slot.pr_next_poll_at)
+
+        # 4. Re-open one PR -> timer becomes active; suspend actively tears down all PR timers
+        with slot.project._pr._lock:
+            slot.project._pr._by_key["org/beta#88"]["summary"]["state"] = "open"
+            slot.project._pr._by_key["org/beta#88"]["detail"]["state"] = "open"
+        with mock.patch.object(slot.project, "poll_pull_request", return_value=detail_b):
+            self.watcher.command({"type": "project", "root": str(self.root),
+                                  "request": {"type": "refresh-pr"}})
+            self.pump(lambda: slot.pr_future is None)
+        self.assertIsNotNone(slot.pr_next_poll_at)
+
+        self.watcher.command({"type": "suspend", "root": str(self.root)})
+        self.assertFalse(slot.visible)
+        self.assertIsNone(slot.pr_next_poll_at)
+        self.assertIsNone(slot.pr_wake_due_at)
+        self.assertFalse(slot.pr_pending_wake)
 
 
 if __name__ == "__main__":

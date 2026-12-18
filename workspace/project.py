@@ -31,6 +31,20 @@ except ImportError:
     agy_tasks = importlib.util.module_from_spec(_agy_tasks_spec)
     _agy_tasks_spec.loader.exec_module(agy_tasks)
 
+try:
+    import agent_hooks
+except ImportError:
+    _agent_hooks_spec = importlib.util.spec_from_file_location("agent_hooks", Path(__file__).resolve().parent / "agent_hooks.py")
+    agent_hooks = importlib.util.module_from_spec(_agent_hooks_spec)
+    _agent_hooks_spec.loader.exec_module(agent_hooks)
+
+try:
+    import pull_request
+except ImportError:
+    _pull_request_spec = importlib.util.spec_from_file_location("pull_request", Path(__file__).resolve().parent / "pull_request.py")
+    pull_request = importlib.util.module_from_spec(_pull_request_spec)
+    _pull_request_spec.loader.exec_module(pull_request)
+
 
 class PathEvents:
     """Shallow macOS vnode notifications; callers keep a periodic fallback."""
@@ -220,7 +234,12 @@ class ProjectState:
         self.config = self._config_directory / (self.project_key + ".json")
         self._worktrees = [self.root]
         self._lock = threading.RLock()
+        self._pr_lock = threading.Lock()
         self._checkout_git = None
+        self._pr = pull_request.PullRequestObserver()
+        self._child_git_roots_cache = None
+        self._last_pr_wake_at = 0.0
+        self._last_pr_hook_sig = ("", (), (), 0.0)
         self._scripts = {}
         self._children = []
         self._script_runs = {}
@@ -229,6 +248,8 @@ class ProjectState:
         self._agent_task_map = {}
         self._agent_tasks_by_id = {}
         self._agy_transcript_path = ""
+        self._subagent_transcript_paths = []
+        self._subagent_parse_cache = {}
         self._file_counts = {}
         self._script_files = {}
         self._supervisor_at = None
@@ -1451,9 +1472,90 @@ class ProjectState:
         return f"{minutes:02d}:{secs:02d}"
 
     def _agy_hook_state_path(self):
-        if self.provider != "agy" or not self.anchor or not self.hook_state_dir:
+        if not self.anchor or not self.hook_state_dir:
             return None
-        return self.hook_state_dir / "agy-tasks" / (agy_tasks._digest(self.anchor) + ".json")
+        if self.provider == "agy":
+            return self.hook_state_dir / "agy-tasks" / (agy_tasks._digest(self.anchor) + ".json")
+        normalized = agent_hooks.normalize_provider(self.provider)
+        if self.provider != "omp" and normalized in agent_hooks.PROVIDERS:
+            return self.hook_state_dir / "agent-tasks" / f"{normalized}-{agy_tasks._digest(self.anchor)}.json"
+        return None
+
+    def _hook_pr_state_path(self):
+        if not self.anchor or not self.hook_state_dir:
+            return None
+        if self.provider == "agy":
+            return self.hook_state_dir / "agy-tasks" / (agy_tasks._digest(self.anchor) + ".json")
+        normalized = agent_hooks.normalize_provider(self.provider)
+        if normalized in agent_hooks.PROVIDERS:
+            return self.hook_state_dir / "agent-tasks" / f"{normalized}-{agy_tasks._digest(self.anchor)}.json"
+        return None
+
+    def _load_hook_pr_state(self):
+        path = self._hook_pr_state_path()
+        if path is None or not path.is_file():
+            return "", [], [], {}, 0.0
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return "", [], [], {}, 0.0
+        try:
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                    return "", [], [], {}, 0.0
+                raw = stream.read(1024 * 1024)
+            data = json.loads(raw)
+        except (OSError, ValueError):
+            return "", [], [], {}, 0.0
+        if not isinstance(data, dict):
+            return "", [], [], {}, 0.0
+        session_token = str(data.get("conversationId") or data.get("sessionId") or "")
+        repos = [r for r in (data.get("trackedRepos") or []) if isinstance(r, str) and os.path.isabs(r)][:16]
+        prs = [u for u in (data.get("trackedPrs") or []) if isinstance(u, str) and u.startswith("https://")][:16]
+        raw_modes = data.get("prRepoModes")
+        repo_modes = {}
+        if isinstance(raw_modes, dict):
+            for k, v in raw_modes.items():
+                if isinstance(k, str) and os.path.isabs(k) and v in ("gh_pr", "git_push"):
+                    repo_modes[k] = v
+        try:
+            wake_at = float(data.get("prWakeAt") or 0.0)
+        except (TypeError, ValueError):
+            wake_at = 0.0
+        return session_token, repos, prs, repo_modes, wake_at
+
+    def _discover_child_git_roots(self):
+        if self.root != self.cwd or (Path(self.cwd) / ".git").exists():
+            return []
+        now = time.monotonic()
+        with self._pr_lock:
+            cached = self._child_git_roots_cache
+            if cached is not None and (now - cached[0]) < 15.0:
+                return list(cached[1])
+        roots = []
+        try:
+            with os.scandir(self.cwd) as entries:
+                candidates = sorted(entries, key=lambda e: e.name)
+            for entry in candidates:
+                if entry.name.startswith(".") or entry.name == "node_modules":
+                    continue
+                try:
+                    if not entry.is_dir(follow_symlinks=True):
+                        continue
+                    if (Path(entry.path) / ".git").exists():
+                        real = os.path.realpath(entry.path)
+                        if real not in roots:
+                            roots.append(real)
+                            if len(roots) >= 16:
+                                break
+                except OSError:
+                    continue
+        except OSError:
+            roots = []
+        with self._pr_lock:
+            self._child_git_roots_cache = (now, list(roots))
+        return roots
 
     def _load_agy_hook_state(self):
         path = self._agy_hook_state_path()
@@ -1474,7 +1576,8 @@ class ProjectState:
             return None
         if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
             return None
-        agy_tasks.reconcile_transcript(data)
+        if self.provider == "agy":
+            agy_tasks.reconcile_transcript(data)
         self._agy_transcript_path = data.get("transcriptPath") or ""
         return data
 
@@ -1532,31 +1635,115 @@ class ProjectState:
             return best_pid
         return None
 
-    def _agent_tasks(self):
-        """Observe live AGY tasks via lifecycle hooks, enriched with OS process verification."""
-        if self.provider != "agy":
+    def _agent_observations(self):
+        """Observe live agent tasks and subagents via lifecycle hooks, enriched with OS process verification."""
+        hook_supported = self.provider == "agy" or (
+            self.provider != "omp" and agent_hooks.normalize_provider(self.provider) in agent_hooks.PROVIDERS
+        )
+        if not hook_supported:
             with self._lock:
                 self._agent_task_map = {}
                 self._agent_tasks_by_id = {}
-            return [], []
+                self._subagent_transcript_paths = []
+            return [], [], []
 
         now = time.time()
         hook_state = self._load_agy_hook_state()
-        processes, direct = self._collect_agent_processes()
+        if self.provider != "agy" and not hook_state:
+            with self._lock:
+                self._agent_task_map = {}
+                self._agent_tasks_by_id = {}
+                self._subagent_transcript_paths = []
+            return [], [], []
+        has_hook_commands = bool(
+            hook_state and any(
+                isinstance(item, dict) and item.get("state") == "running" and (item.get("kind") or "command") == "command"
+                for item in hook_state.get("tasks", {}).values()
+            )
+        )
+        processes, direct = self._collect_agent_processes() if (self.provider == "agy" or has_hook_commands) else ({}, [])
 
-        tasks, mapping, claimed = [], {}, set()
+        tasks, subagents, mapping, claimed = [], [], {}, set()
+        subagent_watch = []
         if hook_state:
             transcript_path = hook_state.get("transcriptPath") or ""
+            parent_conv_id = hook_state.get("conversationId") or hook_state.get("sessionId") or ""
             for raw in hook_state.get("tasks", {}).values():
-                if not isinstance(raw, dict) or raw.get("state") != "running":
+                if not isinstance(raw, dict):
                     continue
                 kind = raw.get("kind") or "command"
-                started_at = float(raw.get("startedAt") or now)
-                age = max(0.0, now - started_at)
-                if raw.get("phase") == "starting" and not raw.get("background") and age < 2.0:
-                    continue
+                raw_state = raw.get("state") or "running"
                 task_id = str(raw.get("id") or "")
                 if not task_id:
+                    continue
+                started_at = float(raw.get("startedAt") or now)
+                finished_at = float(raw.get("finishedAt") or 0) if raw.get("finishedAt") else 0.0
+
+                if kind == "subagent":
+                    if raw_state != "running" and now - (finished_at or started_at) > agy_tasks.FINISHED_RETENTION_SECONDS:
+                        continue
+                    end_at = finished_at if (raw_state != "running" and finished_at) else now
+                    age = max(0.0, end_at - started_at)
+                    elapsed = self._format_elapsed(age)
+                    started = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(started_at))
+                    label = _text(raw.get("label") or "Subagent")[:64]
+                    subagent_id = _text(raw.get("subagentId") or "")
+                    raw_log = raw.get("logFile") or ""
+                    resolved_log = agy_tasks.compact_transcript_path(raw_log)
+                    if not resolved_log and subagent_id and hook_state.get("artifactDir") and self.provider == "agy":
+                        resolved_log = agy_tasks._subagent_transcript_for(hook_state["artifactDir"], subagent_id)
+                    parsed, _, _ = self._parse_subagent_progress(
+                        resolved_log,
+                        parent_conv_id=parent_conv_id,
+                        fallback_prompt=raw.get("command") or "",
+                        fallback_model=raw.get("model") or "",
+                        hook_task=raw,
+                    )
+                    steps_done = parsed["stepsDone"]
+                    steps_total = parsed["stepsTotal"]
+                    if raw_state == "running":
+                        if steps_total > 0:
+                            detail = f"{steps_done}/{steps_total}"
+                        else:
+                            detail = elapsed or "running"
+                        if resolved_log and os.path.isabs(resolved_log):
+                            subagent_watch.append(resolved_log)
+                    else:
+                        detail = raw_state
+                    entry = {
+                        "id": task_id,
+                        "label": label,
+                        "command": _text(parsed["prompt"] or raw.get("command") or ""),
+                        "cwd": _text(raw.get("cwd") or ""),
+                        "logFile": _text(resolved_log),
+                        "taskId": "",
+                        "subagentId": subagent_id,
+                        "typeName": _text(raw.get("typeName") or ""),
+                        "model": _text(parsed["model"] or raw.get("model") or ""),
+                        "pid": None,
+                        "started": started,
+                        "startedAt": started_at,
+                        "elapsed": elapsed,
+                        "detail": detail,
+                        "activity": _text(parsed["currentActivity"]),
+                        "stepsDone": steps_done,
+                        "stepsTotal": steps_total,
+                        "turnCount": parsed["turnCount"],
+                        "toolCount": parsed["toolCount"],
+                        "tokens": _text(parsed["tokens"]),
+                        "state": raw_state,
+                        "kind": "subagent",
+                        "stoppable": False,
+                        "transcriptPath": transcript_path,
+                        "parentConversationId": parent_conv_id,
+                    }
+                    subagents.append(entry)
+                    continue
+
+                if raw_state != "running":
+                    continue
+                age = max(0.0, now - started_at)
+                if raw.get("phase") == "starting" and not raw.get("background") and age < 2.0:
                     continue
                 label = _text(raw.get("label") or kind)[:64]
                 pid = None
@@ -1575,8 +1762,6 @@ class ProjectState:
                         mapping[task_id] = {"pid": matched_pid, "start": info["start"], "label": label}
                 if kind == "schedule":
                     detail = "cron" if raw.get("cron") else "timer"
-                elif kind == "subagent":
-                    detail = "agent"
                 elif kind == "workflow":
                     detail = "workflow"
                 else:
@@ -1588,7 +1773,7 @@ class ProjectState:
                     "cwd": _text(raw.get("cwd") or ""),
                     "logFile": _text(raw.get("logFile") or ""),
                     "taskId": _text(raw.get("taskId") or ""),
-                    "subagentId": _text(raw.get("subagentId") or ""),
+                    "subagentId": "",
                     "cron": _text(raw.get("cron") or ""),
                     "durationSeconds": raw.get("durationSeconds"),
                     "pid": pid,
@@ -1605,7 +1790,7 @@ class ProjectState:
 
         fallback_pairs = [
             (top_pid, display_pid) for top_pid, display_pid in direct
-            if display_pid not in claimed and processes[top_pid]["elapsed"] >= 2
+            if self.provider == "agy" and display_pid not in claimed and processes[top_pid]["elapsed"] >= 2
         ]
         if fallback_pairs:
             inspect_pids = sorted({pid for pair in fallback_pairs for pid in pair})
@@ -1647,10 +1832,21 @@ class ProjectState:
                 mapping[task_id] = {"pid": display_pid, "start": info["start"], "label": label}
 
         tasks.sort(key=lambda item: (item["label"].lower(), item.get("pid") or 0, item["id"]))
+        subagents.sort(key=lambda item: (item["state"] != "running", -float(item.get("startedAt") or 0), item["label"].lower(), item["id"]))
         with self._lock:
             self._agent_task_map = mapping
-            self._agent_tasks_by_id = {item["id"]: dict(item) for item in tasks}
-        return tasks, []
+            self._agent_tasks_by_id = {item["id"]: dict(item) for item in (*tasks, *subagents)}
+            self._subagent_transcript_paths = subagent_watch[:8]
+            active_logs = {item["logFile"] for item in subagents if item.get("logFile")}
+            if len(self._subagent_parse_cache) > 16:
+                self._subagent_parse_cache = {
+                    k: v for k, v in self._subagent_parse_cache.items() if k in active_logs
+                }
+        return tasks, subagents, []
+
+    def _agent_tasks(self):
+        tasks, _, errors = self._agent_observations()
+        return tasks, errors
 
     def open_agent_task(self, id):
         """Retain a live AGY task descriptor for the floating details and log preview."""
@@ -1662,7 +1858,8 @@ class ProjectState:
                 raise ProjectError("任务已停止，请刷新")
             return dict(task)
 
-    def _read_user_file_tail(self, path, cached=None):
+    def _read_user_file_tail(self, path, cached=None, limit=None):
+        max_bytes = self.TASK_TAIL_LIMIT if limit is None else limit
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -1671,10 +1868,10 @@ class ProjectState:
             stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
             if cached and cached[0] == stamp:
                 return stamp, cached[1], cached[2]
-            offset = max(0, info.st_size - self.TASK_TAIL_LIMIT)
+            offset = max(0, info.st_size - max_bytes)
             if offset:
                 stream.seek(offset)
-            raw = stream.read(self.TASK_TAIL_LIMIT)
+            raw = stream.read(max_bytes)
         if offset:
             newline = raw.find(b"\n")
             if newline >= 0:
@@ -1682,68 +1879,143 @@ class ProjectState:
                 raw = raw[newline + 1:]
         return stamp, raw.decode("utf-8", "replace"), offset
 
+    def _parse_subagent_progress(self, log_file, *, parent_conv_id="", fallback_prompt="", fallback_model="", hook_task=None):
+        resolved = agy_tasks.compact_transcript_path(log_file)
+        if not resolved or not os.path.isabs(resolved) or not os.path.exists(resolved):
+            if self.provider == "agy":
+                return agy_tasks.parse_subagent_transcript(
+                    "", parent_conv_id=parent_conv_id, fallback_prompt=fallback_prompt, fallback_model=fallback_model
+                ), 0, False
+            return agent_hooks.parse_transcript(
+                "", provider=self.provider, fallback_prompt=fallback_prompt, fallback_model=fallback_model, hook_task=hook_task
+            ), 0, False
+        try:
+            with self._lock:
+                cached_entry = self._subagent_parse_cache.get(resolved)
+            cached_tail = (cached_entry[0], cached_entry[1], cached_entry[2]) if cached_entry else None
+            stamp, raw_text, offset = self._read_user_file_tail(
+                resolved, cached=cached_tail, limit=agy_tasks.SUBAGENT_TRANSCRIPT_BYTES
+            )
+            hook_sig = (
+                len((hook_task or {}).get("events") or ()),
+                len((hook_task or {}).get("steps") or ()),
+                (hook_task or {}).get("lastActiveAt"),
+            ) if self.provider != "agy" else ()
+            cache_key = (self.provider, parent_conv_id, fallback_prompt, fallback_model, hook_sig)
+            if cached_entry and cached_entry[0] == stamp and cached_entry[3] == cache_key:
+                return cached_entry[4], offset, offset > 0
+            if self.provider == "agy":
+                parsed = agy_tasks.parse_subagent_transcript(
+                    raw_text,
+                    parent_conv_id=parent_conv_id,
+                    fallback_prompt=fallback_prompt,
+                    fallback_model=fallback_model,
+                )
+            else:
+                parsed = agent_hooks.parse_transcript(
+                    raw_text,
+                    provider=self.provider,
+                    fallback_prompt=fallback_prompt,
+                    fallback_model=fallback_model,
+                    hook_task=hook_task,
+                )
+            with self._lock:
+                self._subagent_parse_cache[resolved] = (stamp, raw_text, offset, cache_key, parsed)
+            return parsed, offset, offset > 0
+        except (OSError, ProjectError):
+            if self.provider == "agy":
+                return agy_tasks.parse_subagent_transcript(
+                    "", parent_conv_id=parent_conv_id, fallback_prompt=fallback_prompt, fallback_model=fallback_model
+                ), 0, False
+            return agent_hooks.parse_transcript(
+                "", provider=self.provider, fallback_prompt=fallback_prompt, fallback_model=fallback_model, hook_task=hook_task
+            ), 0, False
+
     @staticmethod
     def _format_subagent_log(raw_text):
-        lines = []
-        for raw_line in raw_text.splitlines():
-            raw_line = raw_line.strip()
-            if not raw_line:
-                continue
-            try:
-                item = json.loads(raw_line)
-            except ValueError:
-                continue
-            if not isinstance(item, dict):
-                continue
-            kind = item.get("type") or ""
-            if kind == "USER_INPUT":
-                content = _text(item.get("content") or "").strip()
-                if content:
-                    lines.append("▸ Prompt: " + content[:400])
-            elif kind == "PLANNER_RESPONSE":
-                for call in item.get("tool_calls") or []:
-                    if isinstance(call, dict) and call.get("name"):
-                        summary = ""
-                        args = call.get("args")
-                        if isinstance(args, dict):
-                            summary = str(args.get("toolSummary") or args.get("CommandLine") or args.get("Path") or "").strip('"')
-                        lines.append(f"→ {call['name']}" + (f" ({summary[:80]})" if summary else ""))
-                text = _text(item.get("content") or "").strip()
-                if text:
-                    lines.append(text[:600])
-            elif kind == "SYSTEM_MESSAGE":
-                content = _text(item.get("content") or "").strip()
-                if content:
-                    lines.append("· " + content[:200])
-        return "\n".join(lines)
+        return agy_tasks.parse_subagent_transcript(raw_text)["text"]
 
     def agent_task_snapshot(self, task):
         """Read live status and bounded log/transcript tail for an AGY task."""
         task_id = task["id"]
         kind = task.get("kind") or "command"
-        state = "running"
+        state = task.get("state") or "running"
         exit_code = None
         pid = task.get("pid")
         started = task.get("started") or ""
         elapsed = task.get("elapsed") or ""
         log_file = task.get("logFile") or ""
         stoppable = bool(task.get("stoppable"))
+        subagent_id = task.get("subagentId") or ""
+        model = task.get("model") or ""
+        parent_conv_id = task.get("parentConversationId") or ""
 
         hook_state = self._load_agy_hook_state()
+        matched = None
         if hook_state and kind != "process":
+            parent_conv_id = hook_state.get("conversationId") or hook_state.get("sessionId") or parent_conv_id
             matched = next((item for item in hook_state.get("tasks", {}).values()
                             if isinstance(item, dict) and item.get("id") == task_id), None)
             if matched:
                 state = matched.get("state") or "running"
                 exit_code = matched.get("exitCode")
+                if matched.get("subagentId"):
+                    subagent_id = _text(matched["subagentId"])
+                    task["subagentId"] = subagent_id
+                if matched.get("model") and not model:
+                    model = _text(matched["model"])
+                    task["model"] = model
                 if matched.get("logFile"):
                     log_file = _text(matched["logFile"])
+                    task["logFile"] = log_file
+                elif kind == "subagent" and subagent_id and hook_state.get("artifactDir") and self.provider == "agy":
+                    log_file = _text(agy_tasks._subagent_transcript_for(hook_state["artifactDir"], subagent_id))
                     task["logFile"] = log_file
                 if matched.get("startedAt"):
                     end_at = float(matched.get("finishedAt") or time.time()) if state != "running" else time.time()
                     elapsed = self._format_elapsed(end_at - float(matched["startedAt"]))
             else:
                 state = "done"
+
+        if kind == "subagent":
+            resolved_log = agy_tasks.compact_transcript_path(log_file)
+            parsed, offset, truncated = self._parse_subagent_progress(
+                resolved_log,
+                parent_conv_id=parent_conv_id,
+                fallback_prompt=task.get("command") or "",
+                fallback_model=model,
+                hook_task=matched or task,
+            )
+            return {
+                "id": _text(task_id),
+                "label": _text(task.get("label") or task_id),
+                "kind": "subagent",
+                "subagentId": _text(subagent_id),
+                "typeName": _text(task.get("typeName") or ""),
+                "model": _text(parsed["model"] or model),
+                "command": _text(parsed["prompt"] or task.get("command") or ""),
+                "cwd": _text(task.get("cwd") or ""),
+                "logFile": _text(resolved_log),
+                "pid": None,
+                "started": _text(started),
+                "elapsed": _text(elapsed),
+                "lastUpdated": _text(parsed["lastUpdated"]),
+                "state": _text(state),
+                "exitCode": exit_code,
+                "stoppable": False,
+                "steps": parsed["steps"],
+                "stepsDone": parsed["stepsDone"],
+                "stepsTotal": parsed["stepsTotal"],
+                "turnCount": parsed["turnCount"],
+                "toolCount": parsed["toolCount"],
+                "tokens": _text(parsed["tokens"]),
+                "currentActivity": _text(parsed["currentActivity"]),
+                "activeTasks": parsed["activeTasks"],
+                "events": parsed["events"],
+                "text": _text(parsed["text"]),
+                "offset": offset,
+                "truncated": truncated,
+            }
 
         if pid is not None:
             with self._lock:
@@ -1775,10 +2047,7 @@ class ProjectState:
                 stamp, raw_text, offset = self._read_user_file_tail(log_file, cached=task.get("_tail"))
                 task["_tail"] = (stamp, raw_text, offset)
                 truncated = offset > 0
-                if kind == "subagent" and log_file.endswith(".jsonl"):
-                    body = self._format_subagent_log(raw_text)
-                else:
-                    body = _text(raw_text)
+                body = _text(raw_text)
             except (OSError, ProjectError) as error:
                 body = f"[无法读取日志: {_text(error)}]"
         elif kind == "schedule":
@@ -1902,16 +2171,78 @@ class ProjectState:
         self._owned_pids = owned
         return sorted(servers, key=lambda item: (item["port"], item["pid"], item["url"])), errors
 
+    def agy_watch_paths(self):
+        """Return AGY/agent hook state and active transcript paths (changes need no Git invalidation)."""
+        paths = set()
+        for hook_state in (self._agy_hook_state_path(), self._hook_pr_state_path()):
+            if hook_state is not None:
+                paths.update((hook_state.parent, hook_state))
+                if not hook_state.parent.exists():
+                    paths.add(hook_state.parent.parent)
+        if self._agy_transcript_path and os.path.isabs(self._agy_transcript_path):
+            paths.add(Path(agy_tasks.compact_transcript_path(self._agy_transcript_path)))
+        with self._lock:
+            sub_paths = list(self._subagent_transcript_paths)
+        for sub_path in sub_paths:
+            if sub_path and os.path.isabs(sub_path):
+                candidate = Path(sub_path)
+                paths.add(candidate)
+                if candidate.parent.is_dir():
+                    paths.add(candidate.parent)
+        return paths
+
+    @staticmethod
+    def _remote_ref_watch_paths(remotes_dir):
+        paths = set()
+        if not remotes_dir.exists():
+            return paths
+        paths.add(remotes_dir)
+        if remotes_dir.is_dir():
+            try:
+                subdirs = sorted(
+                    (entry for entry in os.scandir(remotes_dir) if entry.is_dir(follow_symlinks=False)),
+                    key=lambda entry: entry.name,
+                )
+                for entry in subdirs[:4]:
+                    paths.add(Path(entry.path))
+            except OSError:
+                pass
+        return paths
+
+    @staticmethod
+    def _extra_repo_watch_paths(repo_root):
+        extra = set()
+        try:
+            root = Path(repo_root)
+            dotgit = root / ".git"
+            gitdir = dotgit
+            if dotgit.is_file():
+                with dotgit.open(encoding="utf-8", errors="surrogateescape") as stream:
+                    pointer = stream.readline(4096)
+                if pointer.startswith("gitdir: "):
+                    gitdir = (root / pointer.removeprefix("gitdir: ").rstrip("\r\n")).resolve()
+            if (gitdir / "HEAD").exists():
+                extra.add(gitdir / "HEAD")
+            extra.update(ProjectState._remote_ref_watch_paths(gitdir / "refs/remotes"))
+            if (gitdir / "FETCH_HEAD").exists():
+                extra.add(gitdir / "FETCH_HEAD")
+            common_pointer = gitdir / "commondir"
+            if common_pointer.is_file():
+                with common_pointer.open(encoding="utf-8", errors="surrogateescape") as stream:
+                    common = (gitdir / stream.readline(4096).strip()).resolve()
+                extra.update(ProjectState._remote_ref_watch_paths(common / "refs/remotes"))
+                if (common / "FETCH_HEAD").exists():
+                    extra.add(common / "FETCH_HEAD")
+        except (OSError, ValueError):
+            pass
+        return extra
+
     def watch_paths(self):
         """Watch checkout roots, common Git metadata and known changed files."""
         root = Path(self.root)
         dotgit = root / ".git"
         paths = {root, Path(self.cwd), dotgit, self.config.parent, self.config}
-        hook_state = self._agy_hook_state_path()
-        if hook_state is not None:
-            paths.update((hook_state.parent, hook_state))
-        if self._agy_transcript_path and os.path.isabs(self._agy_transcript_path):
-            paths.add(Path(self._agy_transcript_path))
+        paths.update(self.agy_watch_paths())
         gitdir = dotgit
         try:
             if dotgit.is_file():
@@ -1920,11 +2251,17 @@ class ProjectState:
                 if pointer.startswith("gitdir: "):
                     gitdir = (root / pointer.removeprefix("gitdir: ").rstrip("\r\n")).resolve()
             paths.update((gitdir, gitdir / "HEAD", gitdir / "index", gitdir / "refs", gitdir / "refs/heads"))
+            paths.update(self._remote_ref_watch_paths(gitdir / "refs/remotes"))
+            if (gitdir / "FETCH_HEAD").exists():
+                paths.add(gitdir / "FETCH_HEAD")
             common_pointer = gitdir / "commondir"
             if common_pointer.is_file():
                 with common_pointer.open(encoding="utf-8", errors="surrogateescape") as stream:
                     common = (gitdir / stream.readline(4096).strip()).resolve()
                 paths.update((common, common / "packed-refs", common / "refs", common / "refs/heads"))
+                paths.update(self._remote_ref_watch_paths(common / "refs/remotes"))
+                if (common / "FETCH_HEAD").exists():
+                    paths.add(common / "FETCH_HEAD")
             checkout = self._checkout_git
             if checkout is not None and checkout.value is not None:
                 for entry in checkout.value[2]["entries"][:32]:
@@ -1967,7 +2304,8 @@ class ProjectState:
         snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.cwd),
                     "git": False, "branch": "", "head": "",
                     "changes": {"added": 0, "removed": 0, "files": 0, "staged": 0,
-                                "reference": "HEAD", "entries": []}, "scripts": [], "servers": [], "agentTasks": []}
+                                "reference": "HEAD", "entries": []}, "scripts": [], "servers": [],
+                    "agentTasks": [], "subagents": []}
         errors = []
         try:
             snapshot["git"] = self._repository()
@@ -1980,6 +2318,10 @@ class ProjectState:
         except (OSError, ValueError, ProjectError) as error:
             errors.append("Git: " + _text(error))
             snapshot["changes"]["incomplete"] = True
+        prs = self._pr.cached_summaries()
+        if prs:
+            snapshot["prs"] = prs
+            snapshot["pr"] = prs[0]
         commands = self.script_snapshot()
         errors.extend(commands["errors"])
         snapshot["scripts"] = commands["scripts"]
@@ -1992,13 +2334,92 @@ class ProjectState:
         except (OSError, ValueError, ProjectError) as error:
             errors.append("Servers: " + _text(error))
         try:
-            snapshot["agentTasks"], task_errors = self._agent_tasks()
+            snapshot["agentTasks"], snapshot["subagents"], task_errors = self._agent_observations()
             errors.extend(task_errors)
         except (OSError, ValueError, ProjectError) as error:
             errors.append("Tasks: " + _text(error))
         if errors:
             snapshot["error"] = "; ".join(dict.fromkeys(errors))
         return snapshot
+
+    def pr_targets(self, git_ok=False, branch=""):
+        session_token, tracked_repos, tracked_prs, repo_modes, wake_at = self._load_hook_pr_state()
+        return {
+            "session_token": session_token,
+            "pr_urls": tracked_prs,
+            "probe_repos": tracked_repos,
+            "repo_modes": repo_modes,
+            "wake_at": wake_at,
+            "workspace_cwd": self.cwd,
+        }
+
+    def has_pr_targets(self, git_ok=False, branch=""):
+        _, tracked_repos, tracked_prs, _, _ = self._load_hook_pr_state()
+        return bool(self._pr.cached_summaries() or tracked_prs or tracked_repos)
+
+    def consume_pr_wake(self):
+        session_token, tracked_repos, tracked_prs, _, wake_at = self._load_hook_pr_state()
+        repos_t = tuple(tracked_repos)
+        prs_t = tuple(tracked_prs)
+        sig = (session_token, repos_t, prs_t, wake_at)
+        action = None
+        with self._pr_lock:
+            prev_session, prev_repos, prev_prs, prev_wake = self._last_pr_hook_sig
+            if sig == self._last_pr_hook_sig:
+                return False
+            self._last_pr_hook_sig = sig
+            self._last_pr_wake_at = wake_at
+            is_empty = not repos_t and not prs_t and wake_at == 0.0
+            was_non_empty = bool(prev_repos or prev_prs or prev_wake > 0.0)
+            if is_empty and was_non_empty:
+                action = "reset"
+            elif (wake_at > prev_wake) or ((repos_t != prev_repos or prs_t != prev_prs) and (repos_t or prs_t)):
+                action = "wake"
+        if action == "reset":
+            self._pr.reset()
+            return True
+        if action == "wake":
+            self._pr.reset_backoff()
+            return True
+        return False
+
+    def poll_pull_request(self, branch="", head="", *, git_ok=False, active_key=None, include_details=False, force=False):
+        try:
+            targets = self.pr_targets(git_ok, branch)
+            self._pr.fetch_all(
+                targets,
+                self._env,
+                active_key=active_key,
+                include_details=include_details,
+                force=force,
+            )
+            return self._pr.cached_detail_by_key(active_key or (branch if branch else None))
+        except pull_request.PullRequestError as error:
+            raise ProjectError(str(error)) from error
+
+    def reset_pull_request_backoff(self):
+        self._pr.reset_backoff()
+
+    def cached_pull_request_detail(self, branch_or_key=None):
+        return self._pr.cached_detail_by_key(branch_or_key)
+
+    def cached_pull_request_summaries(self):
+        return self._pr.cached_summaries()
+
+    def pull_request_poll_interval(self, branch=None, detail_open=False):
+        return self._pr.poll_interval(branch, detail_open=detail_open)
+
+    def resolve_pull_request_url(self, branch_or_key, request):
+        try:
+            return self._pr.resolve_url(branch_or_key, request)
+        except pull_request.PullRequestError as error:
+            raise ProjectError(str(error)) from error
+
+    def build_pull_request_prompt(self, branch_or_key, request):
+        try:
+            return self._pr.build_prompt(branch_or_key, request, workspace_cwd=self.cwd)
+        except pull_request.PullRequestError as error:
+            raise ProjectError(str(error)) from error
 
     def close(self):
         with self._lock:

@@ -1,6 +1,6 @@
 # Rex Sidebar
 
-Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, a project terminal or editor, companion `terminal-browser` / `terminal-phone` views, interactive or background project scripts, and live task logs. A single Ratatui binary renders the sidebar, Changes, task logs, and settings.
+Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, GitHub pull request checks and review comments, live subagent progress, a project terminal or editor, companion `terminal-browser` / `terminal-phone` views, interactive or background project scripts, and live task logs. A single Ratatui binary renders the sidebar, Changes, Pull Request reviews, subagent checklists, task logs, and settings.
 
 ![Rex Sidebar overview](docs/sidebar-overview.png)
 
@@ -26,12 +26,12 @@ In a Rex terminal, change to your project and run one of these commands:
 
 | CLI | Command | Notes |
 | --- | --- | --- |
-| Claude Code | `rex-sidebar claude` | Uses the installed `claude`; no hooks or configuration changes needed. |
-| Codex | `rex-sidebar codex` | Uses the installed `codex`; no Codex configuration changes needed. |
-| OpenCode | `rex-sidebar opencode` | Accepts the native `[project]` directory argument. |
-| Pi | `rex-sidebar pi` | Uses the installed `pi`; no Pi configuration changes needed. |
-| oh-my-pi (OMP) | `rex-sidebar omp` | Standard OMP gets project controls. OMP builds with the native `rex-view` bridge also show subagents and read-only transcript panes. |
-| Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; enable `--agy-hooks` to sync live background tasks, schedules, subagents, and optional tab titles. |
+| Claude Code | `rex-sidebar claude` | Uses the installed `claude`; enable `--claude-hooks` (or `--all-hooks`) to sync live subagents, transcripts, and background tasks. |
+| Codex | `rex-sidebar codex` | Uses the installed `codex`; enable `--codex-hooks` (or `--all-hooks`) to sync live subagents, rollout progress, and tasks. |
+| OpenCode | `rex-sidebar opencode` | Accepts the native `[project]` directory argument; enable `--opencode-hooks` (or `--all-hooks`) to sync child subagent sessions and todos. |
+| Pi | `rex-sidebar pi` | Uses the installed `pi`; enable `--pi-hooks` (or `--all-hooks`) to sync subagent and tool progress. |
+| oh-my-pi (OMP) | `rex-sidebar omp` | Standard OMP gets project controls (and subagent tracking via `--omp-hooks`). OMP builds with the native `rex-view` bridge also show subagents and read-only transcript panes. |
+| Antigravity CLI | `rex-sidebar agy` | Uses the installed `agy`; enable `--agy-hooks` (or `--all-hooks`) to sync live background tasks, schedules, subagents, and optional tab titles. |
 
 Arguments after the agent name are for the native CLI. For example, `rex-sidebar claude -- --help` shows Claude Code's help. By default, wrappers resolve the agent on `PATH` at launch, so switching versions does not require a sidebar reinstall. Use `--<agent>-bin PATH` when installing to pin a particular executable, or `--<agent>-bin auto` to clear an existing pin. Use `--omp-bin` with a compatible build if you need OMP's native subagent view; the standalone installer does not build or replace OMP.
 
@@ -58,14 +58,17 @@ Open **Sidebar Settings** by clicking `, Settings` in the bottom-right footer, p
 
 - **Show automatically:** choose which agents open the sidebar on launch. All supported agents are enabled by default. Upgrades enable new agents without resetting previous choices. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
 - **Default editor:** choose **Automatic** or any supported app installed on the Rex host (`Cursor`, `VS Code`, `VS Code Insiders`, `Antigravity`, `Zed`, `Windsurf`, `Xcode`, `Sublime Text`, JetBrains IDEs, `Android Studio`, `Finder`, `Ghostty`, `iTerm`, `Warp`, `Terminal.app`). Editors run on the project host. If your chosen editor is unavailable, the sidebar lets you switch to another installed app from the `▾` picker.
-- **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
+- **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, Pull request, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
 
 ## Optional agent setup
 
 - Install the sidebar skill with `python3 install.py install --skills /path/to/skills/rex-sidebar`. Common paths are `~/.agents/skills/rex-sidebar` for Codex, `~/.omp/agent/skills/rex-sidebar` for OMP, and `~/.gemini/config/skills/rex-sidebar` for AGY. Repeat `--skills` for multiple locations. With no path, it uses `~/.agents/skills/rex-sidebar`.
-- Enable AGY lifecycle hooks with `python3 install.py install --agy-hooks` (writes managed `rex-sidebar-tasks` and `rex-sidebar` entries into `~/.gemini/config/hooks.json`, and keeps them updated on subsequent `install.py install` runs):
-  - `rex-sidebar-tasks` tracks AGY background commands, timers/cron schedules, subagents, and workflows per Rex pane (`REX_BLOCK`), surfacing them directly in **Running** with live log/transcript previews.
-  - `rex-sidebar` optionally renames the owning tab from the first task sentence for `rex-sidebar agy` launches without making a model request. Its `"enabled"` flag is preserved across updates if you manage tab titles separately.
+- Enable live subagent and task hooks across all supported coding agents with `python3 install.py install --all-hooks`, or opt in individually:
+  - `--agy-hooks [PATH]` (default `~/.gemini/config/hooks.json`): writes managed `rex-sidebar-tasks` and `rex-sidebar` entries (`"enabled"` preserved across updates).
+  - `--claude-hooks [PATH]` (default `~/.claude/settings.json`): appends managed `rex-sidebar` hook entries for `SubagentStart`/`SubagentStop`/tool lifecycle while preserving all existing settings and hooks.
+  - `--codex-hooks [PATH]` (default `~/.codex/hooks.json`): appends async managed `rex-sidebar` hook entries for `SubagentStart`/`SubagentStop`/tool lifecycle while preserving all existing hooks.
+  - `--opencode-hooks [PATH]` (default `~/.config/opencode/plugins/rex-sidebar.ts`): installs a standalone OpenCode plugin tracking child subagent sessions, todos, and tool calls.
+  - `--pi-hooks [PATH]` (default `~/.pi/agent/extensions/rex-sidebar.ts`) and `--omp-hooks [PATH]` (default `~/.omp/agent/extensions/rex-sidebar.ts`): install standalone Pi / stock OMP extensions tracking subagents and tool calls.
 - Any `terminal-browser` or `terminal-phone` pane opened in the same Rex tab is discovered automatically under **Views** for click-to-focus. The sidebar does not install a browser extension or register URL schemes with macOS.
 
 ## Use the project pane
@@ -75,6 +78,8 @@ Click an action row, or select it with the arrow keys and press Enter. Dragging 
 **Open in … ▾** launches the current checkout in your default editor. Click the right-side `▾` chevron (or press `→` / `o`) to expand the inline picker of installed IDEs, **Finder**, and external terminals (`Xcode` automatically prefers `.xcworkspace`, `.xcodeproj`, or `Package.swift` when present). Click any item to open it immediately, or press `d` on an item to make it the default.
 
 **Changes** compares staged and unstaged changes against `HEAD`. It lists untracked paths without expanding their contents. Use `[` and `]` for files, `n` and `N` for diff hunks, and the keyboard or mouse wheel to scroll. A wide pane shows a file rail; a narrow one keeps the same navigation without the rail.
+
+**Pull request** shows pull requests linked to the active conversation with their state, CI check status, review decision, unresolved review comment count, and merge conflict indicator. PR discovery is 100% hook-driven (`--all-hooks` / `--<agent>-hooks`): PRs are discovered when the agent or its subagents run `gh pr` or `git push` across one or more repositories, with zero polling when no PR is linked. Once bound, open/draft PR content (CI checks, review status, and comments) refreshes via throttled background polling with debouncing and progressive backoff, and polling timers are actively removed once all PRs are merged/closed or the sidebar is hidden (press `r` anytime on a PR row or inside the floating **Pull Request** view for an immediate manual refresh). When multiple PRs are active across repositories, they appear as repo-prefixed rows (`<repo> #<number>`) under a collapsible **Pull requests** group. Clicking a row opens the floating **Pull Request** overlay with **Overview**, **Checks**, and **Comments** tabs (including inline diff hunks for review threads). Use `1-3` or `Tab` to switch tabs, `p` / `P` to switch between PRs, `u` to filter to unresolved comments, `o` to open the PR in your browser, `r` to refresh, `f` to draft a prompt in the agent to fix failing CI checks or merge conflicts, `c`/`a` to draft a prompt addressing review comments, and `Esc` to close.
 
 **Scripts → Add script** asks the current agent to inspect the project and configure useful commands without running them. Native oh-my-pi uses its in-session queue. For other agents, open the agent prompt first, then click **Add script**. Review the draft in that pane and press Enter to send it. Rex Sidebar does not start another conversation or submit the draft.
 
@@ -88,7 +93,9 @@ rex-sidebar scripts --cwd "$PWD" discover
 
 Use `scripts … set --revision REVISION` with the `project.revision` from discovery and the full `{"scripts":[{"name":"Build","command":"./scripts/build.sh","cwd":"."}]}` list on standard input. Add `"interactive":true` for scripts that need a TTY or user input (`tty`). Use a real command from your checkout in place of the example. Git worktrees share the selection, but a command runs in the current checkout. To start a command, select it in the sidebar and confirm the command and working directory — press `Enter` to run (or `t` to open in an interactive Rex pane below the sidebar, `b` to run in background).
 
-**Running** lists background scripts, active interactive script panes, and live AGY hook tasks (background commands, subagents, schedules, workflows). Clicking a running task opens a floating preview that follows the log or subagent transcript tail; `Home` shows details, `End` resumes following, pressing `x` twice confirms stopping a stoppable local process, and `Esc` closes the preview without stopping the task.
+**Subagents** lists native OMP subagents and live/recently finished hook-tracked subagents from AGY, Claude Code, Codex, OpenCode, Pi, and stock OMP (with step progress such as `2/5` and footer activity previews). Clicking a subagent opens a floating progress overlay with a pinned summary (model, turns/tools, current activity, and live checklist) above a scrolling activity timeline; press `p` to toggle the full prompt, `End` to resume following, and `Esc` to close without affecting the subagent.
+
+**Running** lists background scripts, active interactive script panes, and live AGY hook tasks (background commands, schedules, workflows). Clicking a running task opens a floating preview that follows the log tail; `Home` shows details, `End` resumes following, pressing `x` twice confirms stopping a stoppable local process, and `Esc` closes the preview without stopping the task.
 
 ![Task log preview overlay](docs/task-preview.png)
 

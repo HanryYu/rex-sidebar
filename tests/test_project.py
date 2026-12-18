@@ -945,6 +945,124 @@ class ServerOwnershipTests(unittest.TestCase):
                         state.stop_agent_task(tasks[0]["id"])
                     kill.assert_not_called()
 
+    def test_multi_repo_pr_targets_watch_paths_wake_and_non_git_refresh(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ws = Path(temporary).resolve()
+            hook_dir = ws / "hook-state"
+            (hook_dir / "agent-tasks").mkdir(parents=True)
+            # Create child git repos + ignored dirs in non-git workspace
+            child_repo = ws / "b2b_agent"
+            (child_repo / ".git" / "refs" / "remotes").mkdir(parents=True)
+            (child_repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/multi\n")
+            (ws / ".hidden_repo" / ".git").mkdir(parents=True)
+            (ws / "node_modules" / "pkg" / ".git").mkdir(parents=True)
+            external_repo = ws / "external_repo"
+            (external_repo / ".git" / "refs" / "remotes").mkdir(parents=True)
+            (external_repo / ".git" / "HEAD").write_text("ref: refs/heads/feat/ext\n")
+
+            anchor = "block:01a28703-09e7-72d6-9b81-e7502fa2b669"
+            # Verify _hook_pr_state_path supports all 6 providers including omp and omp-cli
+            for prov, expected_dir in (
+                ("agy", "agy-tasks"),
+                ("claude", "agent-tasks"),
+                ("codex", "agent-tasks"),
+                ("opencode", "agent-tasks"),
+                ("pi", "agent-tasks"),
+                ("omp", "agent-tasks"),
+                ("omp-cli", "agent-tasks"),
+            ):
+                st = project.ProjectState(str(ws), os.getpid(), str(ws / f"s-{prov}"), provider=prov, anchor=anchor, hook_state_dir=str(hook_dir))
+                self.addCleanup(st.close)
+                p = st._hook_pr_state_path()
+                self.assertIsNotNone(p)
+                self.assertEqual(p.parent.name, expected_dir)
+                self.assertIn(p, st.agy_watch_paths())
+
+            state = project.ProjectState(str(ws), os.getpid(), str(ws / "state"), provider="omp", anchor=anchor, hook_state_dir=str(hook_dir))
+            self.addCleanup(state.close)
+
+            # Before hook state exists, no PR targets and consume_pr_wake is False
+            self.assertFalse(state.has_pr_targets(False, ""))
+            self.assertFalse(state.consume_pr_wake())
+
+            # Write hook PR state for omp
+            hook_file = state._hook_pr_state_path()
+            hook_file.write_text(json.dumps({
+                "v": 1,
+                "sessionId": "sess-1",
+                "trackedRepos": [str(external_repo)],
+                "trackedPrs": ["https://github.com/org/ext/pull/55"],
+                "prRepoModes": {str(external_repo): "git_push"},
+                "prWakeAt": 123.0,
+            }))
+
+            self.assertTrue(state.consume_pr_wake())
+            self.assertFalse(state.consume_pr_wake())
+
+            targets = state.pr_targets(False, "")
+            self.assertEqual(targets["session_token"], "sess-1")
+            self.assertEqual(targets["probe_repos"], [str(external_repo)])
+            self.assertEqual(targets["pr_urls"], ["https://github.com/org/ext/pull/55"])
+            self.assertEqual(targets["repo_modes"], {str(external_repo): "git_push"})
+            self.assertEqual(targets["wake_at"], 123.0)
+            self.assertNotIn("primary_root", targets)
+            self.assertNotIn("child_roots", targets)
+            self.assertTrue(state.has_pr_targets(False, ""))
+
+            # watch_paths does NOT scan child/external repo .git/refs/remotes, but watches hook state
+            watch = state.watch_paths()
+            self.assertIn(hook_file, watch)
+            self.assertNotIn(external_repo / ".git" / "refs" / "remotes", watch)
+            self.assertNotIn(child_repo / ".git" / "HEAD", watch)
+
+            # refresh() exposes snapshot["prs"] and snapshot["pr"] even when snapshot["git"] is False
+            sample_summary = {
+                "key": "org/ext#55", "repo": "ext", "repoFullName": "org/ext", "checkoutRoot": str(external_repo),
+                "number": 55, "title": "Ext PR", "state": "open", "url": "https://github.com/org/ext/pull/55",
+            }
+            with state._pr._lock:
+                state._pr._by_key["org/ext#55"] = {"summary": sample_summary, "detail": dict(sample_summary)}
+                state._pr._ordered_keys = ["org/ext#55"]
+            snap = state.refresh()
+            self.assertFalse(snap["git"])
+            self.assertEqual(snap["pr"]["key"], "org/ext#55")
+            self.assertEqual([p["key"] for p in snap["prs"]], ["org/ext#55"])
+
+            # Empty hook state after non-empty triggers reset() and returns True
+            hook_file.write_text(json.dumps({
+                "v": 1,
+                "sessionId": "sess-2",
+                "trackedRepos": [],
+                "trackedPrs": [],
+                "prRepoModes": {},
+                "prWakeAt": 0.0,
+            }))
+            self.assertTrue(state.consume_pr_wake())
+            self.assertEqual(state.cached_pull_request_summaries(), [])
+            self.assertFalse(state.has_pr_targets())
+            self.assertFalse(state.consume_pr_wake())
+
+    def test_watch_paths_includes_remote_ref_subdirs(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            repo = Path(temporary).resolve() / "repo"
+            remotes = repo / ".git" / "refs" / "remotes"
+            for name in ("origin", "upstream", "fork1", "fork2", "fork3"):
+                (remotes / name).mkdir(parents=True)
+            (repo / ".git" / "HEAD").write_text("ref: refs/heads/topic\n")
+
+            state = project.ProjectState(str(repo), os.getpid(), str(Path(temporary) / "state"))
+            self.addCleanup(state.close)
+            watch = state.watch_paths()
+            self.assertIn(remotes, watch)
+            self.assertIn(remotes / "origin", watch)
+            # Capped at 4 sorted immediate subdirectories under refs/remotes
+            watched_subdirs = [p for p in watch if p.parent == remotes]
+            self.assertEqual(len(watched_subdirs), 4)
+            self.assertEqual(
+                sorted(p.name for p in watched_subdirs),
+                ["fork1", "fork2", "fork3", "origin"],
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,12 +24,32 @@ MARKER = ".rex-sidebar-install.json"
 BEGIN = b"-- BEGIN rex-sidebar (managed)\n"
 END = b"-- END rex-sidebar (managed)\n"
 PYTHON_PAYLOAD = (
-    "worker.py", "project.py", "path_links.py", "path_opener.py",
-    "launcher.py", "enroll.py", "agy_title.py", "agy_tasks.py",
+    "worker.py", "project.py", "pull_request.py", "path_links.py", "path_opener.py",
+    "launcher.py", "enroll.py", "agy_title.py", "agy_tasks.py", "agent_hooks.py",
 )
 LUA_PAYLOAD = ("init.lua", "controller.lua", "watcher.lua", "ui.lua", "unicode.lua", "open-path.lua")
 NOTICE_PAYLOAD = ("LICENSE", "NOTICE.md", "LICENSES/Unicode-3.0.txt")
 AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
+HOOK_STATUS_MESSAGE = "rex-sidebar"
+CLAUDE_HOOK_EVENTS = (
+    ("SessionStart", None),
+    ("PreToolUse", "*"),
+    ("PostToolUse", "*"),
+    ("PostToolUseFailure", "*"),
+    ("SubagentStart", None),
+    ("SubagentStop", None),
+    ("Stop", None),
+    ("SessionEnd", None),
+)
+CODEX_HOOK_EVENTS = (
+    ("SessionStart", None),
+    ("PreToolUse", "*"),
+    ("PostToolUse", "*"),
+    ("SubagentStart", None),
+    ("SubagentStop", None),
+    ("Stop", None),
+    ("SessionEnd", None),
+)
 
 
 class InstallError(RuntimeError):
@@ -288,7 +308,7 @@ def hook_node(prefix, paths):
 def tasks_hook_node(prefix, paths):
     base = [paths["python"], "-B", str(prefix / "workspace/agy_tasks.py")]
     options = ["--state-dir", str(prefix / "state")]
-    matcher = "run_command|schedule|manage_task|invoke_subagent|manage_subagents|run_workflow"
+    matcher = "run_command|schedule|manage_task|invoke_subagent|manage_subagents|run_workflow|send_message|swarm"
     return {
         "SessionStart": [{"type": "command", "command": shlex.join(base + ["SessionStart"] + options), "timeout": 5}],
         "PreToolUse": [{"matcher": matcher, "hooks": [{"type": "command", "command": shlex.join(base + ["PreToolUse"] + options), "timeout": 5}]}],
@@ -305,6 +325,313 @@ def owns_hook(actual, expected):
     return actual == expected
 
 
+def array_hook_spec(provider, prefix, paths):
+    events = CLAUDE_HOOK_EVENTS if provider == "claude" else CODEX_HOOK_EVENTS
+    base = [paths["python"], "-B", str(prefix / "workspace/agent_hooks.py"),
+            "--provider", provider, "--state-dir", str(prefix / "state")]
+    spec = {}
+    for event, matcher in events:
+        cmd = shlex.join(base + ["--event", event])
+        handler = {
+            "type": "command",
+            "command": f'if [ -n "$REX_BLOCK" ]; then {cmd} 2>/dev/null || true; fi',
+            "timeout": 5,
+            "statusMessage": HOOK_STATUS_MESSAGE,
+        }
+        if provider == "codex":
+            handler["async"] = True
+        group = {"hooks": [handler]}
+        if matcher is not None:
+            group["matcher"] = matcher
+        spec[event] = group
+    return spec
+
+
+def _is_owned_array_group(group):
+    if not isinstance(group, dict):
+        return False
+    handlers = group.get("hooks")
+    if not isinstance(handlers, list) or not handlers:
+        return False
+    return all(isinstance(h, dict) and h.get("statusMessage") == HOOK_STATUS_MESSAGE for h in handlers)
+
+
+def merge_array_hooks(config, new_spec, previous_spec, label):
+    updated = dict(config)
+    raw_hooks = updated.get("hooks")
+    if raw_hooks is None:
+        hooks = {}
+    elif isinstance(raw_hooks, dict):
+        hooks = dict(raw_hooks)
+    else:
+        raise InstallError(f"{label} hooks must be a JSON object")
+
+    for event in sorted(set(new_spec) | set(previous_spec or {})):
+        raw_groups = hooks.get(event)
+        if raw_groups is None:
+            groups = []
+        elif isinstance(raw_groups, list):
+            groups = list(raw_groups)
+        else:
+            raise InstallError(f"{label} hooks.{event} must be a JSON array")
+
+        expected = (previous_spec or {}).get(event)
+        owned_indices = [i for i, item in enumerate(groups) if _is_owned_array_group(item)]
+        if expected is not None:
+            matched_indices = [i for i, item in enumerate(groups) if item == expected]
+            if len(matched_indices) != 1 or owned_indices != matched_indices:
+                raise InstallError(f"Refusing to replace modified {label} {event} hook entry")
+            if event in new_spec:
+                groups[matched_indices[0]] = new_spec[event]
+            else:
+                groups.pop(matched_indices[0])
+        else:
+            if owned_indices:
+                raise InstallError(f"Refusing an unowned {label} {event} rex-sidebar hook entry")
+            if event in new_spec:
+                groups.append(new_spec[event])
+
+        if groups:
+            hooks[event] = groups
+        else:
+            hooks.pop(event, None)
+
+    if hooks:
+        updated["hooks"] = hooks
+    elif "hooks" in updated:
+        updated["hooks"] = {}
+    return updated
+
+
+def remove_array_hooks(config, expected_spec, label):
+    updated = dict(config)
+    raw_hooks = updated.get("hooks")
+    if not isinstance(raw_hooks, dict):
+        raise InstallError(f"{label} hooks object is missing or modified")
+    hooks = dict(raw_hooks)
+    for event, expected in expected_spec.items():
+        raw_groups = hooks.get(event)
+        if not isinstance(raw_groups, list):
+            raise InstallError(f"{label} hooks.{event} is missing or modified")
+        matched = [i for i, item in enumerate(raw_groups) if item == expected]
+        owned = [i for i, item in enumerate(raw_groups) if _is_owned_array_group(item)]
+        if len(matched) != 1 or owned != matched:
+            raise InstallError(f"Refusing to remove a modified {label} {event} hook entry")
+        remaining = [item for i, item in enumerate(raw_groups) if i != matched[0]]
+        if remaining:
+            hooks[event] = remaining
+        else:
+            hooks.pop(event, None)
+    if hooks:
+        updated["hooks"] = hooks
+    else:
+        updated.pop("hooks", None)
+    return updated
+
+
+def verify_array_hooks(config, expected_spec, label):
+    raw_hooks = config.get("hooks")
+    if not isinstance(raw_hooks, dict):
+        raise InstallError(f"{label} hooks object is missing")
+    for event, expected in expected_spec.items():
+        raw_groups = raw_hooks.get(event)
+        if not isinstance(raw_groups, list):
+            raise InstallError(f"{label} hooks.{event} is missing")
+        matched = [item for item in raw_groups if item == expected]
+        owned = [item for item in raw_groups if _is_owned_array_group(item)]
+        if len(matched) != 1 or len(owned) != 1:
+            raise InstallError(f"{label} {event} hook entry is missing or modified")
+
+
+def opencode_plugin_source(prefix, paths):
+    python_lit = json.dumps(paths["python"])
+    script_lit = json.dumps(str(prefix / "workspace/agent_hooks.py"))
+    state_lit = json.dumps(str(prefix / "state"))
+    return (
+        "// Managed by rex-sidebar. Tracks OpenCode subagents and tools for the Rex sidebar.\n"
+        'import { spawn } from "node:child_process";\n\n'
+        f"const PYTHON = {python_lit};\n"
+        f"const SCRIPT = {script_lit};\n"
+        f"const STATE_DIR = {state_lit};\n\n"
+        "function send(eventName: string, payload: Record<string, unknown>): void {\n"
+        "  if (!process.env.REX_BLOCK) return;\n"
+        "  try {\n"
+        '    const child = spawn(PYTHON, ["-B", SCRIPT, "--provider", "opencode", "--event", eventName, "--state-dir", STATE_DIR], {\n'
+        '      detached: true, stdio: ["pipe", "ignore", "ignore"],\n'
+        "    });\n"
+        '    child.on("error", () => {});\n'
+        '    child.stdin?.on("error", () => {});\n'
+        "    child.stdin?.end(JSON.stringify(payload));\n"
+        "    child.unref();\n"
+        "  } catch {}\n"
+        "}\n\n"
+        "export const RexSidebarPlugin = async ({ directory }: { directory?: string } = {}) => {\n"
+        "  if (!process.env.REX_BLOCK) return {};\n"
+        "  let rootSession = \"\";\n"
+        "  const subagents = new Set<string>();\n"
+        "  const cwd = typeof directory === \"string\" && directory ? directory : process.cwd();\n"
+        "  return {\n"
+        "    event: async ({ event }: { event?: Record<string, unknown> } = {}) => {\n"
+        "      const ev = (event || {}) as Record<string, any>;\n"
+        "      const type = String(ev.type || \"\");\n"
+        "      const props = (ev.properties || ev) as Record<string, any>;\n"
+        "      if (type === \"session.created\" || type === \"session.updated\") {\n"
+        "        const info = (props.info || props) as Record<string, any>;\n"
+        "        const id = String(info.id || props.sessionID || \"\");\n"
+        "        const parentId = String(info.parentID || \"\");\n"
+        "        if (!id) return;\n"
+        "        if (parentId) {\n"
+        "          subagents.add(id);\n"
+        "          send(\"SubagentStart\", {\n"
+        "            session_id: id, parent_session_id: parentId, agent_id: id,\n"
+        "            label: info.title || \"Subagent\", cwd: info.directory || cwd,\n"
+        "          });\n"
+        "        } else if (type === \"session.created\" && !rootSession) {\n"
+        "          rootSession = id;\n"
+        "          send(\"SessionStart\", { session_id: id, cwd: info.directory || cwd });\n"
+        "        }\n"
+        "      } else if (type === \"session.idle\" || type === \"session.deleted\") {\n"
+        "        const id = String(props.sessionID || props.info?.id || \"\");\n"
+        "        if (!id) return;\n"
+        "        if (subagents.has(id)) {\n"
+        "          send(\"SubagentStop\", { session_id: id, agent_id: id, cwd });\n"
+        "        } else if (type === \"session.deleted\" && id === rootSession) {\n"
+        "          send(\"SessionEnd\", { session_id: id, cwd });\n"
+        "        }\n"
+        "      } else if (type === \"session.status\") {\n"
+        "        const id = String(props.sessionID || \"\");\n"
+        "        const st = String(props.status?.type || props.status || \"\");\n"
+        "        if (id && subagents.has(id)) {\n"
+        "          if (st === \"idle\") send(\"SubagentStop\", { session_id: id, agent_id: id, cwd });\n"
+        "          else if (st === \"busy\") send(\"SubagentStart\", { session_id: id, agent_id: id, cwd });\n"
+        "        }\n"
+        "      } else if (type === \"todo.updated\") {\n"
+        "        const id = String(props.sessionID || \"\");\n"
+        "        if (id && subagents.has(id) && Array.isArray(props.todos)) {\n"
+        "          send(\"TodoUpdate\", { session_id: id, agent_id: id, todos: props.todos, cwd });\n"
+        "        }\n"
+        "      } else if (type === \"message.part.updated\") {\n"
+        "        const part = (props.part || {}) as Record<string, any>;\n"
+        "        const id = String(part.sessionID || props.sessionID || \"\");\n"
+        "        if (id && subagents.has(id) && part.type === \"text\" && part.time?.end && typeof part.text === \"string\") {\n"
+        "          send(\"Message\", { session_id: id, agent_id: id, text: part.text.slice(0, 1000), cwd });\n"
+        "        }\n"
+        "      }\n"
+        "    },\n"
+        '    "tool.execute.before": async (input: Record<string, any>, output: Record<string, any>) => {\n'
+        "      const id = String(input?.sessionID || \"\");\n"
+        "      const payload: Record<string, unknown> = {\n"
+        "        session_id: id || rootSession, tool_name: input?.tool || \"\",\n"
+        "        tool_use_id: input?.callID || \"\", tool_input: output?.args || input?.args || {}, cwd,\n"
+        "      };\n"
+        "      if (id && subagents.has(id)) payload.agent_id = id;\n"
+        "      send(\"PreToolUse\", payload);\n"
+        "    },\n"
+        '    "tool.execute.after": async (input: Record<string, any>, output: Record<string, any>) => {\n'
+        "      const id = String(input?.sessionID || \"\");\n"
+        "      const payload: Record<string, unknown> = {\n"
+        "        session_id: id || rootSession, tool_name: input?.tool || \"\",\n"
+        "        tool_use_id: input?.callID || \"\", output: typeof output?.output === \"string\" ? output.output.slice(0, 1000) : \"\", cwd,\n"
+        "      };\n"
+        "      if (id && subagents.has(id)) payload.agent_id = id;\n"
+        "      send(\"PostToolUse\", payload);\n"
+        "    },\n"
+        "  };\n"
+        "};\n\n"
+        "export default RexSidebarPlugin;\n"
+    ).encode("utf-8")
+
+
+def pi_extension_source(prefix, paths, provider):
+    python_lit = json.dumps(paths["python"])
+    script_lit = json.dumps(str(prefix / "workspace/agent_hooks.py"))
+    state_lit = json.dumps(str(prefix / "state"))
+    provider_lit = json.dumps(provider)
+    return (
+        f"// Managed by rex-sidebar. Tracks {provider} subagents and tasks for the Rex sidebar.\n"
+        'import { spawn } from "node:child_process";\n\n'
+        f"const PYTHON = {python_lit};\n"
+        f"const SCRIPT = {script_lit};\n"
+        f"const STATE_DIR = {state_lit};\n"
+        f"const PROVIDER = {provider_lit};\n\n"
+        "function send(eventName: string, payload: Record<string, unknown>): void {\n"
+        "  if (!process.env.REX_BLOCK) return;\n"
+        "  try {\n"
+        '    const child = spawn(PYTHON, ["-B", SCRIPT, "--provider", PROVIDER, "--event", eventName, "--state-dir", STATE_DIR], {\n'
+        '      detached: true, stdio: ["pipe", "ignore", "ignore"],\n'
+        "    });\n"
+        '    child.on("error", () => {});\n'
+        '    child.stdin?.on("error", () => {});\n'
+        "    child.stdin?.end(JSON.stringify(payload));\n"
+        "    child.unref();\n"
+        "  } catch {}\n"
+        "}\n\n"
+        "function meta(ctx: any): Record<string, unknown> {\n"
+        "  const sm = ctx?.sessionManager;\n"
+        "  const sessionId = sm?.getSessionId?.() || \"\";\n"
+        "  const sessionFile = sm?.getSessionFile?.() || \"\";\n"
+        "  const cwd = ctx?.cwd || sm?.getCwd?.() || process.cwd();\n"
+        "  const parent = ctx?.parentSessionId || sm?.getParentSessionId?.() || \"\";\n"
+        "  const isSub = ctx?.agent?.kind === \"sub\" || Boolean(parent) || Boolean(ctx?.agentId);\n"
+        "  const out: Record<string, unknown> = { session_id: sessionId, cwd };\n"
+        "  if (sessionFile) out.session_file = sessionFile;\n"
+        "  if (parent) out.parent_session_id = parent;\n"
+        "  if (ctx?.agentId) out.agent_id = ctx.agentId;\n"
+        "  if (ctx?.agentType || ctx?.agent?.name) out.agent_type = ctx?.agentType || ctx?.agent?.name;\n"
+        "  if (ctx?.agent?.name) out.label = ctx.agent.name;\n"
+        "  if (isSub) out.is_subagent = true;\n"
+        "  return out;\n"
+        "}\n\n"
+        "function assistantText(message: any): string {\n"
+        "  const content = message?.content;\n"
+        "  if (typeof content === \"string\") return content;\n"
+        "  if (!Array.isArray(content)) return \"\";\n"
+        "  return content.filter((p: any) => p?.type === \"text\" && typeof p.text === \"string\").map((p: any) => p.text).join(\"\\n\");\n"
+        "}\n\n"
+        "export default function rexSidebarExtension(pi: any): void {\n"
+        "  if (!process.env.REX_BLOCK) return;\n"
+        '  pi.on("session_start", (_e: any, ctx: any) => {\n'
+        "    const m = meta(ctx);\n"
+        '    send(m.is_subagent ? "SubagentStart" : "SessionStart", m);\n'
+        "  });\n"
+        '  pi.on("session_switch", (_e: any, ctx: any) => {\n'
+        "    const m = meta(ctx);\n"
+        '    if (!m.is_subagent) send("SessionStart", m);\n'
+        "  });\n"
+        '  pi.on("session_branch", (_e: any, ctx: any) => {\n'
+        "    const m = meta(ctx);\n"
+        '    if (!m.is_subagent) send("SessionStart", m);\n'
+        "  });\n"
+        '  pi.on("tool_execution_start", (event: any, ctx: any) => {\n'
+        '    send("PreToolUse", {\n'
+        "      ...meta(ctx), tool_name: event?.toolName || \"\",\n"
+        "      tool_use_id: event?.toolCallId || \"\", tool_input: event?.args || event?.input || {},\n"
+        "    });\n"
+        "  });\n"
+        '  pi.on("tool_execution_end", (event: any, ctx: any) => {\n'
+        '    send("PostToolUse", {\n'
+        "      ...meta(ctx), tool_name: event?.toolName || \"\",\n"
+        "      tool_use_id: event?.toolCallId || \"\", is_error: Boolean(event?.isError || event?.result?.isError),\n"
+        "      result: event?.result,\n"
+        "    });\n"
+        "  });\n"
+        '  pi.on("message_end", (event: any, ctx: any) => {\n'
+        '    if (event?.message?.role !== "assistant") return;\n'
+        "    const m = meta(ctx);\n"
+        "    if (!m.is_subagent) return;\n"
+        "    const text = assistantText(event.message);\n"
+        '    if (text) send("Message", { ...m, text: text.slice(0, 1000) });\n'
+        "  });\n"
+        '  const onStop = (_event: any, ctx: any) => {\n'
+        "    const m = meta(ctx);\n"
+        '    send(m.is_subagent ? "SubagentStop" : "Stop", m);\n'
+        "  };\n"
+        '  pi.on("agent_settled", onStop);\n'
+        '  pi.on("agent_end", onStop);\n'
+        "}\n"
+    ).encode("utf-8")
+
+
 def check_owned_file(path, expected):
     data = read_file(path)
     if data is not None and (expected is None or digest(data) != expected):
@@ -315,6 +642,18 @@ def check_owned_file(path, expected):
 
 def default_config():
     return os.environ.get("REX_CONFIG") or str(Path(os.environ.get("XDG_CONFIG_HOME", str(Path.home() / ".config"))) / "rex/init.lua")
+
+
+def default_hook_paths():
+    home = Path.home()
+    return {
+        "agy_hooks": str(home / ".gemini/config/hooks.json"),
+        "claude_hooks": str(home / ".claude/settings.json"),
+        "codex_hooks": str(home / ".codex/hooks.json"),
+        "opencode_hooks": str(home / ".config/opencode/plugins/rex-sidebar.ts"),
+        "pi_hooks": str(home / ".pi/agent/extensions/rex-sidebar.ts"),
+        "omp_hooks": str(home / ".omp/agent/extensions/rex-sidebar.ts"),
+    }
 
 
 def locations(args, current):
@@ -330,20 +669,31 @@ def locations(args, current):
             paths[name] = executable(value, name) if name == "rex" or value not in (None, "auto") else None
         else:
             paths[name] = value
-    value = getattr(args, "agy_hooks", None)
-    paths["agy_hooks"] = str(safe_path(value)) if value else previous.get("agy_hooks")
+    defaults = default_hook_paths()
+    all_hooks = bool(getattr(args, "all_hooks", False))
+    for hook_key in defaults:
+        value = getattr(args, hook_key, None)
+        if value:
+            paths[hook_key] = str(safe_path(value))
+        elif previous.get(hook_key):
+            paths[hook_key] = previous.get(hook_key)
+        elif all_hooks and args.action == "install":
+            paths[hook_key] = str(safe_path(defaults[hook_key]))
+        else:
+            paths[hook_key] = None
     skills = getattr(args, "skills", None)
     paths["skills"] = sorted(set(previous.get("skills", []) + [str(safe_path(value)) for value in skills or []]))
     if current and (any(paths[key] != previous[key] for key in ("bin", "config")) or
-                    (previous.get("agy_hooks") and paths["agy_hooks"] != previous["agy_hooks"])):
+                    any(previous.get(key) and paths[key] != previous[key] for key in defaults)):
         raise InstallError("Installation paths changed; uninstall the existing installation first")
     prefix = safe_path(args.prefix)
     bin_dir, config = Path(paths["bin"]), Path(paths["config"])
     if prefix == bin_dir or prefix in bin_dir.parents or bin_dir in prefix.parents or prefix == config or prefix in config.parents:
         raise InstallError("Prefix, command directory and Rex configuration must not overlap")
     owned_targets = [config, bin_dir / "rex-sidebar"]
-    if paths["agy_hooks"]:
-        owned_targets.append(Path(paths["agy_hooks"]))
+    for hook_key in defaults:
+        if paths[hook_key]:
+            owned_targets.append(Path(paths[hook_key]))
     owned_targets += [Path(value) / "SKILL.md" for value in paths["skills"]]
     if len(set(owned_targets)) != len(owned_targets) or any(prefix == target or prefix in target.parents for target in owned_targets):
         raise InstallError("Installation file targets must be distinct and outside the prefix")
@@ -398,6 +748,33 @@ def install(args, prefix, current, paths):
         if actual_tasks is not None and "enabled" in actual_tasks:
             hooks[TASKS_HOOK]["enabled"] = actual_tasks["enabled"]
         edits[hook_path] = (json_bytes(hooks), None)
+    claude_spec = None
+    if paths.get("claude_hooks"):
+        claude_path = Path(paths["claude_hooks"])
+        claude_cfg = read_json(claude_path)
+        claude_spec = array_hook_spec("claude", prefix, paths)
+        prev_claude = current.get("claude_hooks_spec") if current else None
+        merged_claude = merge_array_hooks(claude_cfg, claude_spec, prev_claude, "Claude Code")
+        edits[claude_path] = (json_bytes(merged_claude), None)
+    codex_spec = None
+    if paths.get("codex_hooks"):
+        codex_path = Path(paths["codex_hooks"])
+        codex_cfg = read_json(codex_path)
+        codex_spec = array_hook_spec("codex", prefix, paths)
+        prev_codex = current.get("codex_hooks_spec") if current else None
+        merged_codex = merge_array_hooks(codex_cfg, codex_spec, prev_codex, "Codex")
+        edits[codex_path] = (json_bytes(merged_codex), None)
+    for hook_key, builder in (
+        ("opencode_hooks", lambda: opencode_plugin_source(prefix, paths)),
+        ("pi_hooks", lambda: pi_extension_source(prefix, paths, "pi")),
+        ("omp_hooks", lambda: pi_extension_source(prefix, paths, "omp")),
+    ):
+        if paths.get(hook_key):
+            target_file = Path(paths[hook_key])
+            check_owned_file(target_file, files.get(str(target_file)))
+            content = builder()
+            edits[target_file] = (content, 0o600)
+            new_files[str(target_file)] = digest(content)
     for skill_dir in paths["skills"]:
         skill = Path(skill_dir) / "SKILL.md"
         check_owned_file(skill, files.get(str(skill)))
@@ -416,6 +793,8 @@ def install(args, prefix, current, paths):
                     "workspace": tree_hashes(stage), "files": new_files,
                     "config_block": block.decode(), "hook_node": hook_node(prefix, paths) if hooks else None,
                     "tasks_hook_node": tasks_hook_node(prefix, paths) if hooks else None,
+                    "claude_hooks_spec": claude_spec,
+                    "codex_hooks_spec": codex_spec,
                     "config_created": current.get("config_created", False) if current else not config.exists(),
                     "config_separator": current.get("config_separator", False) if current else bool(original and not original.endswith(b"\n"))}
         edits[prefix / MARKER] = (json_bytes(manifest), 0o600)
@@ -520,6 +899,14 @@ def uninstall(args, prefix, current, paths):
                 raise InstallError("Refusing to remove a modified AGY tasks hook node")
             del hooks[TASKS_HOOK]
         edits[hook_path] = (json_bytes(hooks), None)
+    for hook_key, spec_key, label in (
+        ("claude_hooks", "claude_hooks_spec", "Claude Code"),
+        ("codex_hooks", "codex_hooks_spec", "Codex"),
+    ):
+        if paths.get(hook_key) and current.get(spec_key):
+            target = Path(paths[hook_key])
+            cleaned = remove_array_hooks(read_json(target), current[spec_key], label)
+            edits[target] = (json_bytes(cleaned), None)
     edits[prefix / MARKER] = (None, None)
     apply_changes(edits, paths, args.no_reload, (prefix / "workspace", None),
                   before=lambda: stop_watcher(prefix, paths))
@@ -544,9 +931,15 @@ def status(prefix, current):
         if current["paths"]["agy_hooks"] and not owns_hook(
                 read_json(Path(current["paths"]["agy_hooks"])).get(OWNER), current["hook_node"]):
             raise InstallError("AGY hook node is missing or modified")
-        if current["paths"]["agy_hooks"] and current.get("tasks_hook_node") is not None and not owns_hook(
+        if current["paths"].get("agy_hooks") and current.get("tasks_hook_node") is not None and not owns_hook(
                 read_json(Path(current["paths"]["agy_hooks"])).get(TASKS_HOOK), current["tasks_hook_node"]):
             raise InstallError("AGY tasks hook node is missing or modified")
+        for hook_key, spec_key, label in (
+            ("claude_hooks", "claude_hooks_spec", "Claude Code"),
+            ("codex_hooks", "codex_hooks_spec", "Codex"),
+        ):
+            if current["paths"].get(hook_key) and current.get(spec_key):
+                verify_array_hooks(read_json(Path(current["paths"][hook_key])), current[spec_key], label)
     except InstallError as error:
         problems.append(str(error))
     return {"installed": True, "healthy": not problems, "prefix": str(prefix),
@@ -566,8 +959,20 @@ def parser():
             command.add_argument("--" + name + "-bin", help="Native " + name + " executable, or 'auto' to use PATH")
         command.add_argument("--no-reload", action="store_true", help="Do not contact a Rex server")
         if action == "install":
+            command.add_argument("--all-hooks", action="store_true",
+                                 help="Opt in to lifecycle hooks/extensions for all supported coding agents")
             command.add_argument("--agy-hooks", nargs="?", const=str(Path.home() / ".gemini/config/hooks.json"),
                                  help="Opt in to native AGY hooks; optional hooks.json path")
+            command.add_argument("--claude-hooks", nargs="?", const=str(Path.home() / ".claude/settings.json"),
+                                 help="Opt in to Claude Code hooks; optional settings.json path")
+            command.add_argument("--codex-hooks", nargs="?", const=str(Path.home() / ".codex/hooks.json"),
+                                 help="Opt in to Codex hooks; optional hooks.json path")
+            command.add_argument("--opencode-hooks", nargs="?", const=str(Path.home() / ".config/opencode/plugins/rex-sidebar.ts"),
+                                 help="Opt in to OpenCode plugin hook; optional plugin file path")
+            command.add_argument("--pi-hooks", nargs="?", const=str(Path.home() / ".pi/agent/extensions/rex-sidebar.ts"),
+                                 help="Opt in to Pi extension hook; optional extension file path")
+            command.add_argument("--omp-hooks", nargs="?", const=str(Path.home() / ".omp/agent/extensions/rex-sidebar.ts"),
+                                 help="Opt in to stock OMP extension hook; optional extension file path")
             command.add_argument("--skills", nargs="?", action="append", const=str(Path.home() / ".agents/skills/rex-sidebar"),
                                  help="Opt in to skill installation; repeat with optional destination skill directories")
     return result
@@ -584,8 +989,9 @@ def main(argv=None):
             paths = locations(args, current)
             lock_paths = [prefix.parent / ("." + prefix.name + ".install.lock"),
                           Path(paths["bin"]) / ".rex-sidebar.lock", Path(paths["config"]).parent / ".rex-sidebar.lock"]
-            if paths["agy_hooks"]:
-                lock_paths.append(Path(paths["agy_hooks"]).parent / ".rex-sidebar.lock")
+            for hook_key in default_hook_paths():
+                if paths.get(hook_key):
+                    lock_paths.append(Path(paths[hook_key]).parent / ".rex-sidebar.lock")
             for skill_dir in paths["skills"]:
                 lock_paths.append(Path(skill_dir).parent / ".rex-sidebar.lock")
             with locks(lock_paths):
