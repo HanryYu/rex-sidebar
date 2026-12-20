@@ -16,6 +16,8 @@ enum Role {
     Selected,
     Error,
     Good,
+    Warn,
+    Merged,
     Heading,
     Project,
 }
@@ -29,6 +31,8 @@ impl Role {
             Self::Accent => base.fg(Color::Indexed(6)),
             Self::Error => base.fg(Color::Indexed(1)),
             Self::Good => base.fg(Color::Indexed(2)),
+            Self::Warn => base.fg(Color::Indexed(3)),
+            Self::Merged => base.fg(Color::Indexed(5)),
             Self::Heading => base.add_modifier(Modifier::BOLD),
             Self::Project => base.fg(Color::Indexed(6)).add_modifier(Modifier::BOLD),
             Self::Selected => base.add_modifier(Modifier::REVERSED),
@@ -154,7 +158,7 @@ impl CheckStatus {
     fn icon(self) -> (&'static str, Role) {
         match self {
             Self::Fail => ("✗", Role::Error),
-            Self::Pending => ("●", Role::Accent),
+            Self::Pending => ("●", Role::Warn),
             Self::Pass => ("✓", Role::Good),
             Self::Skipped => ("−", Role::Muted),
         }
@@ -472,11 +476,11 @@ impl PrView {
         if number > 0 {
             let state_raw = self.pr["state"].as_str().unwrap_or("open").to_ascii_lowercase();
             let (state_text, state_role) = match state_raw.as_str() {
-                "merged" => ("MERGED", Role::Good),
+                "merged" => ("MERGED", Role::Merged),
                 "closed" => ("CLOSED", Role::Muted),
-                "draft" => ("DRAFT", Role::Accent),
-                _ if self.pr["isDraft"] == true => ("DRAFT", Role::Accent),
-                _ => ("OPEN", Role::Accent),
+                "draft" => ("DRAFT", Role::Warn),
+                _ if self.pr["isDraft"] == true => ("DRAFT", Role::Warn),
+                _ => ("OPEN", Role::Good),
             };
             let head = field(&self.pr, "headRefName", true);
             let base = field(&self.pr, "baseRefName", true);
@@ -512,7 +516,7 @@ impl PrView {
             } else if review == "APPROVED" {
                 Some(("Approved", Role::Good))
             } else if review == "REVIEW_REQUIRED" {
-                Some(("Review required", Role::Muted))
+                Some(("Review required", Role::Warn))
             } else if mergeable == "MERGEABLE" {
                 Some(("Mergeable", Role::Good))
             } else {
@@ -624,7 +628,7 @@ impl PrView {
         }
         if unresolved > 0 {
             let noun = if unresolved == 1 { "thread" } else { "threads" };
-            let role = if review == "CHANGES_REQUESTED" { Role::Error } else { Role::Accent };
+            let role = if review == "CHANGES_REQUESTED" { Role::Error } else { Role::Warn };
             append(
                 &mut rows,
                 &format!("● {unresolved} unresolved review {noun} · press c/a to address in agent, or 3 to inspect"),
@@ -705,7 +709,7 @@ impl PrView {
             let role = if checks_failed > 0 {
                 Role::Error
             } else if checks_pending > 0 {
-                Role::Accent
+                Role::Warn
             } else {
                 Role::Good
             };

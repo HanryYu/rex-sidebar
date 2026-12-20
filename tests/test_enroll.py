@@ -735,6 +735,50 @@ class Enrollment(unittest.TestCase):
         self.assertNotIn("REX_CLIENT", run.call_args.kwargs["env"])
         self.assertNotIn("shell", run.call_args.kwargs)
 
+    def test_automatic_enrollment_recognizes_node_openai_codex_package_and_esm_subpackage(self):
+        package = self.directory / "node_modules" / "@openai" / "codex"
+        script = package / "bin" / "codex.js"
+        script.parent.mkdir(parents=True, exist_ok=True)
+        script.write_text("#!/usr/bin/env node\n")
+        (package / "package.json").write_text(json.dumps({"name": "@openai/codex", "bin": {"codex": "bin/codex.js"}}))
+        # Intermediate bin/package.json without a name must not block walking to root package.json.
+        (package / "bin" / "package.json").write_text(json.dumps({"type": "module"}))
+        node = self.directory / "node"
+        node.write_text("node fixture")
+        node.chmod(0o700)
+        owner = dict(self.owner, path=str(node), script=str(script))
+        self.assertEqual(enroll.automatic_provider(owner), "codex")
+        with self.native_inspection(owner), \
+                mock.patch.object(enroll, "process_arguments", return_value=(str(node), [str(node), str(script)])):
+            self.register(auto_pid=owner["pid"])
+        root, = self.scan.iterdir()
+        source = worker.validate_source(root)[1]
+        self.assertEqual(source["provider"], "codex")
+
+    def test_verified_interactive_allows_in_place_codex_symlink_upgrade_but_rejects_untrusted_binary(self):
+        old_bin = self.directory / ".codex/packages/standalone/releases/0.177.4/bin/codex"
+        new_bin = self.directory / ".codex/packages/standalone/releases/0.179.0/bin/codex"
+        launcher = self.directory / ".local/bin/codex"
+        for binary in (old_bin, new_bin):
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("codex binary")
+            binary.chmod(0o700)
+        launcher.parent.mkdir(parents=True, exist_ok=True)
+        launcher.symlink_to(new_bin)
+        owner = dict(self.owner, path=str(old_bin))
+        with mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "process_arguments", return_value=(str(launcher), [str(launcher)])):
+            verified = enroll.verified_interactive(owner, "codex")
+        self.assertIn("_arguments", verified)
+
+        untrusted = self.directory / "zsh"
+        untrusted.write_text("shell fixture")
+        untrusted.chmod(0o700)
+        with mock.patch.object(enroll.Path, "home", return_value=self.directory), \
+                mock.patch.object(enroll, "process_arguments", return_value=(str(untrusted), [str(untrusted)])):
+            with self.assertRaisesRegex(ValueError, "changed during inspection"):
+                enroll.verified_interactive(owner, "codex")
+
 
 if __name__ == "__main__":
     unittest.main()

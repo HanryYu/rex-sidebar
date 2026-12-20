@@ -23,6 +23,7 @@ UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]
 NO_WORKSPACE = "no unique workspace matches this session/block"
 PI_PACKAGES = {"@earendil-works/pi-coding-agent", "@mariozechner/pi-coding-agent"}
 OMP_PACKAGES = {"@oh-my-pi/pi-coding-agent"}
+CODEX_PACKAGES = {"@openai/codex"}
 PI_SCRIPTS = ("dist/cli.js", "dist/bundle/cli.js", "dist/bun/cli.js")
 BREW_PREFIXES = (Path("/opt/homebrew"), Path("/usr/local"))
 OMP_CLI = "source/packages/coding-agent/src/cli.ts"
@@ -79,6 +80,34 @@ def omp_package_entry(path):
     return False
 
 
+def codex_package_entry(path):
+    """Recognize installed official @openai/codex JS/TS scripts."""
+    try:
+        resolved = Path(path).resolve()
+        if not resolved.is_file():
+            return False
+    except OSError:
+        return False
+    for ancestor in list(resolved.parents)[:6]:
+        metadata = ancestor / "package.json"
+        if not metadata.is_file():
+            continue
+        try:
+            if metadata.stat().st_size > 1024 * 1024:
+                return False
+            package = json.loads(metadata.read_text())
+            if not isinstance(package, dict):
+                return False
+            pkg_name = package.get("name")
+            if pkg_name in CODEX_PACKAGES:
+                return True
+            if pkg_name:
+                return False
+        except (OSError, ValueError, TypeError):
+            return False
+    return False
+
+
 def automatic_provider(owner):
     """Recognize release families without depending on their version directory."""
     path = Path(owner["path"]).resolve()
@@ -102,12 +131,17 @@ def automatic_provider(owner):
                 return "pi"
             if omp_package_entry(script):
                 return "omp-cli"
+            if codex_package_entry(script):
+                return "codex"
         return None
     if path.name == "codex":
-        if (any(path.is_relative_to(base / ".codex/packages/standalone") or path.parent == base / ".local/bin"
+        if (any(path.is_relative_to(base / ".codex/packages/standalone")
+                or path.is_relative_to(base / ".local/share/codex")
+                or path.parent in (base / ".local/bin", base / ".bun/bin", base / ".cargo/bin")
                 for base in (home, resolved_home))
                 or _under_brew(path, "Cellar/codex", "Caskroom/codex")
-                or re.search(r"/node_modules/@openai/codex(?:-[^/]+)?/", str(path))):
+                or re.search(r"/node_modules/@openai/codex(?:-[^/]+)?/", str(path))
+                or str(path).startswith(("/Applications/Codex.app/", "/Applications/ChatGPT.app/"))):
             return "codex"
     if path.name in ("agy", "antigravity"):
         if (_under_brew(path, "Cellar/antigravity-cli", "Caskroom/antigravity-cli", "Caskroom/agy")
@@ -148,9 +182,24 @@ def automatic_provider(owner):
     return None
 
 
+def _same_agent_executable(executable, owner_path, provider):
+    if not absolute(executable):
+        return False
+    try:
+        if os.path.samefile(executable, owner_path):
+            return True
+    except OSError:
+        pass
+    if provider is None:
+        return False
+    if automatic_provider({"path": str(owner_path)}) != provider:
+        return False
+    return os.path.exists(executable) and automatic_provider({"path": str(executable)}) == provider
+
+
 def verified_interactive(owner, provider):
     executable, argv = process_arguments(owner["pid"])
-    if not absolute(executable) or not os.path.samefile(executable, owner["path"]) or not argv or not argv[0]:
+    if not _same_agent_executable(executable, owner["path"], provider) or not argv or not argv[0]:
         raise ValueError("Agent foreground arguments changed during inspection")
     if owner.get("script") is not None:
         if len(argv) < 2 or not argv[1]:
@@ -310,7 +359,7 @@ def native_agent_foreground(owner):
     if provider is None:
         return None
     executable, arguments = process_arguments(owner["pid"])
-    if not absolute(executable) or not os.path.samefile(executable, path):
+    if not _same_agent_executable(executable, path, provider):
         raise ValueError("Agent foreground executable changed during inspection")
     if not arguments or not arguments[0]:
         raise ValueError("Agent foreground arguments cannot be verified")

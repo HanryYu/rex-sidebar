@@ -111,7 +111,15 @@ local function is_auto_candidate(owner)
   if type(script) ~= "string" then return false end
   if lower == "bun" and script:match("/packages/coding%-agent/src/cli%.ts$") then return true end
   if (lower == "node" or lower == "nodejs" or lower == "bun")
-      and (script:find("pi-coding-agent", 1, true) or script:match("/omp%.js$") or script:match("/omp$")) then
+      and (
+        script:find("pi-coding-agent", 1, true)
+        or script:find("oh-my-pi", 1, true)
+        or script:find("@openai/codex", 1, true)
+        or script:match("/codex%.js$")
+        or script:match("/codex$")
+        or script:match("/omp%.js$")
+        or script:match("/omp$")
+      ) then
     return true
   end
   if lower:match("^python") and (script:match("/%.gemini/antigravity%-cli/omp%-theme%.py$")

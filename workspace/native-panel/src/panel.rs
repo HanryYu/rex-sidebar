@@ -67,6 +67,39 @@ fn project_prs(project: &Value) -> Vec<&Value> {
         Vec::new()
     }
 }
+fn draw_spans(
+    buffer: &mut ratatui::buffer::Buffer,
+    mut x: u16,
+    y: u16,
+    mut room: usize,
+    spans: &[(String, Role)],
+) -> usize {
+    let mut drawn = 0;
+    for (segment, role) in spans {
+        if room == 0 {
+            break;
+        }
+        let fitted = fit(segment, room);
+        let width = UnicodeWidthStr::width(fitted.as_ref());
+        if width == 0 {
+            continue;
+        }
+        buffer.set_stringn(x, y, fitted.as_ref(), room, role.style());
+        x += width as u16;
+        room = room.saturating_sub(width);
+        drawn += width;
+    }
+    drawn
+}
+
+fn concat_spans(spans: &[(String, Role)]) -> String {
+    let mut out = String::new();
+    for (text, _) in spans {
+        out.push_str(text);
+    }
+    out
+}
+
 fn add_pr_rows(
     rows: &mut Rows,
     pr: &Value,
@@ -74,15 +107,16 @@ fn add_pr_rows(
     identity: String,
     title_identity: String,
     status_identity: String,
+    content_width: usize,
 ) {
     let pr_number = pr["number"].as_u64().unwrap_or(0);
     let state_raw = pr["state"].as_str().unwrap_or("open").to_ascii_lowercase();
-    let (state_label, state_role) = match state_raw.as_str() {
-        "merged" => ("Merged", Role::Good),
-        "closed" => ("Closed", Role::Muted),
-        "draft" => ("Draft", Role::Accent),
-        _ if pr["isDraft"] == true => ("Draft", Role::Accent),
-        _ => ("Open", Role::Accent),
+    let (state_icon, state_label, state_role) = match state_raw.as_str() {
+        "merged" => ("◆", "Merged", Role::Merged),
+        "closed" => ("○", "Closed", Role::Muted),
+        "draft" => ("◌", "Draft", Role::Warn),
+        _ if pr["isDraft"] == true => ("◌", "Draft", Role::Warn),
+        _ => ("●", "Open", Role::Good),
     };
     let checks = property(pr, "checks");
     let checks_total = checks["total"].as_u64().unwrap_or(0);
@@ -95,70 +129,162 @@ fn add_pr_rows(
     let unresolved = comments["unresolved"].as_u64().unwrap_or(0);
     let total_comments = comments["total"].as_u64().unwrap_or(0);
     let base = field(pr, "baseRefName", "", 128);
+    let additions = pr["additions"].as_u64().unwrap_or(0);
+    let deletions = pr["deletions"].as_u64().unwrap_or(0);
+    let has_diff_stats = additions > 0 || deletions > 0;
+
+    let mut detail_spans: Vec<(String, Role)> = Vec::new();
+    let mut used_diff_stats = false;
+    let mut used_base = false;
     let (detail, detail_role) = if mergeable == "CONFLICTING" {
-        (Some("conflicts".to_owned()), Role::Error)
+        (Some("! conflicts".to_owned()), Role::Error)
     } else if checks_failed > 0 {
         (Some(format!("✗ {checks_passed}/{checks_total}")), Role::Error)
-    } else if review == "CHANGES_REQUESTED" && checks_total == 0 {
-        (Some("changes req".to_owned()), Role::Error)
     } else if checks_pending > 0 {
-        (Some(format!("● {checks_passed}/{checks_total}")), Role::Accent)
+        (Some(format!("◐ {checks_passed}/{checks_total}")), Role::Warn)
     } else if checks_total > 0 {
         (Some(format!("✓ {checks_passed}/{checks_total}")), Role::Good)
+    } else if has_diff_stats {
+        used_diff_stats = true;
+        detail_spans = vec![
+            (format!("+{additions}"), Role::Good),
+            (" ".to_owned(), Role::Muted),
+            (format!("-{deletions}"), Role::Error),
+        ];
+        (Some(concat_spans(&detail_spans)), Role::Muted)
+    } else if review == "CHANGES_REQUESTED" {
+        (Some("changes req".to_owned()), Role::Error)
     } else if review == "APPROVED" {
         (Some("✓ approved".to_owned()), Role::Good)
     } else if unresolved > 0 {
-        (Some(format!("{unresolved} open")), Role::Accent)
+        (Some(format!("{unresolved} open")), Role::Warn)
     } else if !base.is_empty() {
+        used_base = true;
         (Some(format!("→ {base}")), Role::Muted)
     } else {
         (None, Role::Muted)
     };
+
     let action = pr["key"]
         .as_str()
         .filter(|s| !s.is_empty())
         .map_or_else(|| Action::new("open-pr"), |key| Action::id("open-pr", key));
+
+    let primary_spans = vec![
+        (format!("{state_icon} "), state_role),
+        (format!("{label_prefix} #{pr_number}"), Role::Heading),
+        (" · ".to_owned(), Role::Muted),
+        (state_label.to_owned(), state_role),
+    ];
     let item = rows.add(
-        format!("{label_prefix} #{pr_number} · {state_label}"),
+        concat_spans(&primary_spans),
         state_role,
         identity,
-        Some(action),
+        Some(action.clone()),
         detail,
     );
+    item.spans = primary_spans;
     item.detail_role = detail_role;
+    item.detail_spans = detail_spans;
+
     let title = field(pr, "title", "", 256);
     if !title.is_empty() {
-        rows.plain(format!("    {title}"), Role::Muted, title_identity);
+        let title_spans = vec![
+            ("  │ ".to_owned(), Role::Muted),
+            (title, Role::Text),
+        ];
+        let title_detail_spans = if !used_diff_stats && has_diff_stats {
+            vec![
+                (format!("+{additions}"), Role::Good),
+                (" ".to_owned(), Role::Muted),
+                (format!("-{deletions}"), Role::Error),
+            ]
+        } else {
+            Vec::new()
+        };
+        let title_detail = (!title_detail_spans.is_empty()).then(|| concat_spans(&title_detail_spans));
+        let item = rows.add(
+            concat_spans(&title_spans),
+            Role::Text,
+            title_identity,
+            None,
+            title_detail,
+        );
+        item.spans = title_spans;
+        item.detail_spans = title_detail_spans;
+        item.click_action = Some(action.clone());
     }
-    let mut parts: Vec<String> = Vec::new();
+
+    let mut pills: Vec<(String, Role)> = Vec::new();
     if mergeable == "CONFLICTING" {
-        parts.push("Conflicts".to_owned());
+        pills.push(("Conflicts".to_owned(), Role::Error));
     }
     match review {
-        "CHANGES_REQUESTED" => parts.push("Changes requested".to_owned()),
-        "APPROVED" => parts.push("Approved".to_owned()),
-        "REVIEW_REQUIRED" => parts.push("Review required".to_owned()),
+        "CHANGES_REQUESTED" => pills.push(("Changes requested".to_owned(), Role::Error)),
+        "APPROVED" => pills.push(("Approved".to_owned(), Role::Good)),
+        "REVIEW_REQUIRED" => pills.push(("Review required".to_owned(), Role::Warn)),
         _ => {}
     }
     if unresolved > 0 {
-        parts.push(format!("{unresolved} unresolved"));
+        pills.push((format!("{unresolved} unresolved"), Role::Warn));
     } else if total_comments > 0 {
-        parts.push(format!(
-            "{total_comments} {}",
-            if total_comments == 1 { "comment" } else { "comments" }
+        pills.push((
+            format!(
+                "{total_comments} {}",
+                if total_comments == 1 { "comment" } else { "comments" }
+            ),
+            Role::Muted,
         ));
     }
-    if !parts.is_empty() {
-        let status_role = if mergeable == "CONFLICTING" || review == "CHANGES_REQUESTED" {
-            Role::Error
-        } else if unresolved > 0 {
-            Role::Accent
-        } else if review == "APPROVED" {
-            Role::Good
-        } else {
-            Role::Muted
-        };
-        rows.plain(format!("    {}", parts.join(" · ")), status_role, status_identity);
+
+    let core_empty = pills.is_empty();
+    let mut current_width: usize = 4 + pills.iter().map(|(s, _)| UnicodeWidthStr::width(s.as_str())).sum::<usize>()
+        + pills.len().saturating_sub(1) * 3;
+
+    let checks_pill = if checks_failed > 0 {
+        Some((
+            if core_empty { "Checks failing".to_owned() } else { format!("{checks_failed} failed") },
+            Role::Error,
+        ))
+    } else if checks_pending > 0 {
+        Some(("Checks pending".to_owned(), Role::Warn))
+    } else if checks_total > 0 {
+        Some(("Checks passing".to_owned(), Role::Good))
+    } else {
+        None
+    };
+    if let Some((text, role)) = checks_pill {
+        let extra = UnicodeWidthStr::width(text.as_str()) + if pills.is_empty() { 0 } else { 3 };
+        if core_empty || current_width + extra <= content_width {
+            pills.push((text, role));
+            current_width += extra;
+        }
+    }
+    if !used_base && !base.is_empty() {
+        let base_pill = format!("→ {base}");
+        let extra = UnicodeWidthStr::width(base_pill.as_str()) + if pills.is_empty() { 0 } else { 3 };
+        if pills.is_empty() || current_width + extra <= content_width {
+            pills.push((base_pill, Role::Muted));
+        }
+    }
+
+    if !pills.is_empty() {
+        let mut status_spans = vec![("  │ ".to_owned(), Role::Muted)];
+        for (idx, (text, role)) in pills.into_iter().enumerate() {
+            if idx > 0 {
+                status_spans.push((" · ".to_owned(), Role::Muted));
+            }
+            status_spans.push((text, role));
+        }
+        let item = rows.add(
+            concat_spans(&status_spans),
+            Role::Muted,
+            status_identity,
+            None,
+            None,
+        );
+        item.spans = status_spans;
+        item.click_action = Some(action);
     }
 }
 
@@ -171,6 +297,8 @@ enum Role {
     Selected,
     Error,
     Good,
+    Warn,
+    Merged,
     Heading,
     Project,
 }
@@ -183,6 +311,8 @@ impl Role {
             Self::Accent => base.fg(Color::Indexed(6)),
             Self::Error => base.fg(Color::Indexed(1)),
             Self::Good => base.fg(Color::Indexed(2)),
+            Self::Warn => base.fg(Color::Indexed(3)),
+            Self::Merged => base.fg(Color::Indexed(5)),
             Self::Heading => base.add_modifier(Modifier::BOLD),
             Self::Project => base.fg(Color::Indexed(6)).add_modifier(Modifier::BOLD),
             Self::Selected => base.add_modifier(Modifier::REVERSED),
@@ -211,19 +341,27 @@ impl Action {
 struct Item {
     text: String,
     role: Role,
+    spans: Vec<(String, Role)>,
     identity: String,
     action: Option<Action>,
+    click_action: Option<Action>,
     group: Option<&'static str>,
     detail: Option<String>,
     detail_role: Role,
+    detail_spans: Vec<(String, Role)>,
     selected: bool,
+}
+impl Item {
+    fn click_action(&self) -> Option<&Action> {
+        self.action.as_ref().or(self.click_action.as_ref())
+    }
 }
 #[derive(Default)]
 struct Rows(Vec<Item>);
 impl Rows {
     fn add(&mut self, text: impl Into<String>, role: Role, identity: impl Into<String>, action: Option<Action>, detail: Option<String>) -> &mut Item {
-        self.0.push(Item { text: text.into(), role, identity: identity.into(), action,
-            group: None, detail, detail_role: Role::Muted, selected: false });
+        self.0.push(Item { text: text.into(), role, spans: Vec::new(), identity: identity.into(), action,
+            click_action: None, group: None, detail, detail_role: Role::Muted, detail_spans: Vec::new(), selected: false });
         self.0.last_mut().unwrap()
     }
     fn plain(&mut self, text: impl Into<String>, role: Role, identity: impl Into<String>) {
@@ -463,7 +601,10 @@ impl Panel {
         rows.plain(format!("▌ {cwd_name}"), Role::Project, "project");
         let git = project["git"] == true;
         if git {
-            rows.plain(format!("  ⎇ {}", field(project, "branch", &field(project, "head", "No commits", 256), 256)), Role::Muted, "branch");
+            let branch = field(project, "branch", &field(project, "head", "No commits", 256), 256);
+            let branch_spans = vec![("  ⎇ ".to_owned(), Role::Muted), (branch, Role::Text)];
+            let item = rows.add(concat_spans(&branch_spans), Role::Text, "branch", None, None);
+            item.spans = branch_spans;
         }
         let editor = property(project, "editor");
         let editors: Vec<&Value> = records(property(project, "editors"))
@@ -521,6 +662,7 @@ impl Panel {
             rows.plain(format!("  {}", "─".repeat(self.width.saturating_sub(2))), Role::Muted, "gap:git");
             if has_pr {
                 if prs.len() == 1 {
+                    rows.plain("  Pull request", Role::Heading, "pr:heading");
                     let pr = prs[0];
                     let repo = field(pr, "repo", "", 128);
                     let prefix = if !repo.is_empty() && repo != cwd_name { repo.as_str() } else { "PR" };
@@ -531,6 +673,7 @@ impl Panel {
                         "pr".to_owned(),
                         "pr:title".to_owned(),
                         "pr:status".to_owned(),
+                        self.width,
                     );
                 } else if rows.group("prs", "Pull requests", Some(prs.len()), &self.collapsed) {
                     for (idx, pr) in prs.iter().enumerate() {
@@ -547,6 +690,7 @@ impl Panel {
                             format!("pr:{id_part}"),
                             format!("pr:{id_part}:title"),
                             format!("pr:{id_part}:status"),
+                            self.width,
                         );
                     }
                 }
@@ -559,15 +703,50 @@ impl Panel {
                     _ => 0.0,
                 };
                 let files = if files.is_finite() { files } else { 0.0 };
-                let mut summary = format!("Changes · {files} {}", if files == 1.0 { "file" } else { "files" });
-                let mut detail = format!("+{} -{}", scalar(property(changes, "added")), scalar(property(changes, "removed")));
-                if truthy(property(changes, "incomplete")) { summary = "Changes".to_owned(); detail = "incomplete".to_owned(); }
-                else if changes["headExists"] == false { summary = "Changes · empty tree".to_owned(); }
+                let added_str = scalar(property(changes, "added"));
+                let removed_str = scalar(property(changes, "removed"));
+                let incomplete = truthy(property(changes, "incomplete"));
+                let empty_tree = changes["headExists"] == false;
+                let (summary, summary_spans) = if incomplete {
+                    ("Changes".to_owned(), Vec::new())
+                } else if empty_tree {
+                    let spans = vec![("Changes".to_owned(), Role::Text), (" · empty tree".to_owned(), Role::Muted)];
+                    (concat_spans(&spans), spans)
+                } else {
+                    let suffix = format!(" · {files} {}", if files == 1.0 { "file" } else { "files" });
+                    let spans = vec![("Changes".to_owned(), Role::Text), (suffix, Role::Muted)];
+                    (concat_spans(&spans), spans)
+                };
+                let (detail, detail_spans) = if incomplete {
+                    ("incomplete".to_owned(), Vec::new())
+                } else {
+                    let d_spans = vec![
+                        (format!("+{added_str}"), Role::Good),
+                        (" ".to_owned(), Role::Muted),
+                        (format!("-{removed_str}"), Role::Error),
+                    ];
+                    (concat_spans(&d_spans), d_spans)
+                };
                 if show("changes") {
-                    rows.add(summary, Role::Text, "changes", Some(Action::new("diff")), Some(detail));
+                    let item = rows.add(summary, Role::Text, "changes", Some(Action::new("diff")), Some(detail));
+                    item.spans = summary_spans;
+                    item.detail_spans = detail_spans;
                 }
                 if show("commit") {
-                    rows.add("Commit staged", Role::Accent, "commit", Some(Action::new("commit")), changes.get("staged").map(scalar));
+                    let staged_count = changes["staged"].as_u64().unwrap_or(0);
+                    let detail = if staged_count > 0 {
+                        Some(format!("{staged_count} staged"))
+                    } else {
+                        changes.get("staged").map(scalar)
+                    };
+                    let item = rows.add(
+                        "Commit staged",
+                        if staged_count > 0 { Role::Accent } else { Role::Muted },
+                        "commit",
+                        Some(Action::new("commit")),
+                        detail,
+                    );
+                    item.detail_role = if staged_count > 0 { Role::Good } else { Role::Muted };
                 }
             }
         }
@@ -589,10 +768,10 @@ impl Panel {
                 let key = agent["key"].as_str().unwrap();
                 let status = field(agent, "status", "unknown", 64);
                 let (detail, detail_role) = match status.as_str() {
-                    "working" => ("running", Role::Muted),
+                    "working" => ("running", Role::Warn),
                     "idle" | "completed" | "done" => ("done", Role::Good),
                     "failed" | "error" => (status.as_str(), Role::Error),
-                    "awaiting_input" => ("waiting", Role::Muted),
+                    "awaiting_input" => ("waiting", Role::Warn),
                     _ => (status.as_str(), Role::Muted),
                 };
                 let selected = s["selected"].as_str() == Some(key);
@@ -607,14 +786,14 @@ impl Panel {
                 let steps_total = sub["stepsTotal"].as_u64().unwrap_or(0);
                 let steps_done = sub["stepsDone"].as_u64().unwrap_or(0);
                 let (detail, detail_role) = match state.as_str() {
-                    "running" => {
+                    "running" | "working" => {
                         if steps_total > 0 {
-                            (format!("{steps_done}/{steps_total}"), Role::Accent)
+                            (format!("{steps_done}/{steps_total}"), Role::Warn)
                         } else {
                             let label = sub.get("detail").and_then(Value::as_str).filter(|d| !d.is_empty() && *d != "agent")
                                 .or_else(|| sub.get("elapsed").and_then(Value::as_str).filter(|e| !e.is_empty()))
                                 .unwrap_or("running");
-                            (clean(label, true), Role::Muted)
+                            (clean(label, true), Role::Warn)
                         }
                     }
                     "done" | "completed" | "idle" => ("done".to_owned(), Role::Good),
@@ -622,18 +801,25 @@ impl Panel {
                     "stopped" => ("stopped".to_owned(), Role::Muted),
                     other => (other.to_owned(), Role::Muted),
                 };
-                let role = match state.as_str() {
-                    "failed" | "error" => Role::Error,
-                    "stopped" => Role::Muted,
-                    _ => Role::Text,
+                let (glyph, glyph_role, role) = match state.as_str() {
+                    "running" | "working" => ("● ", Role::Warn, Role::Text),
+                    "done" | "completed" | "idle" => ("✓ ", Role::Good, Role::Text),
+                    "failed" | "error" => ("✗ ", Role::Error, Role::Error),
+                    "stopped" => ("○ ", Role::Muted, Role::Muted),
+                    _ => ("○ ", Role::Muted, Role::Text),
                 };
+                let sub_spans = vec![
+                    (glyph.to_owned(), glyph_role),
+                    (field(sub, "label", id, 256), role),
+                ];
                 let item = rows.add(
-                    field(sub, "label", id, 256),
+                    concat_spans(&sub_spans),
                     role,
                     format!("subagent:{id}"),
                     Some(Action::id("open-agent-task", id)),
                     Some(detail),
                 );
+                item.spans = sub_spans;
                 item.detail_role = detail_role;
             }
         }
@@ -709,18 +895,25 @@ impl Panel {
             rows.plain(format!("Running · {running_total}"), Role::Heading, "running");
             for task in tasks {
                 let id = task["id"].as_str().unwrap();
-                rows.add(field(task, "label", id, 256), Role::Accent, format!("task:{id}"), Some(Action::id("open-task", id)), None);
+                let spans = vec![("● ".to_owned(), Role::Good), (field(task, "label", id, 256), Role::Text)];
+                let item = rows.add(concat_spans(&spans), Role::Text, format!("task:{id}"), Some(Action::id("open-task", id)), None);
+                item.spans = spans;
             }
             for pane in script_panes {
                 let id = pane["id"].as_str().unwrap();
-                rows.add(field(pane, "label", id, 256), Role::Accent, format!("script-pane:{id}"), Some(Action::id("focus-script-pane", id)), Some("pane".to_owned()));
+                let spans = vec![("● ".to_owned(), Role::Good), (field(pane, "label", id, 256), Role::Text)];
+                let item = rows.add(concat_spans(&spans), Role::Text, format!("script-pane:{id}"), Some(Action::id("focus-script-pane", id)), Some("pane".to_owned()));
+                item.spans = spans;
             }
             for task in agent_tasks {
                 let id = task["id"].as_str().unwrap();
                 let detail = task.get("detail").and_then(Value::as_str).filter(|d| !d.is_empty()).map(|d| clean(d, true))
                     .or_else(|| task.get("elapsed").and_then(Value::as_str).filter(|e| !e.is_empty()).map(|e| clean(e, true)))
                     .or_else(|| truthy(property(task, "pid")).then(|| format!("pid {}", scalar(property(task, "pid")))));
-                rows.add(field(task, "label", id, 256), Role::Accent, format!("agent-task:{id}"), Some(Action::id("open-agent-task", id)), detail);
+                let spans = vec![("● ".to_owned(), Role::Warn), (field(task, "label", id, 256), Role::Text)];
+                let item = rows.add(concat_spans(&spans), Role::Text, format!("agent-task:{id}"), Some(Action::id("open-agent-task", id)), detail);
+                item.spans = spans;
+                item.detail_role = Role::Warn;
             }
         }
         rows.0
@@ -776,7 +969,7 @@ impl Panel {
             let hit = local_y.filter(|y| *y < self.available).and_then(|y| self.rows.get(self.offset + y));
             let chevron_hit = press.identity == "editor:chevron"
                 && hit.is_some_and(|r| local_x.is_some_and(|x| self.editor_chevron_hit(r, x)));
-            if !footer_hit && !chevron_hit && !hit.is_some_and(|r| r.identity == press.identity && r.action.as_ref() == Some(&press.action)) {
+            if !footer_hit && !chevron_hit && !hit.is_some_and(|r| r.identity == press.identity && r.click_action() == Some(&press.action)) {
                 self.press = None;
             }
         }
@@ -801,9 +994,10 @@ impl Panel {
             let mut x = area.x;
             let focused = self.keyboard && item.action.is_some() && item.action == self.focus && self.input_kind.is_none();
             let held = self.press.as_ref().is_some_and(|p| p.y == y
-                && ((p.identity == item.identity && item.action.as_ref() == Some(&p.action))
+                && ((p.identity == item.identity && item.click_action() == Some(&p.action))
                     || (p.identity == "editor:chevron" && item.identity == "editor")));
-            let role = if focused || held { Role::Selected } else { item.role };
+            let selected = focused || held;
+            let role = if selected { Role::Selected } else { item.role };
             let mut room = self.width;
             if item.action.is_some() {
                 let marker = if self.width <= 2 { "" } else if let Some(group) = item.group {
@@ -813,24 +1007,43 @@ impl Panel {
                 let marker_width = UnicodeWidthStr::width(marker);
                 room = room.saturating_sub(marker_width);
                 x += marker_width as u16;
-                let budget = (room / 2).min(room.saturating_sub(9));
-                if let Some(detail) = item.detail.as_deref().filter(|d| !d.is_empty()) {
-                    let suffix_width = UnicodeWidthStr::width(detail);
-                    if suffix_width > 0 && suffix_width <= budget {
-                        let label = fit(&item.text, room - suffix_width - 1);
-                        buffer.set_stringn(x, y, label.as_ref(), room - suffix_width - 1, role.style());
-                        let label_width = UnicodeWidthStr::width(label.as_ref());
-                        // Inverse selection includes the spacer, not the unused final column.
-                        for col in label_width..room - suffix_width {
-                            buffer[(x + col as u16, y)].set_symbol(" ").set_style(role.style());
-                        }
-                        buffer.set_stringn(x + (room - suffix_width) as u16, y, detail, suffix_width,
-                            if focused || held { role.style() } else { item.detail_role.style() });
-                        continue;
+            }
+            let budget = (room / 2).min(room.saturating_sub(9));
+            if let Some(detail) = item.detail.as_deref().filter(|d| !d.is_empty()) {
+                let suffix_width = UnicodeWidthStr::width(detail);
+                if suffix_width > 0 && suffix_width <= budget {
+                    let label_budget = room - suffix_width - 1;
+                    let label_width = if !selected && !item.spans.is_empty() {
+                        draw_spans(buffer, x, y, label_budget, &item.spans)
+                    } else {
+                        let label = fit(&item.text, label_budget);
+                        buffer.set_stringn(x, y, label.as_ref(), label_budget, role.style());
+                        UnicodeWidthStr::width(label.as_ref())
+                    };
+                    // Inverse selection includes the spacer, not the unused final column.
+                    for col in label_width..room - suffix_width {
+                        buffer[(x + col as u16, y)].set_symbol(" ").set_style(role.style());
                     }
+                    let detail_x = x + (room - suffix_width) as u16;
+                    if !selected && !item.detail_spans.is_empty() {
+                        draw_spans(buffer, detail_x, y, suffix_width, &item.detail_spans);
+                    } else {
+                        buffer.set_stringn(
+                            detail_x,
+                            y,
+                            detail,
+                            suffix_width,
+                            if selected { role.style() } else { item.detail_role.style() },
+                        );
+                    }
+                    continue;
                 }
             }
-            buffer.set_stringn(x, y, fit(&item.text, room).as_ref(), room, role.style());
+            if !selected && !item.spans.is_empty() {
+                draw_spans(buffer, x, y, room, &item.spans);
+            } else {
+                buffer.set_stringn(x, y, fit(&item.text, room).as_ref(), room, role.style());
+            }
         }
         let input_rows = usize::from(self.input_kind.is_some() && self.height > 0);
         if self.height > input_rows {
@@ -941,7 +1154,7 @@ impl Panel {
     }
 
     fn activate(&mut self, action: Action) -> Option<Value> {
-        if !self.rows.iter().any(|r| r.action.as_ref() == Some(&action)) { return None; }
+        if !self.rows.iter().any(|r| r.click_action() == Some(&action)) { return None; }
         self.notice.clear();
         self.notice_error = false;
         self.press = None;
@@ -1237,7 +1450,7 @@ impl Panel {
                             Some(Press { action: Action::new("toggle-open-menu"), identity: "editor:chevron".to_owned(),
                                 x: event.column, y: event.row })
                         } else {
-                            item.and_then(|r| r.action.clone().map(|action| Press { action,
+                            item.and_then(|r| r.click_action().cloned().map(|action| Press { action,
                                 identity: r.identity.clone(), x: event.column, y: event.row }))
                         };
                     }
@@ -1259,7 +1472,7 @@ impl Panel {
                                     return None;
                                 }
                                 if let Some(item) = item {
-                                    if press.identity == item.identity && item.action.as_ref() == Some(&press.action) {
+                                    if press.identity == item.identity && item.click_action() == Some(&press.action) {
                                         let action = press.action;
                                         self.focus = Some(action.clone());
                                         return self.activate(action);

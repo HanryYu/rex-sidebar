@@ -27,6 +27,7 @@ import uuid
 from project import PROJECT_EVENT_DELAY, PROJECT_REFRESH_INTERVAL, PathEvents, ProjectError, ProjectState
 
 FRAME_LIMIT = 1024 * 1024
+MAX_STDOUT_BUFFER = 16 * 1024 * 1024
 PREFERENCES_NAME = "preferences.json"
 PUBLISH_NAMES = frozenset(("root.json", "view.json", "workspace.json", "preview.json", "task.json",
                            "pr.json", "curation-request.json", PREFERENCES_NAME))
@@ -715,7 +716,12 @@ class Watcher:
         self.pending_native = {}
         self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-project")
         self.pr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rex-pr")
-        self.emit = emit or self.stdout
+        self._async_stdout = emit is None
+        self.stdout_fd = None
+        self.stdout_flags = None
+        self.stdout_registered = False
+        self.stdout_buffer = bytearray()
+        self.emit = self._queue_stdout if self._async_stdout else emit
         self.roots = {}
         self.clients = {}
         self.servers = {}
@@ -734,6 +740,52 @@ class Watcher:
     def stdout(event):
         sys.stdout.buffer.write(encode(event))
         sys.stdout.buffer.flush()
+
+    def _set_stdout_watch(self, enabled):
+        if self.stdout_fd is None:
+            return
+        if enabled and not self.stdout_registered:
+            self.selector.register(self.stdout_fd, selectors.EVENT_WRITE, ("stdout", None))
+            self.stdout_registered = True
+        elif not enabled and self.stdout_registered:
+            try:
+                self.selector.unregister(self.stdout_fd)
+            except (KeyError, ValueError):
+                pass
+            self.stdout_registered = False
+
+    def _flush_stdout(self):
+        if self.stdout_fd is None:
+            return
+        while self.stdout_buffer:
+            try:
+                written = os.write(self.stdout_fd, memoryview(self.stdout_buffer))
+            except InterruptedError:
+                continue
+            except BlockingIOError:
+                break
+            except (BrokenPipeError, OSError):
+                self.stdout_buffer.clear()
+                self._set_stdout_watch(False)
+                self.stopping = True
+                return
+            if written <= 0:
+                break
+            del self.stdout_buffer[:written]
+        self._set_stdout_watch(bool(self.stdout_buffer))
+
+    def _queue_stdout(self, event):
+        if self.stdout_fd is None:
+            self.stdout(event)
+            return
+        payload = encode(event)
+        if len(self.stdout_buffer) + len(payload) > MAX_STDOUT_BUFFER:
+            self.stdout_buffer.clear()
+            self._set_stdout_watch(False)
+            self.stopping = True
+            return
+        self.stdout_buffer.extend(payload)
+        self._flush_stdout()
 
     def listen(self, path, root=None):
         if os.path.lexists(path):
@@ -1507,6 +1559,10 @@ class Watcher:
             self.stdin_flags = fcntl.fcntl(sys.stdin.fileno(), fcntl.F_GETFL)
             os.set_blocking(sys.stdin.fileno(), False)
             self.selector.register(sys.stdin.fileno(), selectors.EVENT_READ, ("stdin", None))
+            if self._async_stdout:
+                self.stdout_fd = sys.stdout.fileno()
+                self.stdout_flags = fcntl.fcntl(self.stdout_fd, fcntl.F_GETFL)
+                os.set_blocking(self.stdout_fd, False)
             if self.events.queue is not None:
                 self.sync_events()
                 self.selector.register(self.events, selectors.EVENT_READ, ("files", None))
@@ -1537,6 +1593,8 @@ class Watcher:
                     try:
                         if kind == "stdin":
                             self.stdin()
+                        elif kind == "stdout":
+                            self._flush_stdout()
                         elif kind == "files":
                             if self.shutdown_at is None:
                                 self.file_events()
@@ -1562,6 +1620,8 @@ class Watcher:
                         self.disconnect(client)
             # A stop ack must be delivered before closing sockets. This does not
             # wait for Lua to handle shutdown and cannot deadlock its event loop.
+            if self._async_stdout and self.stdout_buffer:
+                self._flush_stdout()
             for client in list(self.clients.values()):
                 if client["output"]:
                     try:
@@ -1586,8 +1646,17 @@ class Watcher:
         self.roots.clear()
         self.selector.close()
         self.events.close()
+        self.stdout_registered = False
         if self.stdin_flags is not None:
             fcntl.fcntl(sys.stdin.fileno(), fcntl.F_SETFL, self.stdin_flags)
+            self.stdin_flags = None
+        if self.stdout_flags is not None and self.stdout_fd is not None:
+            try:
+                fcntl.fcntl(self.stdout_fd, fcntl.F_SETFL, self.stdout_flags)
+            except OSError:
+                pass
+            self.stdout_flags = None
+            self.stdout_fd = None
         # Never close ProjectState while a serial action holds its lock; drain
         # queued OS work before releasing observers, without signaling services.
         self.pool.shutdown(wait=True, cancel_futures=True)

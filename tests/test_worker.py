@@ -1469,6 +1469,53 @@ class PullRequestWorkerTests(Fixture):
         self.assertIsNone(slot.pr_wake_due_at)
         self.assertFalse(slot.pr_pending_wake)
 
+    def test_async_stdout_queues_past_pipe_capacity_without_blocking(self):
+        r_fd, w_fd = os.pipe()
+        self.addCleanup(os.close, r_fd)
+        self.addCleanup(os.close, w_fd)
+        os.set_blocking(r_fd, False)
+        os.set_blocking(w_fd, False)
+
+        watcher = worker.Watcher(HERE)
+        self.addCleanup(watcher.close)
+        watcher.stdout_fd = w_fd
+
+        # Emit >256 KiB without reading from r_fd to exceed macOS 64 KiB pipe buffer.
+        payloads = [{"type": "pr", "index": idx, "body": "x" * 16384} for idx in range(20)]
+        for event in payloads:
+            watcher.emit(event)
+
+        self.assertGreater(len(watcher.stdout_buffer), 0)
+        self.assertTrue(watcher.stdout_registered)
+        self.assertFalse(watcher.stopping)
+
+        received = bytearray()
+        deadline = time.monotonic() + 5
+        while watcher.stdout_buffer or time.monotonic() < deadline:
+            try:
+                chunk = os.read(r_fd, 65536)
+                if chunk:
+                    received.extend(chunk)
+            except BlockingIOError:
+                pass
+            watcher._flush_stdout()
+            if not watcher.stdout_buffer:
+                # Drain any remaining bytes already written to the kernel pipe.
+                while True:
+                    try:
+                        chunk = os.read(r_fd, 65536)
+                        if not chunk:
+                            break
+                        received.extend(chunk)
+                    except BlockingIOError:
+                        break
+                break
+
+        self.assertEqual(len(watcher.stdout_buffer), 0)
+        self.assertFalse(watcher.stdout_registered)
+        decoded = [json.loads(line) for line in received.decode("utf-8").splitlines() if line]
+        self.assertEqual(decoded, payloads)
+
 
 if __name__ == "__main__":
     unittest.main()

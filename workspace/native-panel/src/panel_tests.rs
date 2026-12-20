@@ -657,3 +657,63 @@ fn pressing_r_on_pr_row_refreshes_pr_and_ignores_non_pr_rows() {
     f.key(KeyCode::Up); // Back to PR #42 · Open
     assert!(f.lines().last().unwrap().contains("↵ PR details  r Refresh"));
 }
+
+#[test]
+fn pr_card_uses_semantic_colors_readable_title_full_card_click_and_colored_changes() {
+    let mut f = Fixture::new(48, 28);
+    f.snapshot["project"]["changes"] = json!({"files": 3, "staged": 2, "added": 128, "removed": 31});
+    f.snapshot["project"]["pr"] = json!({
+        "number": 42,
+        "title": "Clarify sidebar PR card",
+        "state": "open",
+        "baseRefName": "main",
+        "additions": 84,
+        "deletions": 9,
+        "mergeable": "MERGEABLE",
+        "reviewDecision": "APPROVED",
+        "checks": {"total": 4, "passed": 2, "failed": 0, "pending": 2},
+        "comments": {"total": 1, "unresolved": 0}
+    });
+    f.refresh();
+
+    // Dedicated single-PR section heading appears above the PR card.
+    let heading_row = f.row("Pull request");
+    let pr_row = f.row("PR #42 · Open");
+    let title_row = f.row("Clarify sidebar PR card");
+    let status_row = f.row("Approved");
+    assert!(heading_row < pr_row && pr_row < title_row && title_row < status_row);
+
+    // Semantic colors: Open is green (Indexed(2)), pending checks ◐ is amber (Indexed(3)),
+    // PR title is bright primary foreground (Color::Reset, NOT Indexed(8)).
+    let buf = f.terminal.backend().buffer();
+    let pr_line = &f.lines()[pr_row as usize];
+    let open_col = pr_line[..pr_line.find("Open").unwrap()].chars().count() as u16;
+    assert_eq!(buf[(open_col, pr_row)].fg, Color::Indexed(2));
+    let pending_col = pr_line[..pr_line.find('◐').unwrap()].chars().count() as u16;
+    assert_eq!(buf[(pending_col, pr_row)].fg, Color::Indexed(3));
+
+    let title_line = &f.lines()[title_row as usize];
+    let title_col = title_line[..title_line.find("Clarify").unwrap()].chars().count() as u16;
+    assert_eq!(buf[(title_col, title_row)].fg, Color::Reset);
+
+    // Clicking anywhere on the PR card (title or status sub-row) opens the PR view.
+    assert_eq!(f.click("Clarify sidebar PR card"), Some(json!({"type": "open-pr"})));
+    assert_eq!(f.click("Approved"), Some(json!({"type": "open-pr"})));
+
+    // Changes row renders +added in green (Indexed(2)) and -removed in red (Indexed(1)).
+    let changes_row = f.row("Changes ·");
+    let changes_line = &f.lines()[changes_row as usize];
+    let add_col = changes_line[..changes_line.find("+128").unwrap()].chars().count() as u16;
+    let del_col = changes_line[..changes_line.find("-31").unwrap()].chars().count() as u16;
+    let buf = f.terminal.backend().buffer();
+    assert_eq!(buf[(add_col, changes_row)].fg, Color::Indexed(2));
+    assert_eq!(buf[(del_col, changes_row)].fg, Color::Indexed(1));
+
+    // Merged PR renders purple (Indexed(5)) state badge.
+    f.snapshot["project"]["pr"]["state"] = json!("merged");
+    f.refresh();
+    let merged_row = f.row("PR #42 · Merged");
+    let merged_line = &f.lines()[merged_row as usize];
+    let merged_col = merged_line[..merged_line.find("Merged").unwrap()].chars().count() as u16;
+    assert_eq!(f.terminal.backend().buffer()[(merged_col, merged_row)].fg, Color::Indexed(5));
+}
