@@ -1516,6 +1516,34 @@ class PullRequestWorkerTests(Fixture):
         decoded = [json.loads(line) for line in received.decode("utf-8").splitlines() if line]
         self.assertEqual(decoded, payloads)
 
+    def test_target_request_resolves_project_terminal_block_from_workspace_layout(self):
+        self.watcher.scan()
+        source = self.source[1]
+        private_write(self.root / "workspace.json", {
+            "v": 2,
+            "controller": "lua",
+            "ompPid": source["pid"],
+            "session": source["session"],
+            "anchor": source["anchor"],
+            "sessionId": source["sessionId"],
+            "panel": "block:panel-1",
+            "terminal": "block:term-1",
+        })
+        start = len(self.events)
+        self.watcher.target_request({
+            "type": "request",
+            "view": "panel",
+            "session": source["session"],
+            "anchor": "block:term-1",
+            "request": {"type": "toggle"},
+        }, None)
+        self.assertTrue(any(
+            event.get("type") == "request"
+            and event.get("root") == str(self.root)
+            and event.get("request") == {"type": "toggle"}
+            for event in self.events[start:]
+        ))
+
 
 if __name__ == "__main__":
     unittest.main()

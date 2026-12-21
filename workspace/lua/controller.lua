@@ -978,8 +978,16 @@ function Controller:adopt(state, saved)
     if saved.preview and window_of(view, saved.preview) == owner then
       self:close_block(state, saved.preview)
     end
-    -- A saved identity is not enough to recreate a manually closed panel.
-    state.hidden = true
+    local stale_panels = saved.hidden ~= true and self:collect_stale_observers(state, view, owner) or {}
+    if #stale_panels > 0 then
+      -- A degraded idle Workspace shell beside the anchor means the panel was
+      -- lost to a crash/restart rather than manually closed; recreate it in place.
+      state.hidden = false
+      state.request_seq = -1
+    else
+      -- A saved identity is not enough to recreate a manually closed panel.
+      state.hidden = true
+    end
   end
   return true
 end

@@ -1457,7 +1457,7 @@ class Watcher:
                             and layout.get("ompPid") == entry["source"]["pid"]
                             and layout.get("session") == session and layout.get("anchor") == entry["source"]["anchor"]
                             and layout.get("sessionId") == entry["source"]["sessionId"]):
-                        blocks.extend(layout.get(name) for name in ("panel", "detail", "preview"))
+                        blocks.extend(layout.get(name) for name in ("panel", "detail", "preview", "terminal"))
                 except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
                     pass
                 if anchor in blocks:

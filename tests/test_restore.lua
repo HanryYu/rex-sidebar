@@ -510,4 +510,27 @@ do
     "adopt replaces a saved panel that degraded into an idle shell")
 end
 
+-- 11. adopt() replaces an unrecorded degraded Workspace shell when saved.panel is missing after crash/restart.
+do
+  local view = { active_window_id = "work", windows = {
+    { window_id = "work", label = "Work", focused_block_id = "main", layers = {
+      { layer_id = "tiled",
+        blocks = { { block_id = "main", label = "shell" }, { block_id = "orphan-ws", label = "Workspace" } },
+        layout = { split = { direction = "horizontal", ratio = 0.8, before = block("main"), after = block("orphan-ws") } } }
+    } }
+  } }
+  local env = make_env(view, {
+    main = { foreground = { pid = 101 } },
+    ["orphan-ws"] = idle_zsh(),
+  })
+  local saved = {
+    v = 2, controller = "lua", renderer = "ratatui", ompPid = 101, session = "session",
+    anchor = "main", sessionId = "chat-1", panel = "gone-panel", requestSeq = 0, hidden = false,
+  }
+  env.c:event { type = "source", root = "/private/root-adopt-stale", source = make_source({ pid = 101 }), layout = saved }
+  local s = env.c.roots["/private/root-adopt-stale"]
+  check(s.panel and s.panel ~= "orphan-ws" and not s.hidden and not env.locate("orphan-ws"),
+    "adopt reclaims an unrecorded degraded Workspace shell instead of stranding hidden=true")
+end
+
 print("Rex restore recovery checks passed: " .. tostring(checks.count))
