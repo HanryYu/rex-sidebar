@@ -458,11 +458,11 @@ fn pr_sidebar_rows_settings_toggle_and_narrow_layout() {
     assert!(f.screen().contains("Conflicts · Changes requested · 2 unresolved"));
     f.terminal.backend_mut().resize(40, 28);
 
-    // Merged PR with passing checks and approved review.
+    // Draft PR with passing checks and approved review.
     f.snapshot["project"]["pr"] = json!({
         "number": 99,
         "title": "",
-        "state": "merged",
+        "state": "draft",
         "baseRefName": "main",
         "mergeable": "MERGEABLE",
         "reviewDecision": "APPROVED",
@@ -470,7 +470,7 @@ fn pr_sidebar_rows_settings_toggle_and_narrow_layout() {
         "comments": {"total": 1, "unresolved": 0}
     });
     f.refresh();
-    let pr_row = f.row("PR #99 · Merged");
+    let pr_row = f.row("PR #99 · Draft");
     assert!(f.lines()[pr_row as usize].trim_end().ends_with("✓ 2/2"));
     assert!(f.screen().contains("Approved · 1 comment"));
 
@@ -480,8 +480,15 @@ fn pr_sidebar_rows_settings_toggle_and_narrow_layout() {
     let pr_row = f.row("PR #99");
     assert!(f.lines()[pr_row as usize].contains("PR #99"));
 
-    // Disabling "pr" entry hides PR section completely.
+    // Merged PR is hidden from the sidebar automatically so newer PRs have room.
     f.terminal.backend_mut().resize(40, 28);
+    f.snapshot["project"]["pr"]["state"] = json!("merged");
+    f.refresh();
+    assert!(!f.screen().contains("PR #99"));
+    assert!(!f.screen().contains("Pull request"));
+
+    // Disabling "pr" entry hides PR section completely.
+    f.snapshot["project"]["pr"]["state"] = json!("open");
     f.snapshot["project"]["entries"] = json!(["editor", "changes", "commit"]);
     f.refresh();
     assert!(!f.screen().contains("PR #99"));
@@ -709,11 +716,21 @@ fn pr_card_uses_semantic_colors_readable_title_full_card_click_and_colored_chang
     assert_eq!(buf[(add_col, changes_row)].fg, Color::Indexed(2));
     assert_eq!(buf[(del_col, changes_row)].fg, Color::Indexed(1));
 
-    // Merged PR renders purple (Indexed(5)) state badge.
-    f.snapshot["project"]["pr"]["state"] = json!("merged");
+    // Draft PR renders amber (Indexed(3)) state badge.
+    f.snapshot["project"]["pr"]["state"] = json!("draft");
     f.refresh();
-    let merged_row = f.row("PR #42 · Merged");
-    let merged_line = &f.lines()[merged_row as usize];
-    let merged_col = merged_line[..merged_line.find("Merged").unwrap()].chars().count() as u16;
-    assert_eq!(f.terminal.backend().buffer()[(merged_col, merged_row)].fg, Color::Indexed(5));
+    let draft_row = f.row("PR #42 · Draft");
+    let draft_line = &f.lines()[draft_row as usize];
+    let draft_col = draft_line[..draft_line.find("Draft").unwrap()].chars().count() as u16;
+    assert_eq!(f.terminal.backend().buffer()[(draft_col, draft_row)].fg, Color::Indexed(3));
+
+    // Merged PR is filtered out of multi-PR lists while newer open PR stays visible.
+    f.snapshot["project"]["prs"] = json!([
+        {"key": "org/repo#42", "repo": "repo", "number": 42, "title": "Old merged PR", "state": "merged"},
+        {"key": "org/repo#43", "repo": "repo", "number": 43, "title": "New open PR", "state": "open"}
+    ]);
+    f.refresh();
+    assert!(!f.screen().contains("#42"));
+    assert!(f.screen().contains("#43 · Open"));
+    assert!(f.screen().contains("New open PR"));
 }

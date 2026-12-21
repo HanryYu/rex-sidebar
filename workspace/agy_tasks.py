@@ -49,8 +49,8 @@ SUBAGENT_TRANSCRIPT_BYTES = 512 * 1024
 MAX_STORED_TASKS = 48
 FINISHED_RETENTION_SECONDS = 300
 MAX_TIMELINE_EVENTS = 160
-MAX_TRACKED_PRS = 16
-MAX_TRACKED_REPOS = 16
+MAX_TRACKED_PRS = 64
+MAX_TRACKED_REPOS = 32
 
 PR_URL_RE = re.compile(r"https://([A-Za-z0-9.-]+)/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/pull/(\d+)\b")
 GH_PR_CMD_RE = re.compile(r"\bgh\s+pr\b")
@@ -301,7 +301,7 @@ def extract_command_repo_roots(command, base_cwd=""):
     return roots
 
 
-def _merge_recent_list(existing, new_items, limit):
+def _merge_recent_list(existing, new_items, limit, *, reorder_existing=True):
     prev = [item for item in (existing if isinstance(existing, list) else []) if isinstance(item, str) and item]
     additions = []
     seen_add = set()
@@ -313,7 +313,10 @@ def _merge_recent_list(existing, new_items, limit):
         return prev, False, False
     prev_set = set(prev)
     has_new = any(item not in prev_set for item in additions)
-    merged = [item for item in prev if item not in seen_add] + additions
+    if reorder_existing:
+        merged = [item for item in prev if item not in seen_add] + additions
+    else:
+        merged = prev + [item for item in additions if item not in prev_set]
     if len(merged) > limit:
         merged = merged[-limit:]
     return merged, merged != prev, has_new
@@ -408,14 +411,18 @@ def record_pr_activity(state, *, event, tool_name, tool_args, cwd="", output_tex
     if allow_output_urls and isinstance(output_text, str) and output_text:
         prs.extend(extract_pr_urls(output_text))
     if prs:
-        merged_prs, prs_changed, _ = _merge_recent_list(state.get("trackedPrs"), prs, MAX_TRACKED_PRS)
+        merged_prs, prs_changed, _ = _merge_recent_list(
+            state.get("trackedPrs"), prs, MAX_TRACKED_PRS, reorder_existing=wake
+        )
         if prs_changed:
             state["trackedPrs"] = merged_prs
             changed = True
 
     roots = extract_command_repo_roots(cmd, effective_cwd)
     if roots:
-        merged_repos, repos_changed, _ = _merge_recent_list(state.get("trackedRepos"), roots, MAX_TRACKED_REPOS)
+        merged_repos, repos_changed, _ = _merge_recent_list(
+            state.get("trackedRepos"), roots, MAX_TRACKED_REPOS, reorder_existing=wake
+        )
         if repos_changed:
             state["trackedRepos"] = merged_repos
             changed = True

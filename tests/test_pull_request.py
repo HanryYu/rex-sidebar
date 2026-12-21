@@ -492,6 +492,14 @@ class PullRequestObserverTests(unittest.TestCase):
             state="MERGED",
             updatedAt="2026-12-18T01:00:00Z",
         )
+        pr_tracked_open_local = _sample_pr_json(
+            number=78,
+            title="Open Local Repo PR",
+            url="https://github.com/org/b2b_agent/pull/78",
+            headRefName="feat/new",
+            state="OPEN",
+            updatedAt="2026-12-18T02:30:00Z",
+        )
         pr_tracked_open = _sample_pr_json(
             number=88,
             title="Open GHE PR",
@@ -528,6 +536,8 @@ class PullRequestObserverTests(unittest.TestCase):
             if args[:3] == ["gh", "pr", "view"]:
                 if "https://github.com/org/b2b_agent/pull/77" in args:
                     return _completed(stdout=json.dumps(pr_tracked_merged))
+                if "https://github.com/org/b2b_agent/pull/78" in args:
+                    return _completed(stdout=json.dumps(pr_tracked_open_local))
                 if "https://git.corp.example.com/team/service/pull/88" in args:
                     return _completed(stdout=json.dumps(pr_tracked_open))
                 if "https://github.com/org/main-repo/pull/10" in args:
@@ -551,29 +561,30 @@ class PullRequestObserverTests(unittest.TestCase):
             "pr_urls": [
                 "https://github.com/org/main-repo/pull/10",
                 "https://github.com/org/b2b_agent/pull/77",
+                "https://github.com/org/b2b_agent/pull/78",
                 "https://git.corp.example.com/team/service/pull/88",
             ],
             "workspace_cwd": "/ws",
         }
         with mock.patch.object(pull_request.shutil, "which", return_value="/usr/bin/gh"), \
              mock.patch.object(pull_request.subprocess, "run", side_effect=fake_run):
-            details = self.observer.fetch_all(targets, self.env, active_key="org/b2b_agent#77", include_details=True)
+            details = self.observer.fetch_all(targets, self.env, active_key="org/b2b_agent#78", include_details=True)
 
-        # Order: primary -> open tracked -> merged tracked -> child feature
+        # Merged PR #77 is omitted; order: primary -> open tracked -> child feature
         self.assertEqual([d["key"] for d in details], [
             "org/main-repo#10",
+            "org/b2b_agent#78",
             "git.corp.example.com/team/service#88",
-            "org/b2b_agent#77",
             "org/child-feat#5",
         ])
         self.assertEqual([s["key"] for s in self.observer.cached_summaries()], [
             "org/main-repo#10",
+            "org/b2b_agent#78",
             "git.corp.example.com/team/service#88",
-            "org/b2b_agent#77",
             "org/child-feat#5",
         ])
-        # b2b_agent#77 matched checkoutRoot via git remote -v even though branch switched!
-        b2b = self.observer.cached_detail_by_key("org/b2b_agent#77")
+        # b2b_agent#78 matched checkoutRoot via git remote -v even though branch switched!
+        b2b = self.observer.cached_detail_by_key("org/b2b_agent#78")
         self.assertEqual(b2b["repo"], "b2b_agent")
         self.assertEqual(b2b["repoFullName"], "org/b2b_agent")
         self.assertTrue(b2b["checkoutRoot"].endswith("/b2b_agent"))
@@ -583,8 +594,8 @@ class PullRequestObserverTests(unittest.TestCase):
             self.observer.resolve_url("", {"prKey": "git.corp.example.com/team/service#88"}),
             "https://git.corp.example.com/team/service/pull/88",
         )
-        prompt = self.observer.build_prompt("org/b2b_agent#77", {"intent": "fix-checks"}, workspace_cwd="/ws")
-        self.assertIn("org/b2b_agent PR #77", prompt)
+        prompt = self.observer.build_prompt("org/b2b_agent#78", {"intent": "fix-checks"}, workspace_cwd="/ws")
+        self.assertIn("org/b2b_agent PR #78", prompt)
         self.assertIn("(local checkout:", prompt)
 
     def test_git_push_and_gh_pr_one_shot_probe_watermark(self):
@@ -754,29 +765,28 @@ class PullRequestObserverTests(unittest.TestCase):
         }
         with mock.patch.object(pull_request.shutil, "which", return_value="/usr/bin/gh"), \
              mock.patch.object(pull_request.subprocess, "run", side_effect=fake_run):
-            # Initial fetch polls both #42 and #88
+            # Initial fetch checks both #42 and #88, immediately drops merged #42, keeps open #88
             details = self.observer.fetch_all(targets, self.env)
-            self.assertEqual([d["key"] for d in details], ["org/beta#88", "org/alpha#42"])
+            self.assertEqual([d["key"] for d in details], ["org/beta#88"])
+            self.assertEqual([s["key"] for s in self.observer.cached_summaries()], ["org/beta#88"])
             self.assertEqual(len(polled_urls), 2)
             self.assertEqual(self.observer.poll_interval(), 45.0)
 
-            # Background poll skips merged #42, still polls open #88
+            # Background poll skips merged #42 (remembered in _merged_pr_urls), still polls open #88
             polled_urls.clear()
             details = self.observer.fetch_all(targets, self.env, force=False)
             self.assertEqual(polled_urls, ["https://github.com/org/beta/pull/88"])
-            self.assertEqual([d["key"] for d in details], ["org/beta#88", "org/alpha#42"])
+            self.assertEqual([d["key"] for d in details], ["org/beta#88"])
 
-            # Force poll refreshes both #42 and #88
+            # Force poll also never re-fetches already-merged #42
             polled_urls.clear()
             self.observer.fetch_all(targets, self.env, force=True)
-            self.assertEqual(sorted(polled_urls), [
-                "https://github.com/org/alpha/pull/42",
-                "https://github.com/org/beta/pull/88",
-            ])
+            self.assertEqual(polled_urls, ["https://github.com/org/beta/pull/88"])
 
-            # Once #88 also merges, poll_interval returns None even with detail_open=True
+            # Once #88 also merges, it is removed from summaries and poll_interval returns None
             pr88["state"] = "MERGED"
-            self.observer.fetch_all(targets, self.env, force=False)
+            self.assertEqual(self.observer.fetch_all(targets, self.env, force=False), [])
+            self.assertEqual(self.observer.cached_summaries(), [])
             self.assertIsNone(self.observer.poll_interval(detail_open=False))
             self.assertIsNone(self.observer.poll_interval(detail_open=True))
 

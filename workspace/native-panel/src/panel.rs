@@ -53,15 +53,17 @@ fn project_subagent<'a>(snapshot: &'a Value, id: &str) -> Option<&'a Value> {
         .chain(records(property(project, "agentTasks")).filter(|t| t["kind"] == "subagent"))
         .find(|s| s.get("id").and_then(Value::as_str) == Some(id))
 }
+fn is_visible_sidebar_pr(pr: &Value) -> bool {
+    pr.is_object()
+        && pr["number"].as_u64().unwrap_or(0) > 0
+        && !pr["state"].as_str().unwrap_or("").eq_ignore_ascii_case("merged")
+}
 fn project_prs(project: &Value) -> Vec<&Value> {
-    let prs: Vec<&Value> = records(property(project, "prs"))
-        .filter(|pr| pr["number"].as_u64().unwrap_or(0) > 0)
-        .collect();
-    if !prs.is_empty() {
-        return prs;
+    if let Some(arr) = project.get("prs").and_then(Value::as_array) {
+        return arr.iter().filter(|pr| is_visible_sidebar_pr(pr)).collect();
     }
     let pr = property(project, "pr");
-    if pr.is_object() && pr["number"].as_u64().unwrap_or(0) > 0 {
+    if is_visible_sidebar_pr(pr) {
         vec![pr]
     } else {
         Vec::new()

@@ -1633,8 +1633,8 @@ class ProjectState:
         if not isinstance(data, dict):
             return "", [], [], {}, 0.0
         session_token = str(data.get("conversationId") or data.get("sessionId") or "")
-        repos = [r for r in (data.get("trackedRepos") or []) if isinstance(r, str) and os.path.isabs(r)][:16]
-        prs = [u for u in (data.get("trackedPrs") or []) if isinstance(u, str) and u.startswith("https://")][:16]
+        repos = [r for r in (data.get("trackedRepos") or []) if isinstance(r, str) and os.path.isabs(r)][-32:]
+        prs = [u for u in (data.get("trackedPrs") or []) if isinstance(u, str) and u.startswith("https://")][-64:]
         raw_modes = data.get("prRepoModes")
         repo_modes = {}
         if isinstance(raw_modes, dict):

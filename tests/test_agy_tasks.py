@@ -705,6 +705,17 @@ class AgyTasksHookTests(unittest.TestCase):
         self.assertTrue(agy_tasks.reconcile_transcript(tx_state, records=tx_noisy, now=340.0))
         self.assertEqual(tx_state["trackedPrs"], ["https://github.com/beejmaxx/awesome-rex/pull/100"])
 
+        # Backfill (wake=False) does not rotate older PRs ahead of newer ones and retains >16 PRs
+        many_prs = [f"https://github.com/org/repo/pull/{i}" for i in range(1, 22)]
+        long_state = {"v": 1, "trackedPrs": list(many_prs)}
+        agy_tasks.record_pr_activity(
+            long_state, event="PostToolUse", tool_name="run_command",
+            tool_args={"CommandLine": "gh pr view https://github.com/org/repo/pull/1"},
+            cwd=str(self.root), now=350.0, wake=False,
+        )
+        self.assertEqual(long_state["trackedPrs"][-1], "https://github.com/org/repo/pull/21")
+        self.assertEqual(len(long_state["trackedPrs"]), 21)
+
 
 if __name__ == "__main__":
     unittest.main()

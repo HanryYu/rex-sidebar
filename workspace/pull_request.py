@@ -516,6 +516,7 @@ class PullRequestObserver:
         self._remote_repos = {}    # root -> (set[(host, owner, repo)], checked_at: float)
         self._bound_prs = {}       # url -> {"url": url, "checkoutRoot": str}
         self._ignored_pr_urls = set()  # PR URLs rejected (e.g. foreign author) in current session
+        self._merged_pr_urls = set()   # PR URLs already observed as merged in current session
         self._probed_repos = {}    # repo_root -> float wake_at
         self._hosts_yml_cache = {} # path_str -> (mtime_ns, size, dict[host_lower, login])
         self._viewer_api_cache = {}  # host_lower -> (login, checked_at)
@@ -528,6 +529,7 @@ class PullRequestObserver:
         with self._lock:
             self._bound_prs = {}
             self._ignored_pr_urls = set()
+            self._merged_pr_urls = set()
             self._probed_repos = {}
             self._by_key = {}
             self._ordered_keys = []
@@ -1039,7 +1041,9 @@ class PullRequestObserver:
                 hostname, owner, repo, number = _parse_pr_url(pr_url)
                 if not (owner and repo and number):
                     continue
-                if pr_url not in self._bound_prs and pr_url not in self._ignored_pr_urls:
+                if (pr_url not in self._bound_prs
+                        and pr_url not in self._ignored_pr_urls
+                        and pr_url not in self._merged_pr_urls):
                     self._bound_prs[pr_url] = {"url": pr_url, "checkoutRoot": ""}
                     newly_bound_urls.add(pr_url)
 
@@ -1085,6 +1089,18 @@ class PullRequestObserver:
             if not self._is_own_pr(raw, pr_host, env):
                 return
             norm_state = _normalize_state(raw.get("state"), raw.get("isDraft"))
+            if norm_state == "merged":
+                raw_url = _text(raw.get("url") or "")
+                if raw_url:
+                    rh, ro, rr, rnum = _parse_pr_url(raw_url)
+                    rkey = _pr_key(rh, ro, rr, rnum) if (ro and rr and rnum) else ""
+                    with self._lock:
+                        self._bound_prs.pop(raw_url, None)
+                        self._merged_pr_urls.add(raw_url)
+                        if rkey:
+                            self._threads_cache.pop(rkey, None)
+                fresh_count += 1
+                return
             if mode == "git_push" and norm_state not in ("open", "draft"):
                 return
             try:
@@ -1160,8 +1176,14 @@ class PullRequestObserver:
 
             key = _pr_key(hostname, owner, repo, number)
             cached = existing_by_key.get(key)
+            if cached is not None and cached["summary"].get("state") == "merged":
+                with self._lock:
+                    self._bound_prs.pop(bound_url, None)
+                    self._merged_pr_urls.add(bound_url)
+                    self._threads_cache.pop(key, None)
+                continue
             if (cached is not None
-                    and cached["summary"].get("state") in ("merged", "closed")
+                    and cached["summary"].get("state") == "closed"
                     and not force
                     and bound_url not in newly_bound_urls):
                 seen_pr_ids.add(pr_id)
@@ -1193,6 +1215,18 @@ class PullRequestObserver:
                 with self._lock:
                     self._bound_prs.pop(bound_url, None)
                     self._ignored_pr_urls.add(bound_url)
+                continue
+            norm_state = _normalize_state(raw.get("state"), raw.get("isDraft"))
+            if norm_state == "merged":
+                raw_url = _text(raw.get("url") or "")
+                with self._lock:
+                    self._bound_prs.pop(bound_url, None)
+                    self._merged_pr_urls.add(bound_url)
+                    if raw_url:
+                        self._bound_prs.pop(raw_url, None)
+                        self._merged_pr_urls.add(raw_url)
+                    self._threads_cache.pop(key, None)
+                fresh_count += 1
                 continue
 
             matched_root = bound_root
@@ -1316,11 +1350,17 @@ class PullRequestObserver:
     def cached_summaries(self):
         with self._lock:
             if self._ordered_keys:
-                return [dict(self._by_key[k]["summary"]) for k in self._ordered_keys if k in self._by_key]
+                return [
+                    dict(self._by_key[k]["summary"])
+                    for k in self._ordered_keys
+                    if k in self._by_key and self._by_key[k]["summary"].get("state") != "merged"
+                ]
             return [
                 dict(entry["summary"])
                 for entry in self._cache.values()
-                if isinstance(entry, dict) and isinstance(entry.get("summary"), dict)
+                if isinstance(entry, dict)
+                and isinstance(entry.get("summary"), dict)
+                and entry["summary"].get("state") != "merged"
             ]
 
     def cached_detail_by_key(self, key=None):
