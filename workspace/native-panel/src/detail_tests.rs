@@ -402,3 +402,37 @@ fn subagent_progress_view_pins_checklist_and_toggles_prompt_with_p() {
     tiny.receive(fixture.view.task.clone());
     assert!(tiny.screen().contains("Task") || tiny.screen().contains("OAuth"));
 }
+
+#[test]
+fn subagent_conversation_renders_parent_followups_subagent_replies_and_reports() {
+    let mut fixture = Fixture::new(80, 26);
+    fixture.receive(json!({"task": {
+        "id": "agy-sub-conv",
+        "label": "Conversation Auditor",
+        "kind": "subagent",
+        "state": "done",
+        "elapsed": "01:12",
+        "command": "Audit hooks and return full findings.",
+        "events": [
+            {"time": "10:00:01", "kind": "thinking", "text": "💭 Line 1 thinking.\nLine 2 thinking."},
+            {"time": "10:00:02", "kind": "tool", "text": "→ read_file  workspace/agy_tasks.py  ✓"},
+            {"time": "10:00:05", "kind": "reply", "text": "▸ First assistant update.\nSecond line of reply."},
+            {"time": "10:00:10", "kind": "message", "text": "← Parent: Follow-up question\nPlease verify Codex too."},
+            {"time": "10:00:20", "kind": "report", "target": "Parent", "text": "▸ All checks passed.\nReady to merge."}
+        ],
+        "text": "fallback"
+    }}));
+
+    let all_text = fixture.view.lines.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(all_text.contains("Prompt"));
+    assert!(all_text.contains("Conversation"));
+    assert!(all_text.contains("10:00:01  💭 Thinking"));
+    assert!(all_text.contains("  Line 2 thinking."));
+    assert!(all_text.contains("10:00:02  → read_file  workspace/agy_tasks.py  ✓"));
+    assert!(all_text.contains("10:00:05  ▸ Subagent"));
+    assert!(all_text.contains("  Second line of reply."));
+    assert!(all_text.contains("10:00:10  ← Parent"));
+    assert!(all_text.contains("  Please verify Codex too."));
+    assert!(all_text.contains("10:00:20  ▸ Subagent → Parent"));
+    assert!(all_text.contains("  Ready to merge."));
+}

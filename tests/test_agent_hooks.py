@@ -424,6 +424,118 @@ class MultiAgentHooksTests(unittest.TestCase):
         self.assertNotIn("prRepoModes", state)
         self.assertNotIn("prWakeAt", state)
 
+    def test_claude_and_codex_full_multiturn_conversation_and_wait_agent_resolution(self):
+        # Claude Code: list-formatted user content blocks (initial + follow-up) and SubagentHandback report.
+        claude_raw = "\n".join([
+            json.dumps({
+                "type": "user", "timestamp": "2026-12-10T12:00:00Z",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>ignore me</system-reminder>"},
+                    {"type": "text", "text": "Line 1: Inspect auth middleware.\nLine 2: Check refresh flow."},
+                ]},
+            }),
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-10T12:00:04Z",
+                "message": {"id": "m1", "role": "assistant", "content": [
+                    {"type": "thinking", "thinking": "Step 1: check token TTL.\nStep 2: inspect revocation."},
+                    {"type": "text", "text": "Initial findings:\n- Refresh token rotates cleanly."},
+                ]},
+            }),
+            json.dumps({
+                "type": "user", "timestamp": "2026-12-10T12:00:10Z",
+                "message": {"role": "user", "content": [
+                    {"type": "text", "text": "Follow-up:\nPlease also check PKCE verifier length."},
+                ]},
+            }),
+            json.dumps({
+                "type": "assistant", "timestamp": "2026-12-10T12:00:15Z",
+                "message": {"id": "m2", "role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_hb", "name": "SubagentHandback", "input": {
+                        "message": "Final audit:\n- Refresh OK\n- PKCE verifier validated (43-128 chars).",
+                    }},
+                ]},
+            }),
+        ])
+        claude_parsed = agent_hooks.parse_transcript(claude_raw, provider="claude", detail=True)
+        self.assertIn("Line 2: Check refresh flow.", claude_parsed["prompt"])
+        self.assertNotIn("ignore me", claude_parsed["prompt"])
+        msg_ev = next(e for e in claude_parsed["events"] if e["kind"] == "message")
+        self.assertIn("Please also check PKCE verifier length.", msg_ev["text"])
+        thinking_ev = next(e for e in claude_parsed["events"] if e["kind"] == "thinking")
+        self.assertIn("Step 2: inspect revocation.", thinking_ev["text"])
+        report_ev = next(e for e in claude_parsed["events"] if e["kind"] == "report")
+        self.assertEqual(report_ev.get("target"), "Parent")
+        self.assertIn("PKCE verifier validated", report_ev["text"])
+
+        # Codex: late rollout creation resolved via wait_agent / ProjectState fallback + multi-turn user follow-ups.
+        sessions_dir = self.root / "codex-late"
+        parent_rollout = sessions_dir / "rollout-2026-12-10-root-thread-99.jsonl"
+        sub_thread = "019d2026-7000-7000-8000-000000000099"
+        sub_rollout = sessions_dir / f"rollout-2026-12-10-{sub_thread}.jsonl"
+        self._write_jsonl(parent_rollout, [{"type": "session_meta", "payload": {"id": "root-thread-99"}}])
+
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "SessionStart", {
+                "session_id": "root-thread-99", "transcript_path": str(parent_rollout), "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "PreToolUse", {
+                "session_id": "root-thread-99", "tool_name": "spawn_agent", "tool_use_id": "sp-99",
+                "tool_input": {"role": "Codex Researcher", "prompt": "Check rollout"},
+            })
+            # spawn_agent returns before sub_rollout exists on disk.
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "PostToolUse", {
+                "session_id": "root-thread-99", "tool_name": "spawn_agent", "tool_use_id": "sp-99",
+                "tool_response": json.dumps({"agent_id": sub_thread}),
+            })
+
+            # Later the child rollout is written with multi-turn dialogue and wait_agent finishes.
+            self._write_jsonl(sub_rollout, [
+                {"timestamp": "2026-12-10T13:00:00Z", "type": "session_meta", "payload": {"id": sub_thread}},
+                {"timestamp": "2026-12-10T13:00:01Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "<environment_context>cwd=/repo</environment_context>"}],
+                }},
+                {"timestamp": "2026-12-10T13:00:02Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "Initial task:\nInspect Codex hooks."}],
+                }},
+                {"timestamp": "2026-12-10T13:00:05Z", "type": "response_item", "payload": {
+                    "type": "message", "id": "cm1", "role": "assistant",
+                    "content": [{"type": "output_text", "text": "Checked hooks.py.\nFound missing follow-up branch."}],
+                }},
+                {"timestamp": "2026-12-10T13:00:10Z", "type": "response_item", "payload": {
+                    "type": "message", "role": "user",
+                    "content": [{"type": "input_text", "text": "Follow-up question:\nDoes wait_agent mark done?"}],
+                }},
+                {"timestamp": "2026-12-10T13:00:15Z", "type": "event_msg", "payload": {
+                    "type": "agent_message", "message": "Yes, wait_agent now resolves rollout and marks done.",
+                }},
+            ])
+
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "PostToolUse", {
+                "session_id": "root-thread-99", "tool_name": "wait_agent", "tool_use_id": "wt-99",
+                "tool_input": {"ids": [sub_thread]},
+                "tool_response": {"status": {sub_thread: {"completed": "Yes, wait_agent now resolves rollout and marks done."}}},
+            })
+
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-codex-late"),
+                provider="codex", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            _, subs, _ = proj._agent_observations()
+            self.assertEqual(len(subs), 1)
+            self.assertEqual(subs[0]["state"], "done")
+            self.assertEqual(subs[0]["logFile"], str(sub_rollout))
+
+            snap = proj.agent_task_snapshot(proj.open_agent_task(subs[0]["id"]))
+            self.assertEqual(snap["command"], "Initial task:\nInspect Codex hooks.")
+            codex_followup = next(e for e in snap["events"] if e["kind"] == "message")
+            self.assertIn("Does wait_agent mark done?", codex_followup["text"])
+            replies = [e["text"] for e in snap["events"] if e["kind"] == "reply"]
+            self.assertTrue(any("Found missing follow-up branch." in r for r in replies))
+            self.assertTrue(any("wait_agent now resolves rollout" in r for r in replies))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,6 +24,7 @@ SUBAGENT_LAUNCH_TOOLS = frozenset((
     "agent", "task", "spawn_agent", "subagent", "invoke_subagent", "delegate",
 ))
 SUBAGENT_WAKE_TOOLS = frozenset(("followup_task", "send_input", "send_message", "sendmessage"))
+SUBAGENT_WAIT_TOOLS = frozenset(("wait_agent", "wait"))
 SUBAGENT_STOP_TOOLS = frozenset(("close_agent", "taskstop", "stop_agent", "manage_subagents"))
 COMMAND_TOOLS = frozenset(("bash", "shell", "shell_command", "exec_command", "run_command", "terminal", "command"))
 PLAN_TOOLS = frozenset(("todowrite", "todo_write", "update_plan", "update_steps", "taskcreate", "taskupdate"))
@@ -174,8 +175,8 @@ def _summarize_generic_tool(tool_name, tool_input):
 
 
 def _append_event(task, kind, text, ts=""):
-    if kind == "reply":
-        text = agy_tasks._clean_multiline(text, 800)
+    if kind in ("reply", "report", "message"):
+        text = agy_tasks._clean_multiline(text, 8000)
     else:
         text = re.sub(r"[\x00-\x1f\x7f]+", " ", str(text or "")).strip()
         if len(text) > 240:
@@ -198,14 +199,23 @@ def _derive_claude_subagent_transcript(parent_transcript, agent_id):
     return ""
 
 
-def _find_codex_rollout(thread_id, codex_home=None):
+def _find_codex_rollout(thread_id, codex_home=None, parent_transcript=""):
     if not thread_id or len(thread_id) < 8:
         return ""
+    if parent_transcript and os.path.isabs(parent_transcript):
+        parent_dir = Path(parent_transcript).parent
+        if parent_dir.is_dir():
+            try:
+                for entry in parent_dir.iterdir():
+                    if entry.name.endswith(f"{thread_id}.jsonl") and entry.is_file():
+                        return str(entry)
+            except OSError:
+                pass
     base = Path(codex_home or os.environ.get("CODEX_HOME") or (Path.home() / ".codex")) / "sessions"
     if not base.is_dir():
         return ""
     today = datetime.now()
-    for delta in (0, 1):
+    for delta in range(7):
         day = today - timedelta(days=delta)
         day_dir = base / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
         if not day_dir.is_dir():
@@ -234,7 +244,8 @@ def _resolve_subagent_log(provider, payload, state, subagent_id):
         tx = _first_str(payload, "transcript_path", "transcriptPath")
         if tx and os.path.isabs(tx) and tx != state.get("transcriptPath"):
             return tx
-        found = _find_codex_rollout(subagent_id)
+        parent_tx = tx or state.get("transcriptPath") or ""
+        found = _find_codex_rollout(subagent_id, parent_transcript=parent_tx)
         if found:
             return found
     elif provider in ("pi", "omp"):
@@ -383,7 +394,7 @@ def _ensure_subagent(state, provider, subagent_id, payload, now):
             "kind": "subagent",
             "label": label,
             "typeName": agy_tasks._clean(_first_str(payload, "agent_type", "agentType", "subagent_type"), 32),
-            "command": agy_tasks._clean_multiline(_first_str(payload, "prompt", "task", "brief"), 2400),
+            "command": agy_tasks._clean_multiline(_first_str(payload, "prompt", "task", "brief"), agy_tasks.DETAIL_PROMPT_LIMIT),
             "model": agy_tasks._clean(_first_str(payload, "model"), 64),
             "cwd": _first_str(payload, "cwd", "workdir") or state.get("cwd") or "",
             "logFile": "",
@@ -412,7 +423,7 @@ def _ensure_subagent(state, provider, subagent_id, payload, now):
     model = agy_tasks._clean(_first_str(payload, "model"), 64)
     if model:
         task["model"] = model
-    prompt = agy_tasks._clean_multiline(_first_str(payload, "prompt", "task", "brief"), 2400)
+    prompt = agy_tasks._clean_multiline(_first_str(payload, "prompt", "task", "brief"), agy_tasks.DETAIL_PROMPT_LIMIT)
     if prompt and not task.get("command"):
         task["command"] = prompt
     return key, task
@@ -522,7 +533,7 @@ def apply_event(state, provider, event, payload, now=None):
             task["finishedAt"] = now
             final_msg = _extract_response_text(payload)
             if final_msg:
-                _append_event(task, "reply", f"▸ {final_msg[:600]}", ts)
+                _append_event(task, "reply", f"▸ {final_msg}", ts)
                 task["currentActivity"] = agy_tasks._clean(final_msg, 120)
             state["updatedAt"] = now
             _prune_tasks(state, now)
@@ -632,7 +643,7 @@ def apply_event(state, provider, event, payload, now=None):
             task["turnCount"] = int(task.get("turnCount") or 0) + 1
             msg = _extract_response_text(payload)
             if msg:
-                _append_event(task, "reply", f"▸ {msg[:600]}", ts)
+                _append_event(task, "reply", f"▸ {msg}", ts)
                 task["currentActivity"] = agy_tasks._clean(msg, 120)
         state["updatedAt"] = now
         _prune_tasks(state, now)
@@ -664,7 +675,7 @@ def apply_event(state, provider, event, payload, now=None):
                 or "Subagent",
                 56,
             )
-            prompt = agy_tasks._clean_multiline(_first_str(tool_input, "prompt", "Prompt", "task", "message", "brief"), 2400)
+            prompt = agy_tasks._clean_multiline(_first_str(tool_input, "prompt", "Prompt", "task", "message", "brief"), agy_tasks.DETAIL_PROMPT_LIMIT)
             tasks[key] = {
                 "id": f"{provider}-" + agy_tasks._digest(key)[:16],
                 "toolCallId": tool_id,
@@ -701,7 +712,7 @@ def apply_event(state, provider, event, payload, now=None):
                 tasks[key]["lastActiveAt"] = now
                 msg = _first_str(tool_input, "message", "Message", "prompt", "input")
                 if msg:
-                    _append_event(tasks[key], "message", f"← Parent: {agy_tasks._clean(msg, 200)}", ts)
+                    _append_event(tasks[key], "message", f"← Parent: {agy_tasks._clean_multiline(msg, 8000)}", ts)
                 state["updatedAt"] = now
                 return True
 
@@ -774,6 +785,54 @@ def apply_event(state, provider, event, payload, now=None):
                 failed=cmd_failed,
             )
         if key is None:
+            if post_tool.lower() in SUBAGENT_WAIT_TOOLS:
+                wait_changed = False
+                resp_obj = payload.get("tool_response") or payload.get("toolResponse") or payload.get("result")
+                if isinstance(resp_obj, str):
+                    resp_obj = agy_tasks._decode_arg(resp_obj)
+                status_map = resp_obj.get("status") if isinstance(resp_obj, dict) and isinstance(resp_obj.get("status"), dict) else {}
+                target_ids = []
+                for field_name in ("ids", "targets", "agent_ids"):
+                    raw_ids = post_args.get(field_name)
+                    if isinstance(raw_ids, list):
+                        target_ids.extend(str(x) for x in raw_ids if isinstance(x, str) and x.strip())
+                for sid in status_map:
+                    if isinstance(sid, str) and sid not in target_ids:
+                        target_ids.append(sid)
+                for sid in target_ids:
+                    tkey = _find_task_key(tasks, subagent_id=sid, label=sid)
+                    if tkey is None:
+                        continue
+                    sub_task = tasks[tkey]
+                    if not sub_task.get("logFile"):
+                        log_path = _resolve_subagent_log(provider, payload, state, sub_task.get("subagentId") or sid)
+                        if log_path:
+                            sub_task["logFile"] = log_path
+                            wait_changed = True
+                    st_val = status_map.get(sid)
+                    if isinstance(st_val, dict):
+                        if "completed" in st_val:
+                            sub_task["state"] = "done"
+                            sub_task["finishedAt"] = now
+                            comp = st_val.get("completed")
+                            if isinstance(comp, str) and comp.strip():
+                                events_list = sub_task.get("events") or []
+                                expected = f"▸ {agy_tasks._clean_multiline(comp, 8000)}"
+                                if not events_list or events_list[-1].get("text") != expected:
+                                    _append_event(sub_task, "reply", f"▸ {comp}", ts)
+                                sub_task["currentActivity"] = agy_tasks._clean(comp, 120)
+                            wait_changed = True
+                        elif "errored" in st_val or "failed" in st_val:
+                            sub_task["state"] = "failed"
+                            sub_task["finishedAt"] = now
+                            err_msg = st_val.get("errored") or st_val.get("failed")
+                            if isinstance(err_msg, str) and err_msg.strip():
+                                _append_event(sub_task, "error", f"✗ {agy_tasks._clean(err_msg, 240)}", ts)
+                            wait_changed = True
+                if wait_changed or pr_changed:
+                    state["updatedAt"] = now
+                    _prune_tasks(state, now)
+                    return True
             if pr_changed:
                 state["updatedAt"] = now
                 return True
@@ -797,7 +856,7 @@ def apply_event(state, provider, event, payload, now=None):
                 task["state"] = "done"
                 task["finishedAt"] = now
                 if resp_text:
-                    _append_event(task, "reply", f"▸ {resp_text[:600]}", ts)
+                    _append_event(task, "reply", f"▸ {resp_text}", ts)
                     task["currentActivity"] = agy_tasks._clean(resp_text, 120)
             state["updatedAt"] = now
             _prune_tasks(state, now)
@@ -847,10 +906,15 @@ def apply_event(state, provider, event, payload, now=None):
     return True
 
 
-def _parse_claude_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
+def _parse_claude_transcript(raw_text, *, fallback_prompt="", fallback_model="", detail=False):
+    prompt_limit = agy_tasks.DETAIL_PROMPT_LIMIT if detail else 2400
+    message_limit = 12_000 if detail else 240
+    reply_limit = 16_000 if detail else 1000
+    thinking_limit = 4_000 if detail else 180
+
     steps = []
     model = agy_tasks._clean(fallback_model, 64)
-    prompt = agy_tasks._clean_multiline(fallback_prompt, 2400)
+    prompt = agy_tasks._clean_multiline(fallback_prompt, prompt_limit)
     seen_turns = set()
     tool_count = 0
     latest_context = 0
@@ -887,24 +951,36 @@ def _parse_claude_transcript(raw_text, *, fallback_prompt="", fallback_model="")
         if rtype == "user":
             if item.get("isMeta") is True:
                 continue
+            user_text = ""
             if isinstance(content, str) and content.strip():
-                cleaned = agy_tasks._clean_multiline(content, 2400)
+                user_text = content.strip()
+            elif isinstance(content, list):
+                text_parts = []
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type") or ""
+                    if btype == "tool_result":
+                        tid = str(block.get("tool_use_id") or "")
+                        is_err = block.get("is_error") is True
+                        ev = tool_events_by_id.get(tid)
+                        if ev and not ev["text"].endswith(("✓", "✗")):
+                            ev["text"] += "  ✗" if is_err else "  ✓"
+                            if is_err:
+                                ev["kind"] = "error"
+                    elif btype == "text":
+                        part = block.get("text")
+                        if isinstance(part, str) and part.strip() and not part.strip().startswith("<system-reminder>"):
+                            text_parts.append(part.strip())
+                user_text = "\n\n".join(text_parts).strip()
+            if user_text and not user_text.startswith("<system-reminder>"):
                 if not seen_prompt:
                     seen_prompt = True
-                    prompt = cleaned or prompt
+                    prompt = agy_tasks._clean_multiline(user_text, prompt_limit) or prompt
                 else:
-                    events.append({"time": ts, "kind": "message", "text": f"← {agy_tasks._clean(cleaned, 240)}"})
-            elif isinstance(content, list):
-                for block in content:
-                    if not isinstance(block, dict) or block.get("type") != "tool_result":
-                        continue
-                    tid = str(block.get("tool_use_id") or "")
-                    is_err = block.get("is_error") is True
-                    ev = tool_events_by_id.get(tid)
-                    if ev and not ev["text"].endswith(("✓", "✗")):
-                        ev["text"] += "  ✗" if is_err else "  ✓"
-                        if is_err:
-                            ev["kind"] = "error"
+                    msg_body = agy_tasks._clean_multiline(user_text, message_limit) if detail else agy_tasks._clean(user_text, 240)
+                    if msg_body:
+                        events.append({"time": ts, "kind": "message", "text": f"← {msg_body}"})
             continue
 
         if rtype == "assistant":
@@ -930,11 +1006,15 @@ def _parse_claude_transcript(raw_text, *, fallback_prompt="", fallback_model="")
                     continue
                 btype = block.get("type") or ""
                 if btype == "thinking":
-                    thought = agy_tasks._clean(block.get("thinking") or "", 180)
+                    thought = (
+                        agy_tasks._clean_multiline(block.get("thinking") or "", thinking_limit)
+                        if detail
+                        else agy_tasks._clean(block.get("thinking") or "", 180)
+                    )
                     if thought:
                         events.append({"time": ts, "kind": "thinking", "text": f"💭 {thought}"})
                 elif btype == "text":
-                    text = agy_tasks._clean_multiline(block.get("text") or "", 1000)
+                    text = agy_tasks._clean_multiline(block.get("text") or "", reply_limit)
                     if text:
                         events.append({"time": ts, "kind": "reply", "text": f"▸ {text}"})
                         last_message_activity = agy_tasks._clean(text, 120)
@@ -953,12 +1033,13 @@ def _parse_claude_transcript(raw_text, *, fallback_prompt="", fallback_model="")
                             active = next((s["title"] for s in steps if s["status"] == "in_progress"), "")
                             events.append({"time": ts, "kind": "step", "text": f"☑ Steps {done}/{len(steps)}" + (f" · {active}" if active else "")})
                         continue
-                    if tname.lower() == "subagenthandback":
-                        msg = agy_tasks._clean_multiline(str(tinput.get("message") or ""), 1000)
+                    if tname.lower() in ("subagenthandback", "sendmessage", "send_message"):
+                        msg = agy_tasks._clean_multiline(str(tinput.get("message") or tinput.get("Message") or ""), reply_limit)
                         if msg:
-                            events.append({"time": ts, "kind": "reply", "text": f"▸ {msg}"})
+                            target = agy_tasks._clean(str(tinput.get("to") or tinput.get("Recipient") or ""), 32) or "Parent"
+                            events.append({"time": ts, "kind": "report", "target": target, "text": f"▸ {msg}"})
                             last_message_activity = agy_tasks._clean(msg, 120)
-                        continue
+                            continue
                     summary = _summarize_generic_tool(tname, tinput)
                     line = f"→ {tname}" + (f"  {summary}" if summary else "")
                     ev = {"time": ts, "kind": "tool", "text": line}
@@ -971,13 +1052,28 @@ def _parse_claude_transcript(raw_text, *, fallback_prompt="", fallback_model="")
         model=model, prompt=prompt, steps=steps, turn_count=len(seen_turns), tool_count=tool_count,
         latest_context=latest_context, total_output=total_output, last_time=last_time,
         events=events, last_tool_activity=last_tool_activity, last_message_activity=last_message_activity,
+        detail=detail,
     )
 
 
-def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
+_CODEX_SKIP_USER_PREFIXES = (
+    "<turn_aborted>",
+    "<environment_context>",
+    "<permissions instructions>",
+    "<collaboration_mode>",
+    "<app-context>",
+)
+
+
+def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", detail=False):
+    prompt_limit = agy_tasks.DETAIL_PROMPT_LIMIT if detail else 2400
+    message_limit = 12_000 if detail else 240
+    reply_limit = 16_000 if detail else 1000
+    thinking_limit = 4_000 if detail else 180
+
     steps = []
     model = agy_tasks._clean(fallback_model, 64)
-    prompt = agy_tasks._clean_multiline(fallback_prompt, 2400)
+    prompt = agy_tasks._clean_multiline(fallback_prompt, prompt_limit)
     turn_count = 0
     tool_count = 0
     latest_context = 0
@@ -989,6 +1085,7 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
     last_message_activity = ""
     seen_prompt = False
     seen_msg_ids = set()
+    last_reply_body = ""
 
     for raw_line in raw_text.splitlines():
         raw_line = raw_line.strip()
@@ -1037,6 +1134,14 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
                         latest_context = int(total["input_tokens"])
                     if (total.get("output_tokens") or 0) > 0:
                         total_output = int(total["output_tokens"])
+            elif etype == "agent_message":
+                raw_msg = payload.get("message")
+                if isinstance(raw_msg, str) and raw_msg.strip():
+                    text = agy_tasks._clean_multiline(raw_msg, reply_limit)
+                    if text and text != last_reply_body:
+                        events.append({"time": ts, "kind": "reply", "text": f"▸ {text}"})
+                        last_message_activity = agy_tasks._clean(text, 120)
+                        last_reply_body = text
             elif etype == "item_completed":
                 it = payload.get("item") if isinstance(payload.get("item"), dict) else {}
                 if it.get("type") == "AgentMessage":
@@ -1049,10 +1154,11 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
                         c.get("text", "") for c in (it.get("content") or [])
                         if isinstance(c, dict) and isinstance(c.get("text"), str)
                     ]
-                    text = agy_tasks._clean_multiline("\n".join(parts), 1000)
-                    if text:
+                    text = agy_tasks._clean_multiline("\n".join(parts), reply_limit)
+                    if text and text != last_reply_body:
                         events.append({"time": ts, "kind": "reply", "text": f"▸ {text}"})
                         last_message_activity = agy_tasks._clean(text, 120)
+                        last_reply_body = text
             continue
 
         if rtype == "response_item":
@@ -1063,7 +1169,12 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
                     s.get("text", "") if isinstance(s, dict) else str(s)
                     for s in summary_items
                 ]
-                thought = agy_tasks._clean(" ".join(t for t in texts if t), 180)
+                joined_thought = "\n".join(t.strip() for t in texts if t and t.strip())
+                thought = (
+                    agy_tasks._clean_multiline(joined_thought, thinking_limit)
+                    if detail
+                    else agy_tasks._clean(joined_thought, 180)
+                )
                 if thought:
                     events.append({"time": ts, "kind": "thinking", "text": f"💭 {thought}"})
             elif ptype in ("function_call", "custom_tool_call"):
@@ -1114,33 +1225,51 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model=""):
                 if not joined:
                     continue
                 if role == "user":
-                    if joined.startswith("<turn_aborted>") or joined.startswith("<environment_context>"):
+                    if joined.startswith(_CODEX_SKIP_USER_PREFIXES):
                         continue
                     if not seen_prompt:
                         seen_prompt = True
-                        prompt = agy_tasks._clean_multiline(joined, 2400) or prompt
+                        prompt = agy_tasks._clean_multiline(joined, prompt_limit) or prompt
+                    else:
+                        msg_body = agy_tasks._clean_multiline(joined, message_limit) if detail else agy_tasks._clean(joined, 240)
+                        if msg_body:
+                            events.append({"time": ts, "kind": "message", "text": f"← {msg_body}"})
                 elif role == "assistant":
                     mid = str(payload.get("id") or "")
                     if mid and mid in seen_msg_ids:
                         continue
                     if mid:
                         seen_msg_ids.add(mid)
-                    text = agy_tasks._clean_multiline(joined, 1000)
-                    if text:
+                    text = agy_tasks._clean_multiline(joined, reply_limit)
+                    if text and text != last_reply_body:
                         events.append({"time": ts, "kind": "reply", "text": f"▸ {text}"})
                         last_message_activity = agy_tasks._clean(text, 120)
+                        last_reply_body = text
 
     return _finalize_parsed(
         model=model, prompt=prompt, steps=steps, turn_count=turn_count, tool_count=tool_count,
         latest_context=latest_context, total_output=total_output, last_time=last_time,
         events=events, last_tool_activity=last_tool_activity, last_message_activity=last_message_activity,
+        detail=detail,
     )
 
 
 def _finalize_parsed(*, model, prompt, steps, turn_count, tool_count, latest_context, total_output,
-                     last_time, events, last_tool_activity, last_message_activity, active_tasks=None):
-    if len(events) > agy_tasks.MAX_TIMELINE_EVENTS:
-        events = events[-agy_tasks.MAX_TIMELINE_EVENTS:]
+                     last_time, events, last_tool_activity, last_message_activity, active_tasks=None, detail=False):
+    max_events = agy_tasks.MAX_DETAIL_TIMELINE_EVENTS if detail else agy_tasks.MAX_TIMELINE_EVENTS
+    if len(events) > max_events:
+        events = events[-max_events:]
+    if detail and len(events) > 1:
+        budget = 0
+        kept = []
+        for ev in reversed(events):
+            size = len(ev.get("text") or "") + 32
+            if kept and budget + size > agy_tasks.DETAIL_EVENTS_CHAR_BUDGET:
+                break
+            kept.append(ev)
+            budget += size
+        kept.reverse()
+        events = kept
     steps_done = sum(1 for s in steps if s["status"] == "done")
     steps_total = len(steps)
     in_progress_step = next((s["title"] for s in steps if s["status"] == "in_progress"), "")
@@ -1168,6 +1297,9 @@ def _finalize_parsed(*, model, prompt, steps, turn_count, tool_count, latest_con
     for ev in events:
         prefix = f"{ev['time']}  " if ev.get("time") else ""
         plain_lines.append(prefix + ev["text"])
+    plain_text = "\n".join(plain_lines)
+    if detail and events and len(plain_text) > agy_tasks.DETAIL_FALLBACK_TEXT_LIMIT:
+        plain_text = plain_text[-agy_tasks.DETAIL_FALLBACK_TEXT_LIMIT:]
 
     return {
         "model": model,
@@ -1182,30 +1314,30 @@ def _finalize_parsed(*, model, prompt, steps, turn_count, tool_count, latest_con
         "currentActivity": agy_tasks._clean(current_activity, 140),
         "lastUpdated": last_time,
         "events": events,
-        "text": "\n".join(plain_lines),
+        "text": plain_text,
     }
 
 
-def parse_transcript(raw_text, *, provider="", fallback_prompt="", fallback_model="", hook_task=None):
+def parse_transcript(raw_text, *, provider="", fallback_prompt="", fallback_model="", hook_task=None, detail=False):
     """Parse Claude Code, Codex, AGY, or generic JSONL transcripts and merge with live hook events."""
     provider = normalize_provider(provider)
     parsed = None
     if raw_text and raw_text.strip():
         if provider == "claude":
-            parsed = _parse_claude_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model)
+            parsed = _parse_claude_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail)
         elif provider == "codex":
-            parsed = _parse_codex_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model)
+            parsed = _parse_codex_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail)
         elif provider == "agy":
-            parsed = agy_tasks.parse_subagent_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model)
+            parsed = agy_tasks.parse_subagent_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail)
         else:
             # Auto-detect Claude/Codex-like session files for Pi/OMP/OpenCode.
             sample = raw_text[:4096]
             if '"response_item"' in sample or '"session_meta"' in sample:
-                parsed = _parse_codex_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model)
+                parsed = _parse_codex_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail)
             elif '"message"' in sample and ('"tool_use"' in sample or '"assistant"' in sample):
-                parsed = _parse_claude_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model)
+                parsed = _parse_claude_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail)
             else:
-                parsed = agy_tasks.parse_subagent_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model)
+                parsed = agy_tasks.parse_subagent_transcript(raw_text, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail)
 
     hook_task = hook_task if isinstance(hook_task, dict) else {}
     hook_events = [dict(e) for e in (hook_task.get("events") or []) if isinstance(e, dict) and e.get("text")]
@@ -1221,9 +1353,10 @@ def parse_transcript(raw_text, *, provider="", fallback_prompt="", fallback_mode
         return parsed
 
     last_time = hook_events[-1].get("time", "") if hook_events else ""
+    prompt_limit = agy_tasks.DETAIL_PROMPT_LIMIT if detail else 2400
     return _finalize_parsed(
         model=agy_tasks._clean(str(hook_task.get("model") or fallback_model or ""), 64),
-        prompt=agy_tasks._clean_multiline(str(hook_task.get("command") or fallback_prompt or ""), 2400),
+        prompt=agy_tasks._clean_multiline(str(hook_task.get("command") or fallback_prompt or ""), prompt_limit),
         steps=hook_steps,
         turn_count=int(hook_task.get("turnCount") or 0),
         tool_count=int(hook_task.get("toolCount") or 0),
@@ -1233,6 +1366,7 @@ def parse_transcript(raw_text, *, provider="", fallback_prompt="", fallback_mode
         events=hook_events,
         last_tool_activity=str(hook_task.get("currentActivity") or ""),
         last_message_activity="",
+        detail=detail,
     )
 
 

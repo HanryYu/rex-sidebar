@@ -1,6 +1,7 @@
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::{style::{Color, Modifier, Style}, Frame};
 use serde_json::{json, Value};
+use unicode_width::UnicodeWidthStr;
 
 use crate::text::{clean, fit, wrap};
 
@@ -135,6 +136,11 @@ impl Detail {
         } else {
             "Task".to_owned()
         };
+        let prev_id = field(&self.task, "id", true);
+        let new_id = field(&task, "id", true);
+        if !prev_id.is_empty() && !new_id.is_empty() && prev_id != new_id {
+            self.offset = None;
+        }
         self.task = task;
         if !self.can_stop() {
             self.confirm_stop = false;
@@ -152,6 +158,34 @@ impl Detail {
 
     fn append(&mut self, text: &str, role: Role) {
         Self::append_to(&mut self.lines, self.width, text, role);
+    }
+
+    fn push_blank_if_needed(target: &mut Vec<Row>) {
+        if target.last().is_some_and(|row| !row.text.is_empty()) {
+            target.push(Row { text: String::new(), role: Role::Text });
+        }
+    }
+
+    fn append_indented_block(target: &mut Vec<Row>, width: usize, text: &str, role: Role) {
+        let indent = if width > 2 { "  " } else { "" };
+        let body_width = width.saturating_sub(indent.len()).max(1);
+        for raw_line in text.lines() {
+            if raw_line.trim().is_empty() {
+                target.push(Row { text: String::new(), role });
+                continue;
+            }
+            for wrapped in wrap(raw_line, body_width) {
+                target.push(Row { text: format!("{indent}{wrapped}"), role });
+            }
+        }
+    }
+
+    fn format_turn_header(time: &str, label: &str) -> String {
+        if time.is_empty() {
+            label.to_owned()
+        } else {
+            format!("{time}  {label}")
+        }
     }
 
     fn subagent_summary_line(&self) -> String {
@@ -285,29 +319,113 @@ impl Detail {
             self.append("[Earlier transcript omitted · showing recent progress]", Role::Muted);
         }
         self.append("", Role::Text);
-        self.append("Activity", Role::Heading);
+        self.append("Conversation", Role::Heading);
 
         if let Some(events) = self.task["events"].as_array().filter(|items| !items.is_empty()) {
+            let mut had_any_event = false;
+            let mut prev_was_prose = false;
             for event in events {
                 let text = field(event, "text", false);
                 if text.is_empty() { continue; }
                 let time = field(event, "time", true);
-                let role = match event["kind"].as_str() {
-                    Some("thinking" | "bg") => Role::Muted,
-                    Some("tool" | "step") => Role::Accent,
-                    Some("ok") => Role::Good,
-                    Some("error") => Role::Error,
-                    _ => Role::Text,
-                };
-                if time.is_empty() {
-                    Self::append_to(&mut self.lines, width, &text, role);
-                } else {
-                    let mut iter = text.lines();
-                    if let Some(first) = iter.next() {
-                        Self::append_to(&mut self.lines, width, &format!("{time}  {first}"), role);
+                let kind = event["kind"].as_str().unwrap_or("");
+                match kind {
+                    "message" => {
+                        if had_any_event {
+                            Self::push_blank_if_needed(&mut self.lines);
+                        }
+                        let target = field(event, "target", true);
+                        let sender_label = if target.is_empty() { "Parent" } else { target.as_str() };
+                        let mut body = text.trim_start();
+                        let explicit_prefix = format!("← {sender_label}:");
+                        if let Some(rest) = body.strip_prefix(&explicit_prefix) {
+                            body = rest.trim_start();
+                        } else if let Some(rest) = body.strip_prefix("← Parent:") {
+                            body = rest.trim_start();
+                        } else if let Some(rest) = body.strip_prefix("← ") {
+                            body = rest.trim_start();
+                        } else if let Some(rest) = body.strip_prefix("←") {
+                            body = rest.trim_start();
+                        } else if let Some(rest) = body.strip_prefix("▸ ") {
+                            body = rest.trim_start();
+                        }
+                        let header = Self::format_turn_header(&time, &format!("← {sender_label}"));
+                        Self::append_to(&mut self.lines, width, &header, Role::Heading);
+                        if !body.is_empty() {
+                            Self::append_indented_block(&mut self.lines, width, body, Role::Text);
+                        }
+                        prev_was_prose = true;
+                        had_any_event = true;
                     }
-                    for rest in iter {
-                        Self::append_to(&mut self.lines, width, &format!("          {rest}"), role);
+                    "reply" | "report" => {
+                        if had_any_event {
+                            Self::push_blank_if_needed(&mut self.lines);
+                        }
+                        let body = text.trim_start();
+                        let body = body.strip_prefix("▸ ").or_else(|| body.strip_prefix('▸')).unwrap_or(body).trim_start();
+                        let (label, header_role) = if kind == "report" {
+                            let target = field(event, "target", true);
+                            let dest = if target.is_empty() { "Parent" } else { target.as_str() };
+                            (format!("▸ Subagent → {dest}"), Role::Good)
+                        } else {
+                            ("▸ Subagent".to_owned(), Role::Heading)
+                        };
+                        let header = Self::format_turn_header(&time, &label);
+                        Self::append_to(&mut self.lines, width, &header, header_role);
+                        if !body.is_empty() {
+                            Self::append_indented_block(&mut self.lines, width, body, Role::Text);
+                        }
+                        prev_was_prose = true;
+                        had_any_event = true;
+                    }
+                    "thinking" => {
+                        let body = text.trim_start();
+                        let body = body.strip_prefix("💭 ").or_else(|| body.strip_prefix('💭')).unwrap_or(body).trim_start();
+                        if body.is_empty() {
+                            continue;
+                        }
+                        if !body.contains('\n') && UnicodeWidthStr::width(body) + 14 <= width {
+                            if prev_was_prose {
+                                Self::push_blank_if_needed(&mut self.lines);
+                            }
+                            let line = Self::format_turn_header(&time, &format!("💭 {body}"));
+                            Self::append_to(&mut self.lines, width, &line, Role::Muted);
+                            prev_was_prose = false;
+                        } else {
+                            if had_any_event {
+                                Self::push_blank_if_needed(&mut self.lines);
+                            }
+                            let header = Self::format_turn_header(&time, "💭 Thinking");
+                            Self::append_to(&mut self.lines, width, &header, Role::Muted);
+                            Self::append_indented_block(&mut self.lines, width, body, Role::Muted);
+                            prev_was_prose = true;
+                        }
+                        had_any_event = true;
+                    }
+                    _ => {
+                        if prev_was_prose {
+                            Self::push_blank_if_needed(&mut self.lines);
+                        }
+                        let role = match kind {
+                            "bg" => Role::Muted,
+                            "tool" | "step" => Role::Accent,
+                            "ok" => Role::Good,
+                            "error" => Role::Error,
+                            _ => Role::Text,
+                        };
+                        if time.is_empty() {
+                            Self::append_to(&mut self.lines, width, &text, role);
+                        } else {
+                            let mut iter = text.lines();
+                            if let Some(first) = iter.next() {
+                                Self::append_to(&mut self.lines, width, &format!("{time}  {first}"), role);
+                            }
+                            for rest in iter {
+                                Self::append_to(&mut self.lines, width, &format!("    {rest}"), role);
+                            }
+                        }
+                        prev_was_prose = false;
+                        had_any_event = true;
                     }
                 }
             }

@@ -1811,15 +1811,14 @@ class ProjectState:
                     label = _text(raw.get("label") or "Subagent")[:64]
                     subagent_id = _text(raw.get("subagentId") or "")
                     raw_log = raw.get("logFile") or ""
-                    resolved_log = agy_tasks.compact_transcript_path(raw_log)
-                    if not resolved_log and subagent_id and hook_state.get("artifactDir") and self.provider == "agy":
-                        resolved_log = agy_tasks._subagent_transcript_for(hook_state["artifactDir"], subagent_id)
+                    resolved_log = self._resolve_subagent_log_path(raw_log, subagent_id, hook_state)
                     parsed, _, _ = self._parse_subagent_progress(
                         resolved_log,
                         parent_conv_id=parent_conv_id,
                         fallback_prompt=raw.get("command") or "",
                         fallback_model=raw.get("model") or "",
                         hook_task=raw,
+                        detail=False,
                     )
                     steps_done = parsed["stepsDone"]
                     steps_total = parsed["stepsTotal"]
@@ -2004,37 +2003,72 @@ class ProjectState:
                 raw = raw[newline + 1:]
         return stamp, raw.decode("utf-8", "replace"), offset
 
-    def _parse_subagent_progress(self, log_file, *, parent_conv_id="", fallback_prompt="", fallback_model="", hook_task=None):
+    def _resolve_subagent_log_path(self, raw_log, subagent_id, hook_state):
+        resolved = agy_tasks.compact_transcript_path(raw_log or "")
+        if resolved and os.path.isabs(resolved) and os.path.exists(resolved):
+            return resolved
+        if subagent_id and isinstance(hook_state, dict):
+            fallback = ""
+            if self.provider == "agy" and hook_state.get("artifactDir"):
+                fallback = agy_tasks._subagent_transcript_for(hook_state["artifactDir"], subagent_id)
+            else:
+                hook_provider = agent_hooks.normalize_provider(self.provider)
+                if hook_provider == "claude":
+                    fallback = agent_hooks._derive_claude_subagent_transcript(
+                        hook_state.get("transcriptPath") or "", subagent_id,
+                    )
+                elif hook_provider == "codex":
+                    fallback = agent_hooks._find_codex_rollout(
+                        subagent_id, parent_transcript=hook_state.get("transcriptPath") or "",
+                    )
+            if fallback:
+                return fallback
+        return resolved
+
+    def _parse_subagent_progress(self, log_file, *, parent_conv_id="", fallback_prompt="", fallback_model="", hook_task=None, detail=False):
         resolved = agy_tasks.compact_transcript_path(log_file)
         if not resolved or not os.path.isabs(resolved) or not os.path.exists(resolved):
             if self.provider == "agy":
                 return agy_tasks.parse_subagent_transcript(
-                    "", parent_conv_id=parent_conv_id, fallback_prompt=fallback_prompt, fallback_model=fallback_model
+                    "", parent_conv_id=parent_conv_id, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail,
                 ), 0, False
             return agent_hooks.parse_transcript(
-                "", provider=self.provider, fallback_prompt=fallback_prompt, fallback_model=fallback_model, hook_task=hook_task
+                "", provider=self.provider, fallback_prompt=fallback_prompt, fallback_model=fallback_model, hook_task=hook_task, detail=detail,
             ), 0, False
         try:
+            cache_slot = (resolved, bool(detail))
             with self._lock:
-                cached_entry = self._subagent_parse_cache.get(resolved)
+                cached_entry = self._subagent_parse_cache.get(cache_slot)
             cached_tail = (cached_entry[0], cached_entry[1], cached_entry[2]) if cached_entry else None
+            limit = agy_tasks.DETAIL_TRANSCRIPT_BYTES if detail else agy_tasks.SUBAGENT_TRANSCRIPT_BYTES
             stamp, raw_text, offset = self._read_user_file_tail(
-                resolved, cached=cached_tail, limit=agy_tasks.SUBAGENT_TRANSCRIPT_BYTES
+                resolved, cached=cached_tail, limit=limit,
             )
+            full_stamp = ()
+            if detail and self.provider == "agy":
+                full_path = agy_tasks.full_transcript_path(resolved)
+                if full_path:
+                    try:
+                        fstat = os.stat(full_path)
+                        full_stamp = (fstat.st_mtime_ns, fstat.st_size)
+                    except OSError:
+                        full_stamp = ()
             hook_sig = (
                 len((hook_task or {}).get("events") or ()),
                 len((hook_task or {}).get("steps") or ()),
                 (hook_task or {}).get("lastActiveAt"),
             ) if self.provider != "agy" else ()
-            cache_key = (self.provider, parent_conv_id, fallback_prompt, fallback_model, hook_sig)
+            cache_key = (self.provider, bool(detail), parent_conv_id, fallback_prompt, fallback_model, hook_sig, full_stamp)
             if cached_entry and cached_entry[0] == stamp and cached_entry[3] == cache_key:
                 return cached_entry[4], offset, offset > 0
             if self.provider == "agy":
+                effective_text = agy_tasks.hydrate_subagent_transcript(resolved, raw_text) if detail else raw_text
                 parsed = agy_tasks.parse_subagent_transcript(
-                    raw_text,
+                    effective_text,
                     parent_conv_id=parent_conv_id,
                     fallback_prompt=fallback_prompt,
                     fallback_model=fallback_model,
+                    detail=detail,
                 )
             else:
                 parsed = agent_hooks.parse_transcript(
@@ -2043,17 +2077,18 @@ class ProjectState:
                     fallback_prompt=fallback_prompt,
                     fallback_model=fallback_model,
                     hook_task=hook_task,
+                    detail=detail,
                 )
             with self._lock:
-                self._subagent_parse_cache[resolved] = (stamp, raw_text, offset, cache_key, parsed)
+                self._subagent_parse_cache[cache_slot] = (stamp, raw_text, offset, cache_key, parsed)
             return parsed, offset, offset > 0
         except (OSError, ProjectError):
             if self.provider == "agy":
                 return agy_tasks.parse_subagent_transcript(
-                    "", parent_conv_id=parent_conv_id, fallback_prompt=fallback_prompt, fallback_model=fallback_model
+                    "", parent_conv_id=parent_conv_id, fallback_prompt=fallback_prompt, fallback_model=fallback_model, detail=detail,
                 ), 0, False
             return agent_hooks.parse_transcript(
-                "", provider=self.provider, fallback_prompt=fallback_prompt, fallback_model=fallback_model, hook_task=hook_task
+                "", provider=self.provider, fallback_prompt=fallback_prompt, fallback_model=fallback_model, hook_task=hook_task, detail=detail,
             ), 0, False
 
     @staticmethod
@@ -2103,13 +2138,14 @@ class ProjectState:
                 state = "done"
 
         if kind == "subagent":
-            resolved_log = agy_tasks.compact_transcript_path(log_file)
+            resolved_log = self._resolve_subagent_log_path(log_file, subagent_id, hook_state)
             parsed, offset, truncated = self._parse_subagent_progress(
                 resolved_log,
                 parent_conv_id=parent_conv_id,
                 fallback_prompt=task.get("command") or "",
                 fallback_model=model,
                 hook_task=matched or task,
+                detail=True,
             )
             return {
                 "id": _text(task_id),

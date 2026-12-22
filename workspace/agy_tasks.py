@@ -46,9 +46,14 @@ TRACKED_TOOLS = frozenset((
 TASK_TOOLS = frozenset(("run_command", "schedule", "invoke_subagent", "run_workflow"))
 TRANSCRIPT_TAIL_BYTES = 512 * 1024
 SUBAGENT_TRANSCRIPT_BYTES = 512 * 1024
+DETAIL_TRANSCRIPT_BYTES = 2 * 1024 * 1024
 MAX_STORED_TASKS = 48
 FINISHED_RETENTION_SECONDS = 300
 MAX_TIMELINE_EVENTS = 160
+MAX_DETAIL_TIMELINE_EVENTS = 400
+DETAIL_PROMPT_LIMIT = 16_000
+DETAIL_EVENTS_CHAR_BUDGET = 96_000
+DETAIL_FALLBACK_TEXT_LIMIT = 32_000
 MAX_TRACKED_PRS = 64
 MAX_TRACKED_REPOS = 32
 
@@ -477,6 +482,92 @@ def compact_transcript_path(path):
     return path
 
 
+def full_transcript_path(path):
+    """Return sibling transcript_full.jsonl when available."""
+    if not isinstance(path, str) or not path or not os.path.isabs(path):
+        return ""
+    candidate = Path(path)
+    if candidate.name == "transcript_full.jsonl" and candidate.is_file():
+        return str(candidate)
+    if candidate.name == "transcript.jsonl":
+        full = candidate.with_name("transcript_full.jsonl")
+        if full.is_file():
+            return str(full)
+    return ""
+
+
+_HYDRATE_TYPES = frozenset(("USER_INPUT", "SYSTEM_MESSAGE", "PLANNER_RESPONSE"))
+_HYDRATE_MARKERS = (b'"USER_INPUT"', b'"SYSTEM_MESSAGE"', b'"PLANNER_RESPONSE"')
+
+
+def hydrate_subagent_transcript(compact_path, raw_text, max_scan_bytes=32 * 1024 * 1024):
+    """Selectively hydrate truncated conversation records from sibling transcript_full.jsonl."""
+    if not raw_text:
+        return raw_text
+    full_path = full_transcript_path(compact_path)
+    if not full_path:
+        return raw_text
+    lines = raw_text.splitlines()
+    needed = {}
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or '"truncated_fields"' not in stripped:
+            continue
+        try:
+            item = json.loads(stripped)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        if item.get("type") not in _HYDRATE_TYPES:
+            continue
+        if not item.get("truncated_fields"):
+            continue
+        step_idx = item.get("step_index")
+        if type(step_idx) is int:
+            needed[step_idx] = idx
+    if not needed:
+        return raw_text
+
+    hydrated = {}
+    try:
+        fd = os.open(full_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return raw_text
+    try:
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if info.st_uid != os.getuid():
+                return raw_text
+            scanned = 0
+            for raw_line in stream:
+                scanned += len(raw_line)
+                if scanned > max_scan_bytes:
+                    break
+                if not any(marker in raw_line for marker in _HYDRATE_MARKERS):
+                    continue
+                try:
+                    decoded = raw_line.decode("utf-8", "replace").strip()
+                    item = json.loads(decoded)
+                except ValueError:
+                    continue
+                if not isinstance(item, dict) or item.get("type") not in _HYDRATE_TYPES:
+                    continue
+                step_idx = item.get("step_index")
+                if type(step_idx) is int and step_idx in needed:
+                    hydrated[step_idx] = decoded
+                    if len(hydrated) >= len(needed):
+                        break
+    except OSError:
+        return raw_text
+
+    if not hydrated:
+        return raw_text
+    for step_idx, full_line in hydrated.items():
+        lines[needed[step_idx]] = full_line
+    return "\n".join(lines)
+
+
 def _private_dir(path):
     path = Path(path).absolute()
     path.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -707,11 +798,17 @@ def _parse_system_message(record):
     return {"sender": "", "body": inner, "timestamp": ""}
 
 
-def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt="", fallback_model=""):
+def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt="", fallback_model="", detail=False):
     """Extract structured progress, checklist steps, active tasks, and readable timeline."""
+    prompt_limit = DETAIL_PROMPT_LIMIT if detail else 2400
+    message_limit = 12_000 if detail else 240
+    reply_limit = 16_000 if detail else 1000
+    thinking_limit = 4_000 if detail else 180
+    max_events = MAX_DETAIL_TIMELINE_EVENTS if detail else MAX_TIMELINE_EVENTS
+
     steps = []
     model = _clean(fallback_model, 64)
-    prompt = _clean_multiline(fallback_prompt, 2400)
+    prompt = _clean_multiline(fallback_prompt, prompt_limit)
     turn_count = 0
     tool_count = 0
     latest_context = 0
@@ -741,14 +838,16 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
             last_time = ts
 
         if kind == "USER_INPUT":
-            text = _clean_multiline(item.get("content") or "", 1600)
+            limit = prompt_limit if not seen_initial_prompt else message_limit
+            text = _clean_multiline(item.get("content") or "", limit)
             if text:
                 if not seen_initial_prompt:
                     seen_initial_prompt = True
                     if not prompt:
                         prompt = text
                 else:
-                    events.append({"time": ts, "kind": "message", "text": "▸ " + _clean(text, 240)})
+                    msg_text = f"← {text}" if detail else ("▸ " + _clean(text, 240))
+                    events.append({"time": ts, "kind": "message", "text": msg_text})
             continue
 
         if kind == "SYSTEM_MESSAGE":
@@ -794,11 +893,20 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
             elif sender and (sender == parent_conv_id or UUID_RE.fullmatch(sender)):
                 if not seen_initial_prompt:
                     seen_initial_prompt = True
-                    prompt = _clean_multiline(body, 2400) or prompt
+                    prompt = _clean_multiline(body, prompt_limit) or prompt
                 else:
-                    summary = _clean(body, 240)
+                    summary = _clean_multiline(body, message_limit) if detail else _clean(body, 240)
                     if summary:
-                        events.append({"time": ts, "kind": "message", "text": f"← Parent: {summary}"})
+                        if parent_conv_id and sender != parent_conv_id:
+                            short_sender = sender[:8]
+                            events.append({
+                                "time": ts,
+                                "kind": "message",
+                                "target": short_sender,
+                                "text": f"← {short_sender}: {summary}",
+                            })
+                        else:
+                            events.append({"time": ts, "kind": "message", "text": f"← Parent: {summary}"})
             else:
                 summary = _clean(body, 180)
                 if summary:
@@ -818,7 +926,11 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
             if isinstance(out, (int, float)) and out > 0:
                 total_output += int(out)
 
-            thinking = _clean(item.get("thinking") or "", 180)
+            thinking = (
+                _clean_multiline(item.get("thinking") or "", thinking_limit)
+                if detail
+                else _clean(item.get("thinking") or "", 180)
+            )
             if thinking:
                 events.append({"time": ts, "kind": "thinking", "text": f"💭 {thinking}"})
 
@@ -841,6 +953,22 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
                     pending_calls.append({"name": name, "event": None, "summary": ""})
                     continue
 
+                if name == "send_message":
+                    decoded = _decode_args_dict(raw_args)
+                    msg_body = _clean_multiline(str(decoded.get("Message") or decoded.get("message") or ""), reply_limit)
+                    recipient = _clean(str(decoded.get("Recipient") or decoded.get("recipient") or ""), 64)
+                    if msg_body:
+                        target_label = "Parent" if (not recipient or not parent_conv_id or recipient == parent_conv_id) else recipient[:8]
+                        events.append({
+                            "time": ts,
+                            "kind": "report",
+                            "target": target_label,
+                            "text": f"▸ {msg_body}",
+                        })
+                        last_message_activity = _clean(msg_body, 120)
+                        pending_calls.append({"name": name, "event": None, "summary": "send_message"})
+                        continue
+
                 summary = _summarize_tool_call(name, raw_args)
                 event_text = f"→ {name}" + (f"  {summary}" if summary else "")
                 ev = {"time": ts, "kind": "tool", "text": event_text}
@@ -848,7 +976,7 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
                 pending_calls.append({"name": name, "event": ev, "summary": summary or name})
                 last_tool_activity = event_text
 
-            text = _clean_multiline(item.get("content") or "", 1000)
+            text = _clean_multiline(item.get("content") or "", reply_limit)
             if text:
                 events.append({"time": ts, "kind": "reply", "text": f"▸ {text}"})
                 last_message_activity = _clean(text, 120)
@@ -889,8 +1017,19 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
                         call_info["event"]["kind"] = "error"
                 continue
 
-    if len(events) > MAX_TIMELINE_EVENTS:
-        events = events[-MAX_TIMELINE_EVENTS:]
+    if len(events) > max_events:
+        events = events[-max_events:]
+    if detail and len(events) > 1:
+        budget = 0
+        kept = []
+        for ev in reversed(events):
+            size = len(ev.get("text") or "") + 32
+            if kept and budget + size > DETAIL_EVENTS_CHAR_BUDGET:
+                break
+            kept.append(ev)
+            budget += size
+        kept.reverse()
+        events = kept
 
     steps_done = sum(1 for s in steps if s["status"] == "done")
     steps_total = len(steps)
@@ -919,6 +1058,9 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
     for ev in events:
         prefix = f"{ev['time']}  " if ev.get("time") else ""
         plain_lines.append(prefix + ev["text"])
+    plain_text = "\n".join(plain_lines)
+    if detail and events and len(plain_text) > DETAIL_FALLBACK_TEXT_LIMIT:
+        plain_text = plain_text[-DETAIL_FALLBACK_TEXT_LIMIT:]
 
     return {
         "model": model,
@@ -933,7 +1075,7 @@ def parse_subagent_transcript(raw_text, *, parent_conv_id="", fallback_prompt=""
         "currentActivity": _clean(current_activity, 140),
         "lastUpdated": last_time,
         "events": events,
-        "text": "\n".join(plain_lines),
+        "text": plain_text,
     }
 
 
@@ -1126,7 +1268,7 @@ def _discover_subagents_from_transcript(state, records, by_subagent_id, now):
                     "kind": "subagent",
                     "label": _subagent_label(args),
                     "typeName": _clean(str(args.get("TypeName") or ""), 32),
-                    "command": _clean_multiline(str(args.get("Prompt") or ""), 2048),
+                    "command": _clean_multiline(str(args.get("Prompt") or ""), DETAIL_PROMPT_LIMIT),
                     "model": _clean(str(args.get("Model") or ""), 48),
                     "cwd": state.get("cwd") or "",
                     "logFile": log_path,
@@ -1586,7 +1728,7 @@ def apply_event(state, event, payload, now=None):
                 "startedAt": now,
             }
         elif tool_name == "invoke_subagent":
-            prompt = _clean_multiline(tool_args.get("Prompt") or "", 2400)
+            prompt = _clean_multiline(tool_args.get("Prompt") or "", DETAIL_PROMPT_LIMIT)
             entry = {
                 "id": _task_id_from_key(key, step_idx),
                 "toolCallId": tool_id,
@@ -1649,7 +1791,7 @@ def apply_event(state, event, payload, now=None):
     if event == "PreToolUse" and tool_name == "swarm":
         action = str(tool_args.get("action") or "").lower()
         if action == "add":
-            brief = _clean_multiline(tool_args.get("brief") or "", 2400)
+            brief = _clean_multiline(tool_args.get("brief") or "", DETAIL_PROMPT_LIMIT)
             model = _clean(tool_args.get("model") or "", 48)
             names = _swarm_worker_names(tool_args)
             for idx, name in enumerate(names):

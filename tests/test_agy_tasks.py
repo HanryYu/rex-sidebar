@@ -716,6 +716,117 @@ class AgyTasksHookTests(unittest.TestCase):
         self.assertEqual(long_state["trackedPrs"][-1], "https://github.com/org/repo/pull/21")
         self.assertEqual(len(long_state["trackedPrs"]), 21)
 
+    def test_subagent_detail_hydrates_full_transcript_and_preserves_multiturn_conversation(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agy_tasks.handle_hook(str(self.state_dir), "SessionStart", self._payload())
+            agy_tasks.handle_hook(str(self.state_dir), "PreToolUse", self._payload({
+                "stepIdx": 10,
+                "toolCall": {"id": "call-sub-conv", "name": "invoke_subagent", "args": {
+                    "Role": "Conversation Auditor", "TypeName": "self", "Prompt": "Short fallback",
+                }},
+            }))
+            sub_dir = self.brain / self.sub_id
+            sub_compact = sub_dir / ".system_generated/logs/transcript.jsonl"
+            sub_full = sub_dir / ".system_generated/logs/transcript_full.jsonl"
+            sub_compact.parent.mkdir(parents=True)
+
+            full_prompt = "Line 1: Audit all hooks.\nLine 2: Report full findings back to parent.\n" + ("Detail " * 60)
+            full_thinking = "Thinking paragraph 1.\nThinking paragraph 2 with deeper analysis."
+            full_report = "## Summary\n- Fixed send_message extraction\n- Hydrated full transcript\n\nAll checks passed."
+            full_followup = "Follow-up from parent:\n1. Please also verify Codex wait_agent.\n2. Confirm Rust tests."
+
+            # Compact transcript has truncated_fields on SYSTEM_MESSAGE and PLANNER_RESPONSE.
+            self._append_transcript({
+                "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-12-11T03:00:00Z", "truncated_fields": ["content"],
+                "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T03:00:00Z sender={self.conv_id} content=Line 1: Audit <truncated 400 bytes>\n</SYSTEM_MESSAGE>",
+            }, path=sub_compact)
+            self._append_transcript({
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-11T03:00:05Z", "model": "gemini-4-pro",
+                "truncated_fields": ["thinking", "tool_calls"],
+                "thinking": "Thinking paragraph 1. <truncated 100 bytes>",
+                "tool_calls": [
+                    {"name": "send_message", "args": {"Recipient": json.dumps(self.conv_id), "Message": '"## Summary <truncated 99 bytes>"'}},
+                    {"name": "run_command", "args": {"CommandLine": '"pytest -q"', "toolSummary": '"Run unit tests"'}},
+                ],
+                "content": "Initial status update.",
+            }, path=sub_compact)
+            self._append_transcript({"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "Message sent."}, path=sub_compact)
+            self._append_transcript({"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "Command exited with code 0.\n"}, path=sub_compact)
+            self._append_transcript({
+                "step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-12-11T03:01:00Z", "truncated_fields": ["content"],
+                "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T03:01:00Z sender={self.conv_id} content=Follow-up <truncated 80 bytes>\n</SYSTEM_MESSAGE>",
+            }, path=sub_compact)
+
+            # Full transcript holds untruncated records plus a huge GENERIC record that must be skipped.
+            self._append_transcript({
+                "step_index": 1, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-12-11T03:00:00Z",
+                "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T03:00:00Z sender={self.conv_id} content={full_prompt}\n</SYSTEM_MESSAGE>",
+            }, path=sub_full)
+            self._append_transcript({
+                "step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE",
+                "created_at": "2026-12-11T03:00:05Z", "model": "gemini-4-pro",
+                "thinking": full_thinking,
+                "tool_calls": [
+                    {"name": "send_message", "args": {"Recipient": json.dumps(self.conv_id), "Message": json.dumps(full_report)}},
+                    {"name": "run_command", "args": {"CommandLine": '"pytest -q"', "toolSummary": '"Run unit tests"'}},
+                ],
+                "content": "Initial status update.",
+            }, path=sub_full)
+            self._append_transcript({"step_index": 3, "type": "GENERIC", "status": "DONE", "content": "X" * 50000}, path=sub_full)
+            self._append_transcript({
+                "step_index": 5, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "created_at": "2026-12-11T03:01:00Z",
+                "content": f"<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-11T03:01:00Z sender={self.conv_id} content={full_followup}\n</SYSTEM_MESSAGE>",
+            }, path=sub_full)
+
+            self._append_transcript({
+                "step_index": 10, "type": "GENERIC", "status": "DONE",
+                "content": f'{{"conversationId": "{self.sub_id}", "logAbsoluteUri": "file://{sub_full}"}}',
+            })
+            agy_tasks.handle_hook(str(self.state_dir), "PostToolUse", self._payload({
+                "stepIdx": 10,
+                "toolCall": {"id": "call-sub-conv", "name": "invoke_subagent", "args": {"Role": "Conversation Auditor"}},
+            }))
+
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-conv"),
+                provider="agy", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, b"", b"")):
+                _, subs, _ = proj._agent_observations()
+                self.assertEqual(len(subs), 1)
+                # List mode uses compact transcript without hydrating full file.
+                self.assertIn("<truncated 400 bytes>", subs[0]["command"])
+
+                # Detail snapshot hydrates truncated conversation records and extracts full send_message report.
+                opened = proj.open_agent_task(subs[0]["id"])
+                snap = proj.agent_task_snapshot(opened)
+                self.assertIn("Line 2: Report full findings back to parent.", snap["command"])
+                self.assertNotIn("<truncated", snap["command"])
+
+                kinds = [ev["kind"] for ev in snap["events"]]
+                self.assertIn("thinking", kinds)
+                self.assertIn("report", kinds)
+                self.assertIn("tool", kinds)
+                self.assertIn("reply", kinds)
+                self.assertIn("message", kinds)
+
+                thinking_ev = next(ev for ev in snap["events"] if ev["kind"] == "thinking")
+                self.assertIn("Thinking paragraph 2 with deeper analysis.", thinking_ev["text"])
+                report_ev = next(ev for ev in snap["events"] if ev["kind"] == "report")
+                self.assertEqual(report_ev.get("target"), "Parent")
+                self.assertIn("Fixed send_message extraction", report_ev["text"])
+                self.assertIn("All checks passed.", report_ev["text"])
+                tool_ev = next(ev for ev in snap["events"] if ev["kind"] == "tool")
+                self.assertIn("→ run_command  Run unit tests  ✓", tool_ev["text"])
+                followup_ev = next(ev for ev in snap["events"] if ev["kind"] == "message")
+                self.assertIn("2. Confirm Rust tests.", followup_ev["text"])
+
 
 if __name__ == "__main__":
     unittest.main()
