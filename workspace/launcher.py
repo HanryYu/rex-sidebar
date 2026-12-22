@@ -10,7 +10,7 @@ import subprocess
 import sys
 import uuid
 
-from worker import AGENTS, atomic_json, digest, private_directory
+from worker import AGENTS, atomic_json, digest, locked, private_directory
 
 MODULE = Path(__file__).resolve().parent
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -291,6 +291,17 @@ def main(argv=None):
                         if provider == "agy":
                             environment.update(REX_SIDEBAR_AGY_ROOT=str(root), REX_SIDEBAR_AGY_PID=str(os.getpid()),
                                                REX_SIDEBAR_AGY_TOKEN=identity)
+                        try:
+                            if not locked(options.state_dir):
+                                subprocess.Popen(
+                                    [sys.executable, "-B", str(MODULE / "worker.py"), "start",
+                                     "--module", str(MODULE), "--rex", options.rex, "--python", sys.executable,
+                                     "--state-dir", str(options.state_dir), "--scan-dir", str(options.scan_dir)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, close_fds=True,
+                                )
+                        except (OSError, ValueError):
+                            pass
             except (OSError, ValueError, subprocess.SubprocessError) as error:
                 print("rex-sidebar: sidebar unavailable: " + str(error), file=sys.stderr)
                 environment = clean_environment(environment)

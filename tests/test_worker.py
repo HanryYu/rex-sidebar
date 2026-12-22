@@ -1544,6 +1544,52 @@ class PullRequestWorkerTests(Fixture):
             for event in self.events[start:]
         ))
 
+    def test_focus_command_priority_queue_and_dead_root_view_closure(self):
+        slot = self.observe()
+        # Focus false -> true immediately triggers refresh_soon(0) and marks event_woken.
+        self.watcher.command({"type": "focus", "root": str(self.root), "active": False})
+        self.assertFalse(slot.active)
+        slot.refresh_at = time.monotonic() + 100
+        self.watcher.command({"type": "focus", "root": str(self.root), "active": True})
+        self.assertTrue(slot.active)
+        self.assertTrue(slot.event_woken)
+        self.assertLessEqual(slot.refresh_at, time.monotonic() + 0.1)
+
+        # Interactive actions jump ahead of queued background refresh/task-tail.
+        slot.pending.clear()
+        slot.enqueue("refresh")
+        slot.enqueue("diff")
+        self.assertEqual([item[0] for item in slot.pending], ["diff", "refresh"])
+
+        # Dead source root has its view.json marked closed=True so orphaned TUI panels exit.
+        dead_root = self.scan / f"rsv-{os.getuid()}-99999999-{worker.digest('dead-anchor')[:10]}"
+        dead_root.mkdir(mode=0o700)
+        private_write(dead_root / "view.json", {"v": 1, "closed": False, "project": {}})
+        with mock.patch.object(worker, "alive", side_effect=lambda pid: pid != 99999999):
+            self.watcher.scan()
+        self.assertTrue(worker.read_json(dead_root / "view.json")["closed"])
+
+    def test_fs_mutating_post_tool_hooks_wake_state_files(self):
+        import agy_tasks
+        import agent_hooks
+
+        agy_state = {"v": 1, "conversationId": "11111111-1111-4111-8111-111111111111", "tasks": {}}
+        changed = agy_tasks.apply_event(agy_state, "PostToolUse", {
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "artifactDirectoryPath": str(self.base),
+            "cwd": str(self.repo),
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": str(self.repo / "a.py")}},
+        }, now=500.0)
+        self.assertTrue(changed)
+        self.assertEqual(agy_state.get("fsWakeAt"), 500.0)
+
+        hook_state = {"v": 1, "provider": "claude", "sessionId": "s1", "cwd": str(self.repo), "tasks": {}}
+        self.assertTrue(agent_hooks.apply_event(hook_state, "claude", "PostToolUse", {
+            "session_id": "s1", "tool_name": "Edit", "tool_use_id": "ed1",
+            "tool_input": {"file_path": str(self.repo / "a.py")},
+        }, now=510.0))
+        self.assertEqual(hook_state.get("fsWakeAt"), 510.0)
+
 
 if __name__ == "__main__":
     unittest.main()

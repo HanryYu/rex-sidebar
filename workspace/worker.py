@@ -24,7 +24,8 @@ import time
 from urllib.parse import urlparse
 import uuid
 
-from project import PROJECT_EVENT_DELAY, PROJECT_REFRESH_INTERVAL, PathEvents, ProjectError, ProjectState
+from project import (ACTIVE_PROJECT_REFRESH_INTERVAL, PROJECT_EVENT_DELAY,
+                     PROJECT_REFRESH_INTERVAL, PathEvents, ProjectError, ProjectState)
 
 FRAME_LIMIT = 1024 * 1024
 MAX_STDOUT_BUFFER = 16 * 1024 * 1024
@@ -586,6 +587,8 @@ class ProjectSlot:
         self.kind = None
         self.refresh_at = 0
         self.visible = True
+        self.active = True
+        self.event_woken = False
         self.watch_paths = self.project.watch_paths()
         self.retired = False
         self.task = None
@@ -608,6 +611,14 @@ class ProjectSlot:
             if kind in ("refresh", "task-tail"):
                 return
             raise ValueError("project action queue is full")
+        if kind not in ("refresh", "task-tail") and self.pending:
+            head = []
+            while self.pending and self.pending[0][0] not in ("refresh", "task-tail"):
+                head.append(self.pending.popleft())
+            self.pending.appendleft((kind, request))
+            for item in reversed(head):
+                self.pending.appendleft(item)
+            return
         self.pending.append((kind, request))
 
     def refresh_soon(self, delay=0):
@@ -714,7 +725,8 @@ class Watcher:
         self.pending_sources = set()
         self.adopted_roots = set()
         self.pending_native = {}
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-project")
+        self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="rex-project")
+        self.fast_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-fast")
         self.pr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rex-pr")
         self._async_stdout = emit is None
         self.stdout_fd = None
@@ -921,19 +933,23 @@ class Watcher:
             self.scan()
         elif source_paths:
             self.scan(source_paths)
+        hook_dirs_changed = bool(changed & {self.state, self.state / "agy-tasks", self.state / "agent-tasks"})
         for entry in self.roots.values():
             slot = entry["project"]
             if slot and slot.visible:
                 hits = changed & slot.watch_paths
+                if not hits and hook_dirs_changed:
+                    hook_path = slot.project._agy_hook_state_path()
+                    if hook_path is not None and hook_path.is_file() and hook_path not in slot.watch_paths:
+                        slot.watch_paths = slot.project.watch_paths()
+                        hits = {hook_path}
                 if hits:
                     agy_paths = slot.project.agy_watch_paths()
                     if (hits & agy_paths) and slot.project.consume_pr_wake():
                         self._schedule_pr_wake(slot)
-                    if not hits.issubset(agy_paths):
-                        slot.project.invalidate_git()
-                        slot.refresh_soon(PROJECT_EVENT_DELAY)
-                    else:
-                        slot.refresh_soon(0.4)
+                    slot.project.invalidate_git()
+                    slot.event_woken = True
+                    slot.refresh_soon(PROJECT_EVENT_DELAY)
         self.sync_events()  # Rearm files replaced by atomic rename.
 
     def _has_scan_conflict(self, session, anchor):
@@ -1016,6 +1032,7 @@ class Watcher:
     def scan(self, targets=None):
         self.refresh_preferences()
         found = set()
+        scan_entries = ()
         if targets is None:
             self.pending_sources.clear()
             try:
@@ -1025,9 +1042,10 @@ class Watcher:
             self.promote_pending_native()
             paths = set(self.adopted_roots)
             try:
-                paths.update(self.scan_dir.iterdir())
+                scan_entries = tuple(self.scan_dir.iterdir())
+                paths.update(scan_entries)
             except OSError:
-                pass
+                scan_entries = ()
         else:
             targets = {Path(path) for path in targets
                        if Path(path).parent == self.scan_dir or Path(path) in self.adopted_roots}
@@ -1094,6 +1112,28 @@ class Watcher:
                 self.retire_project(entry)
                 self.emit({"type": "gone", "root": key})
                 self.release_server(key)
+        if targets is None:
+            self._close_dead_root_views(scan_entries)
+
+    def _close_dead_root_views(self, candidates):
+        """Mark view.json closed for dead sources so orphaned TUI panels exit cleanly."""
+        for path in candidates:
+            match = ROOT_PATTERN.fullmatch(path.name)
+            if not match or int(match[1]) != os.getuid():
+                continue
+            key = str(path)
+            if key in self.roots or alive(int(match[2])):
+                continue
+            view_path = path / "view.json"
+            if not view_path.is_file():
+                continue
+            try:
+                view_data = read_json(view_path)
+                if view_data.get("closed") is True:
+                    continue
+                atomic_json(path, "view.json", dict(view_data, closed=True))
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                continue
 
     def root_entry(self, value, active=True):
         if not isinstance(value, str):
@@ -1168,6 +1208,15 @@ class Watcher:
                 slot.pr_pending_wake = False
                 slot.pending = deque(item for item in slot.pending if item[0] not in ("refresh", "task-tail"))
                 self.sync_events()
+        elif kind == "focus":
+            if slot := entry["project"]:
+                is_active = bool(command.get("active"))
+                became_active = is_active and not slot.active
+                slot.active = is_active
+                if became_active and slot.visible:
+                    slot.project.invalidate_git()
+                    slot.event_woken = True
+                    slot.refresh_soon(0)
         elif kind == "curate-scripts":
             request_script_curation(entry["root"])
             self.emit({"type": "response", "root": root, "event": {
@@ -1406,13 +1455,18 @@ class Watcher:
                     slot.refresh_soon(0)
             if slot.visible and slot.kind != "refresh" and now >= slot.refresh_at:
                 slot.enqueue("refresh")
-                slot.refresh_at = now + PROJECT_REFRESH_INTERVAL
+                interval = ACTIVE_PROJECT_REFRESH_INTERVAL if slot.active else PROJECT_REFRESH_INTERVAL
+                slot.refresh_at = now + interval
             if slot.visible and slot.task is not None and now - slot.task_at >= 1:
                 slot.enqueue("task-tail")
                 slot.task_at = now
             if slot.future is None and slot.pending:
                 slot.kind, request = slot.pending.popleft()
-                slot.future = self.pool.submit(slot.execute, slot.kind, request)
+                use_fast = slot.kind != "refresh" or slot.active or slot.event_woken
+                if slot.kind == "refresh":
+                    slot.event_woken = False
+                executor = self.fast_pool if use_fast else self.pool
+                slot.future = executor.submit(slot.execute, slot.kind, request)
         remaining = []
         for slot in self.retired:
             if (slot.future and not slot.future.done()) or (slot.pr_future and not slot.pr_future.done()):
@@ -1660,6 +1714,7 @@ class Watcher:
         # Never close ProjectState while a serial action holds its lock; drain
         # queued OS work before releasing observers, without signaling services.
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.fast_pool.shutdown(wait=True, cancel_futures=True)
         self.pr_pool.shutdown(wait=True, cancel_futures=True)
         for slot in self.retired:
             slot.project.close()

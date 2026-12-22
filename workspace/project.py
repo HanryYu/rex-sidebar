@@ -144,12 +144,17 @@ _editors_cache = {}
 _lsof_cache_guard = threading.Lock()
 _lsof_listeners_cache = {"expires_at": 0.0, "by_pid": None}
 _lsof_cwd_cache = {}
-PROJECT_REFRESH_INTERVAL = 12
+ACTIVE_PROJECT_REFRESH_INTERVAL = 4
+PROJECT_REFRESH_INTERVAL = 10
 PROJECT_EVENT_DELAY = 0.15
-PROCESS_CACHE_TTL = 3.0
+PROCESS_CACHE_TTL = 2.0
 EDITORS_CACHE_TTL = 60.0
-LSOF_LISTENERS_TTL = 3.0
+LSOF_LISTENERS_TTL = 2.0
 LSOF_CWD_TTL = 5.0
+_SKIP_WATCH_DIRS = frozenset((
+    ".git", "node_modules", "target", "dist", "build", "__pycache__",
+    ".venv", "venv", ".next", ".turbo", "vendor", "Pods", "DerivedData",
+))
 
 
 def _invalidate_process_caches():
@@ -1696,11 +1701,14 @@ class ProjectState:
             data = json.loads(raw)
         except (OSError, ValueError):
             return None
-        if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+        if not isinstance(data, dict):
+            return None
+        self._agy_transcript_path = data.get("transcriptPath") or ""
+        if not isinstance(data.get("tasks"), dict):
             return None
         if self.provider == "agy":
             agy_tasks.reconcile_transcript(data)
-        self._agy_transcript_path = data.get("transcriptPath") or ""
+            self._agy_transcript_path = data.get("transcriptPath") or self._agy_transcript_path
         return data
 
     def _collect_agent_processes(self):
@@ -2368,15 +2376,24 @@ class ProjectState:
         return sorted(servers, key=lambda item: (item["port"], item["pid"], item["url"])), errors
 
     def agy_watch_paths(self):
-        """Return AGY/agent hook state and active transcript paths (changes need no Git invalidation)."""
+        """Return AGY/agent hook state and active transcript paths."""
         paths = set()
+        if self.hook_state_dir is not None:
+            paths.add(self.hook_state_dir)
+            for subdir in ("agy-tasks", "agent-tasks"):
+                candidate_dir = self.hook_state_dir / subdir
+                if candidate_dir.is_dir():
+                    paths.add(candidate_dir)
         for hook_state in (self._agy_hook_state_path(), self._hook_pr_state_path()):
             if hook_state is not None:
                 paths.update((hook_state.parent, hook_state))
                 if not hook_state.parent.exists():
                     paths.add(hook_state.parent.parent)
         if self._agy_transcript_path and os.path.isabs(self._agy_transcript_path):
-            paths.add(Path(agy_tasks.compact_transcript_path(self._agy_transcript_path)))
+            tx = Path(agy_tasks.compact_transcript_path(self._agy_transcript_path))
+            paths.add(tx)
+            if tx.parent.is_dir():
+                paths.add(tx.parent)
         with self._lock:
             sub_paths = list(self._subagent_transcript_paths)
         for sub_path in sub_paths:
@@ -2460,10 +2477,52 @@ class ProjectState:
                     paths.add(common / "FETCH_HEAD")
             checkout = self._checkout_git
             if checkout is not None and checkout.value is not None:
-                for entry in checkout.value[2]["entries"][:32]:
+                for entry in checkout.value[2]["entries"][:128]:
                     candidate = root / entry["path"]
                     if _within(candidate, self.root):
                         paths.add(candidate)
+                        if _within(candidate.parent, self.root):
+                            paths.add(candidate.parent)
+            # Watch bounded top-level & second-level source directories so manual edits
+            # in subdirectories also wake kqueue without waiting for periodic refresh.
+            dir_budget = 96
+            watched_dirs = 0
+            try:
+                with os.scandir(root) as top_entries:
+                    first_level = sorted(
+                        (e for e in top_entries if not e.name.startswith(".") and e.name not in _SKIP_WATCH_DIRS),
+                        key=lambda e: e.name,
+                    )
+                for entry in first_level:
+                    if watched_dirs >= dir_budget:
+                        break
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    sub = Path(entry.path)
+                    paths.add(sub)
+                    watched_dirs += 1
+                    try:
+                        with os.scandir(sub) as sub_entries:
+                            second_level = sorted(
+                                (c for c in sub_entries if not c.name.startswith(".") and c.name not in _SKIP_WATCH_DIRS),
+                                key=lambda c: c.name,
+                            )
+                        for child in second_level[:8]:
+                            if watched_dirs >= dir_budget:
+                                break
+                            try:
+                                if child.is_dir(follow_symlinks=False):
+                                    paths.add(Path(child.path))
+                                    watched_dirs += 1
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
+            except OSError:
+                pass
         except (OSError, ValueError):
             pass  # Deleted or moved checkout: the next full observation reconciles it.
         return paths

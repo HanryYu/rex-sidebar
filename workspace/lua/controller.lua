@@ -712,8 +712,12 @@ function Controller:is_reclaimable_observer(session, block_id, opts)
     session_id = session, block_id = block_id })
   if not ok or type(process) ~= "table" then return false end
   if is_idle_shell_process(process) then return true end
+  local fg = proc_name(process.foreground)
+  if opts.allow_stale_panel and (fg == "rex-workspace-panel" or fg == "tui-entry") then
+    return true
+  end
   if opts.tracked and opts.allow_stale_login then
-    if proc_name(process.foreground) == "login" and #(process.ancestors or {}) == 0 then
+    if fg == "login" and #(process.ancestors or {}) == 0 then
       return true
     end
   end
@@ -757,22 +761,22 @@ function Controller:collect_stale_observers(state, view, window)
     end
     local allow_stale_login = entry.pid ~= nil and entry.pid ~= state.source.pid
     if entry.panel and not live[entry.panel] and window_of(view, entry.panel) == window then
-      if self:is_reclaimable_observer(session, entry.panel, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.panel, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_panel(entry.panel)
       end
     end
     if entry.detail and not live[entry.detail] and window_of(view, entry.detail) == window then
-      if self:is_reclaimable_observer(session, entry.detail, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.detail, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_extra(entry.detail, nil)
       end
     end
     if entry.preview and not live[entry.preview] and window_of(view, entry.preview) == window then
-      if self:is_reclaimable_observer(session, entry.preview, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.preview, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_extra(entry.preview, entry.previewLayer)
       end
     end
     if entry.settingsPane and not live[entry.settingsPane] and window_of(view, entry.settingsPane) == window then
-      if self:is_reclaimable_observer(session, entry.settingsPane, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.settingsPane, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_extra(entry.settingsPane, entry.settingsLayer)
       end
     end
@@ -795,14 +799,14 @@ function Controller:collect_stale_observers(state, view, window)
           local label = labels[id]
           if label == "Workspace" then
             if not live[id] and not reserved[id]
-                and self:is_reclaimable_observer(session, id, { tracked = false }) then
+                and self:is_reclaimable_observer(session, id, { tracked = false, allow_stale_panel = true }) then
               add_panel(id)
             else
               break
             end
           elseif label == "Subagent" then
             if not live[id] and not reserved[id]
-                and self:is_reclaimable_observer(session, id, { tracked = false }) then
+                and self:is_reclaimable_observer(session, id, { tracked = false, allow_stale_panel = true }) then
               add_extra(id, nil)
             else
               break
@@ -825,7 +829,7 @@ function Controller:collect_stale_observers(state, view, window)
         local id = layer_blocks[1]
         local label = labels[id]
         if floating_observer_labels[label] and not seen[id] and not live[id] and not reserved[id]
-            and self:is_reclaimable_observer(session, id, { tracked = false }) then
+            and self:is_reclaimable_observer(session, id, { tracked = false, allow_stale_panel = true }) then
           add_extra(id, layer.layer_id)
         end
       end
@@ -872,7 +876,7 @@ function Controller:sweep_orphaned_managed()
             if layer_field then entry[layer_field] = nil end
             return true
           end
-          if self:is_reclaimable_observer(session, id, { tracked = true }) then
+          if self:is_reclaimable_observer(session, id, { tracked = true, allow_stale_panel = true }) then
             if self:close_layer_in_session(session, layer_field and entry[layer_field] or nil, id) then
               entry[block_field] = nil
               if layer_field then entry[layer_field] = nil end
@@ -954,6 +958,7 @@ function Controller:adopt(state, saved)
       return true
     end
     state.panel, state.window = saved.panel, owner.window_id
+    state.window_active = view.active_window_id == owner.window_id
     state.hidden = false
     if saved.detail and window_of(view, saved.detail) == owner then
       state.detail = saved.detail
@@ -1018,8 +1023,18 @@ function Controller:layout_changed(session, now)
         self:call("session.resize_pane", { session_id = session, direction = "vertical",
           before_block_id = state.source.anchor, after_block_id = bottom, ratio = terminal_ratio })
       end
-      if panel and self:refresh_companions(state, view) then
-        self:publish(state)
+      if panel then
+        local is_active = view.active_window_id == state.window
+        if state.window_active ~= is_active then
+          local had_prev = state.window_active ~= nil
+          state.window_active = is_active
+          if had_prev then
+            self:emit(state, "focus", { active = is_active })
+          end
+        end
+        if self:refresh_companions(state, view) then
+          self:publish(state)
+        end
       end
     end
   end
@@ -1118,6 +1133,7 @@ function Controller:show(state, keep_window)
   end
   if state.unclosed then state.unclosed.panel = nil end
   state.hidden = false
+  state.window_active = view.active_window_id == state.window
   self:disown(state, state.panel)
   self:apply_width(state)
   self:observe(state)

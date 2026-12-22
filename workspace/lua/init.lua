@@ -34,25 +34,80 @@ return function(options)
         return err or "Workspace request failed"
     end
 
+    local function is_dead_watcher_error(message)
+        if type(message) ~= "string" then return false end
+        return message:find("No such file or directory", 1, true) ~= nil
+            or message:find("Connection refused", 1, true) ~= nil
+            or message:find("control socket closed", 1, true) ~= nil
+    end
+
+    local function clean_remote_error(err, server, action_name)
+        local raw = tostring(err or "Remote sidebar request failed")
+        if raw:find("code=not_found", 1, true) and raw:find(action_name, 1, true) then
+            return "Rex Sidebar is not installed on remote host " .. tostring(server) .. "."
+        end
+        local cleaned = raw:gsub('^stream response "[^"]+" failed:%s*', "")
+        cleaned = cleaned:gsub("%s*%(status=%d+[^)]*%)$", "")
+        return cleaned ~= "" and cleaned or raw
+    end
+
+    local function forward_remote(ctx, action_name)
+        local res, err = rex.call("client.action", {
+            action = action_name,
+            session_id = ctx.session_id,
+            block_id = ctx.block_id,
+        })
+        if not res and type(err) == "string" and err:find("code=conflict", 1, true) then
+            pcall(rex.call, "session.attach", {session_id = ctx.session_id})
+            res, err = rex.call("client.action", {
+                action = action_name,
+                session_id = ctx.session_id,
+                block_id = ctx.block_id,
+            })
+        end
+        if not res then
+            error(clean_remote_error(err, ctx.server, action_name), 0)
+        end
+        return type(res) == "table" and res.result or {action = action_name}
+    end
+
     local function request(ctx, action)
         if not ctx.session_id or not ctx.block_id then
             error("Focus an agent conversation pane first.", 0)
         end
-        local result, err = rex.exec(command(
-            "request", "--module", module, "--state-dir", state_dir,
-            "--session", ctx.session_id, "--anchor", ctx.block_id, "--view", "panel"
-        ), {stdin = rex.json.encode({type = action}), timeout = 4})
+        if ctx.server ~= nil then
+            return forward_remote(ctx, "rex_sidebar_" .. action)
+        end
+        local function send_request()
+            return rex.exec(command(
+                "request", "--module", module, "--state-dir", state_dir,
+                "--session", ctx.session_id, "--anchor", ctx.block_id, "--view", "panel"
+            ), {stdin = rex.json.encode({type = action}), timeout = 4})
+        end
+        local result, err = send_request()
         if not result or not result.ok then
             local message = failure(result, err)
-            if action ~= "hide" and message:match("^%s*(.-)%s*$") ==
-                    "no unique workspace matches this session/block" then
-                result, err = rex.exec(command_for(module .. "/enroll.py",
-                    "--module", module, "--rex", rex_binary, "--state-dir", state_dir,
-                    "--scan-dir", scan_dir, "--session", ctx.session_id, "--anchor", ctx.block_id
-                ), {timeout = 25})
-                if not result or not result.ok then error(failure(result, err), 0) end
-            else
-                error(message, 0)
+            if action ~= "hide" and is_dead_watcher_error(message) then
+                rex.exec(command(
+                    "start", "--module", module, "--rex", rex_binary, "--python", python,
+                    "--state-dir", state_dir, "--scan-dir", scan_dir
+                ), {timeout = 12})
+                result, err = send_request()
+                if not result or not result.ok then
+                    message = failure(result, err)
+                end
+            end
+            if not result or not result.ok then
+                if action ~= "hide" and message:match("^%s*(.-)%s*$") ==
+                        "no unique workspace matches this session/block" then
+                    result, err = rex.exec(command_for(module .. "/enroll.py",
+                        "--module", module, "--rex", rex_binary, "--state-dir", state_dir,
+                        "--scan-dir", scan_dir, "--session", ctx.session_id, "--anchor", ctx.block_id
+                    ), {timeout = 25})
+                    if not result or not result.ok then error(failure(result, err), 0) end
+                else
+                    error(message, 0)
+                end
             end
         end
         return {action = action}
@@ -74,6 +129,9 @@ return function(options)
         category = "Sidebar",
         run = function(ctx)
             if not ctx.session_id or not ctx.block_id then error("Focus a Rex pane first.", 0) end
+            if ctx.server ~= nil then
+                return forward_remote(ctx, "rex_sidebar_settings")
+            end
             local target, err = rex.call("session.describe_block", {session_id = ctx.session_id, block_id = ctx.block_id})
             if not target then error(err or "Could not find the current pane.", 0) end
             local window = target.block and target.block.window_id

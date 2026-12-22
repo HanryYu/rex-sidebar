@@ -635,7 +635,7 @@ end
 check(found_python and found_state, "renderer request helper carries the installation Python and state directory")
 
 local native_rex = rex
-local actions, started, requested, calls, responses = {}, nil, nil, {}, {}
+local actions, started, requested, calls, responses, rpc_calls, rpc_responses = {}, nil, nil, {}, {}, {}, {}
 local exec = setmetatable({start = function(command) started = command; return {} end},
   {__call = function(_, command, options)
     requested = command; calls[#calls + 1] = {command = command, options = options}
@@ -644,6 +644,12 @@ local exec = setmetatable({start = function(command) started = command; return {
     return {ok = true}
   end})
 rex = {json = {encode = encode}, exec = exec, action = function(action) actions[action.name] = action end,
+  call = function(method, args)
+    rpc_calls[#rpc_calls + 1] = {method = method, args = clone(args)}
+    local response = table.remove(rpc_responses, 1)
+    if response then return response.result, response.err end
+    return {result = {ok = true}}
+  end,
   log = function() end}
 local init = dofile(base .. "/workspace/lua/init.lua")
 init({module = "/installed/workspace", python = "/custom/python3", rex = "/custom/rex",
@@ -695,7 +701,69 @@ check(not ok and message == "foreground is not a recognized agent",
 before_calls = #calls
 ok = pcall(actions.rex_sidebar_show.run, {session_id = "session"})
 check(not ok and #calls == before_calls, "missing exact anchor never requests another window's workspace")
+
+-- Dead local watcher auto-restarts and retries request before falling back to enroll.py.
+responses = {
+  {result = {ok = false, stderr = "[Errno 2] No such file or directory: '/installed/state/control.sock'\n"}},
+  {result = {ok = true}},
+  {result = {ok = true}},
+}
+before_calls = #calls
+actions.rex_sidebar_show.run({session_id = "session", block_id = "main"})
+check(#calls == before_calls + 3 and contains(calls[before_calls + 2].command, "start")
+  and contains(calls[before_calls + 3].command, "request"),
+  "dead control socket triggers worker start and retries request")
+
+-- Remote session actions forward via client.action to the remote server without local exec.
+before_calls = #calls
+local before_rpc = #rpc_calls
+rpc_responses = {{result = {result = {action = "show"}}}}
+actions.rex_sidebar_show.run({server = "JobrightMac", session_id = "remote-s", block_id = "remote-b"})
+check(#calls == before_calls and #rpc_calls == before_rpc + 1
+  and rpc_calls[#rpc_calls].method == "client.action"
+  and rpc_calls[#rpc_calls].args.action == "rex_sidebar_show"
+  and rpc_calls[#rpc_calls].args.session_id == "remote-s"
+  and rpc_calls[#rpc_calls].args.block_id == "remote-b",
+  "remote Show Sidebar forwards via client.action without local exec")
+
+-- Remote conflict auto-attaches session and retries client.action.
+before_rpc = #rpc_calls
+rpc_responses = {
+  {result = nil, err = 'stream response "control-1" failed: not attached (status=409 code=conflict)'},
+  {result = {}},
+  {result = {result = {action = "toggle"}}},
+}
+actions.rex_sidebar_toggle.run({server = "JobrightMac", session_id = "remote-s", block_id = "remote-b"})
+check(#rpc_calls == before_rpc + 3
+  and rpc_calls[before_rpc + 2].method == "session.attach"
+  and rpc_calls[before_rpc + 3].method == "client.action",
+  "remote conflict attaches session and retries client.action")
+
+-- Remote missing install produces a clear diagnostic; Settings also forwards remotely.
+rpc_responses = {{result = nil, err = 'stream response "control-2" failed: action rex_sidebar_show not found (status=404 code=not_found)'}}
+ok, message = pcall(actions.rex_sidebar_show.run, {server = "LinuxBox", session_id = "remote-s", block_id = "remote-b"})
+check(not ok and message:find("not installed on remote host LinuxBox", 1, true) ~= nil,
+  "remote missing action surfaces clear host installation hint")
+before_rpc = #rpc_calls
+rpc_responses = {{result = {result = {layer_id = "layer-1"}}}}
+actions.rex_sidebar_settings.run({server = "JobrightMac", session_id = "remote-s", block_id = "remote-b"})
+check(#rpc_calls == before_rpc + 1 and rpc_calls[#rpc_calls].args.action == "rex_sidebar_settings",
+  "remote Sidebar Settings forwards to remote host")
 rex = native_rex
+
+-- Tab focus change emits focus events to worker so active tab refreshes immediately.
+local focus_fx = fixture(false)
+focus_fx.update()
+local before_focus_msgs = #focus_fx.messages
+focus_fx.view.active_window_id = "other-tab"
+focus_fx.c:layout_changed("session")
+check(focus_fx.messages[#focus_fx.messages].type == "focus" and focus_fx.messages[#focus_fx.messages].active == false,
+  "switching away from workspace tab emits focus active=false")
+focus_fx.view.active_window_id = "work"
+focus_fx.c:layout_changed("session")
+check(focus_fx.messages[#focus_fx.messages].type == "focus" and focus_fx.messages[#focus_fx.messages].active == true,
+  "switching back to workspace tab emits focus active=true")
+check(#focus_fx.messages == before_focus_msgs + 2, "duplicate unchanged focus states do not spam focus events")
 local pr_fx = fixture(false)
 pr_fx.source.provider, pr_fx.source.agents = "codex", {}
 local pr_input = {canonical = false, echo = false}

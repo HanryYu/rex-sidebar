@@ -80,6 +80,9 @@ _GH_FLAG_TAKES_VALUE = frozenset((
 _PR_COMMAND_TOOLS = frozenset((
     "run_command", "bash", "shell", "shell_command", "exec_command", "terminal", "command",
 ))
+_FS_MUTATING_TOOLS = frozenset((
+    "edit_file", "write_file", "delete_file", "create_file", "apply_patch", "multi_edit",
+))
 _CMD_SEGMENT_SPLIT_RE = re.compile(r"(?:&&|\|\||[;|\n])")
 _GIT_OR_GH_RE = re.compile(r"\b(?:git|gh)\b")
 _REPO_SPEC_RE = re.compile(r"^(?:([A-Za-z0-9.-]+)/)?([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$")
@@ -1618,6 +1621,8 @@ def apply_event(state, event, payload, now=None):
                 sub_tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
                 sub_tool_name = sub_tool_call.get("name") or ""
                 sub_tool_args = sub_tool_call.get("args") if isinstance(sub_tool_call.get("args"), dict) else {}
+                if event == "PostToolUse" and (sub_tool_name.lower() in _FS_MUTATING_TOOLS or sub_tool_name.lower() in _PR_COMMAND_TOOLS):
+                    state["fsWakeAt"] = now
                 if sub_tool_name.lower() in _PR_COMMAND_TOOLS:
                     sub_step_idx = payload.get("stepIdx") if type(payload.get("stepIdx")) is int else None
                     sub_output = ""
@@ -1823,6 +1828,9 @@ def apply_event(state, event, payload, now=None):
                 return True
 
     records = read_transcript_tail(state.get("transcriptPath", ""))
+
+    if event == "PostToolUse" and (tool_name.lower() in _FS_MUTATING_TOOLS or tool_name.lower() in _PR_COMMAND_TOOLS):
+        state["fsWakeAt"] = now
 
     if event == "PostToolUse" and tool_name.lower() in _PR_COMMAND_TOOLS:
         post_step = _step_record(records, step_idx)
