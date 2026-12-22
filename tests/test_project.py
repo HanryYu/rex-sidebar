@@ -130,6 +130,41 @@ class ProjectTests(unittest.TestCase):
         self.assertIn("HEAD 尚不存在", snapshot["error"])
         self.assertIn("first", self.state.diff())
 
+    def test_history_lists_subjects_and_show_commit_is_that_commit(self):
+        self.repository()
+        (self.repo / "tracked.txt").write_text("one\ntwo\nthree\n", encoding="utf-8")
+        self.git("add", "tracked.txt")
+        self.git("commit", "-m", "extend tracked")
+        history = self.state.refresh()["history"]
+        self.assertEqual([row["subject"] for row in history], ["extend tracked", "initial"])
+        shown = self.state.show_commit(history[0]["id"])
+        self.assertTrue(shown["title"].startswith(history[0]["short"]))
+        self.assertIn("extend tracked", shown["title"])
+        self.assertIn("+three", shown["text"])
+        self.assertIn("diff --git", shown["text"])
+        with self.assertRaises(project.ProjectError):
+            self.state.show_commit("HEAD")
+        with self.assertRaises(project.ProjectError):
+            self.state.show_commit("not-a-commit")
+
+    def test_show_commit_uses_the_first_parent_of_a_merge(self):
+        self.repository()
+        self.git("checkout", "-b", "side")
+        (self.repo / "side.txt").write_text("side\n", encoding="utf-8")
+        self.git("add", "side.txt")
+        self.git("commit", "-m", "side file")
+        self.git("checkout", "topic")
+        (self.repo / "main.txt").write_text("main\n", encoding="utf-8")
+        self.git("add", "main.txt")
+        self.git("commit", "-m", "main file")
+        self.git("merge", "--no-ff", "-m", "merge side", "side")
+        self.state.invalidate_git()
+        commit = self.state.refresh()["history"][0]
+        self.assertEqual(commit["subject"], "merge side")
+        text = self.state.show_commit(commit["id"])["text"]
+        self.assertIn("side.txt", text)
+        self.assertNotIn("main.txt", text)
+
     def test_diff_is_head_based_and_identifies_untracked_without_reading_contents(self):
         self.repository()
         (self.repo / "tracked.txt").write_text("one\nchanged\n", encoding="utf-8")

@@ -48,9 +48,10 @@ AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
 EDITORS = ("auto", *(spec[0] for spec in ProjectState.EDITOR_SPECS))
 EDITOR_LABELS = {"auto": "Automatic", **{spec[0]: spec[1] for spec in ProjectState.EDITOR_SPECS}}
-ENTRIES = ("editor", "terminal", "changes", "commit", "pr", "subagents", "scripts", "servers", "tasks")
+ENTRIES = ("editor", "terminal", "changes", "commit", "history", "pr", "subagents", "scripts", "servers", "tasks")
 ADDED_ENTRIES_IN_PREFERENCES_V3 = ("pr",)
-DEFAULT_PREFERENCES = {"v": 3, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
+ADDED_ENTRIES_IN_PREFERENCES_V4 = ("history",)
+DEFAULT_PREFERENCES = {"v": 4, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
 
 
 def digest(value):
@@ -444,6 +445,11 @@ def lock_file(state, name="watch.lock"):
     return open_private(state / name, os.O_RDWR | os.O_CREAT)
 
 
+def _selected_entries(selected, additions):
+    enabled = set(selected).union(additions)
+    return [entry for entry in ENTRIES if entry in enabled]
+
+
 def read_preferences(state, *, ensure_file=False):
     try:
         value = read_json(state / PREFERENCES_NAME)
@@ -451,23 +457,25 @@ def read_preferences(state, *, ensure_file=False):
         value = DEFAULT_PREFERENCES
         changed = True
     else:
-        if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] not in (1, 2, 3)
+        version = value.get("v")
+        if (set(value) != set(DEFAULT_PREFERENCES) or type(version) is not int or version not in (1, 2, 3, 4)
                 or value["editor"] not in EDITORS
                 or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
                        for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
             raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
-        changed = value["v"] in (1, 2)
-        if value["v"] == 1:
+        changed = version in (1, 2, 3)
+        if version == 1:
             # Enable newly supported agents and entries without resetting any existing choice.
             enabled_agents = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
-            enabled_entries = set(value["entries"]).union(ADDED_ENTRIES_IN_PREFERENCES_V3)
-            value = dict(value, v=3,
+            value = dict(value, v=4,
                          autoShow=[agent for agent in AGENTS if agent in enabled_agents],
-                         entries=[entry for entry in ENTRIES if entry in enabled_entries])
-        elif value["v"] == 2:
-            enabled_entries = set(value["entries"]).union(ADDED_ENTRIES_IN_PREFERENCES_V3)
-            value = dict(value, v=3,
-                         entries=[entry for entry in ENTRIES if entry in enabled_entries])
+                         entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
+        elif version == 2:
+            value = dict(value, v=4,
+                         entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
+        elif version == 3:
+            value = dict(value, v=4,
+                         entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V4))
     # The interactive editor also reads this file directly. Persist under its lock.
     if ensure_file and changed:
         atomic_json(state, PREFERENCES_NAME, value)
@@ -625,6 +633,8 @@ class ProjectSlot:
             return snapshot
         if kind == "diff":
             return project.diff()
+        if kind == "show-commit":
+            return project.show_commit(request.get("id"))
         if kind == "commit":
             return project.commit(request.get("message"))
         if kind == "run-script":
@@ -1280,16 +1290,18 @@ class Watcher:
                 else:
                     slot.pr_force = True
                 return
-            if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
+            if action not in ("diff", "show-commit", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
                               "close-task", "stop-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
                 raise ValueError("unknown project action")
-            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task"):
+            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task", "show-commit"):
                 if action == "open-url":
                     rows = slot.snapshot.get("servers", [])
                 elif action == "stop-task":
                     rows = slot.snapshot.get("agentTasks", [])
                 elif action == "open-agent-task":
                     rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("subagents", [])]
+                elif action == "show-commit":
+                    rows = slot.snapshot.get("history") or []
                 else:
                     rows = slot.snapshot.get("scripts", [])
                 if not isinstance(request.get("id"), str) or not any(row.get("id") == request["id"] for row in rows):
@@ -1330,6 +1342,9 @@ class Watcher:
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": {
                                 "type": "draft-input", "text": result["text"], "notice": result["notice"]}})
+                    elif kind == "show-commit":
+                        self.emit({"type": "response", "root": key, "event": {
+                            "type": "diff", "title": result["title"], "text": text(result["text"], 120000)}})
                     elif kind != "close-task":
                         self.emit({"type": "response", "root": key, "event": {
                             "type": "diff" if kind == "diff" else "notice", "text": text(result, 120000 if kind == "diff" else 2000)}})

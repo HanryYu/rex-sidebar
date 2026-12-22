@@ -169,6 +169,16 @@ def _text(value):
                    for c in str(value))
 
 
+_COMMIT = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+
+def _clip(value, limit):
+    value = _text(value).replace("\n", " ").strip()
+    if len(value) <= limit:
+        return value
+    return value[:limit - 1].rstrip() + "…"
+
+
 def _identity(*parts):
     return hashlib.sha256("\0".join(parts).encode("utf-8", "surrogateescape")).hexdigest()[:24]
 
@@ -227,6 +237,7 @@ class ProjectState:
     COMMAND_TIMEOUT = 4
     SUPERVISOR_INTERVAL = 15
     DIFF_LIMIT = 512 * 1024
+    HISTORY_LIMIT = 30
     SCRIPT_SCAN_LIMIT = 4096
     TASK_TAIL_LIMIT = 96 * 1024
     REFRESH_INTERVAL = PROJECT_REFRESH_INTERVAL
@@ -1332,6 +1343,52 @@ class ProjectState:
                     break
                 text += line
         return _text(text)
+
+    def _history(self, limit):
+        result = self._git("log", "-n", str(limit), "--pretty=format:%H%x1f%s%x1e", allowed=(0, 128))
+        if result.returncode:
+            return []
+        commits = []
+        for record in result.stdout.decode("utf-8", "replace").split("\x1e"):
+            record = record.strip("\r\n")
+            if not record:
+                continue
+            sha, separator, subject = record.partition("\x1f")
+            sha = sha.strip()
+            if not separator or _COMMIT.fullmatch(sha) is None:
+                continue
+            subject = _text(subject).replace("\n", " ").strip() or sha[:7]
+            commits.append({"id": sha, "short": sha[:7], "subject": subject})
+        return commits
+
+    def show_commit(self, sha):
+        if not isinstance(sha, str) or _COMMIT.fullmatch(sha) is None:
+            raise ProjectError("提交哈希无效")
+        if not self._repository():
+            raise ProjectError("当前目录不是 Git 仓库")
+        kind = self._git("cat-file", "-t", "--", sha, allowed=(0, 128))
+        if kind.returncode or kind.stdout.strip() != b"commit":
+            raise ProjectError("不是提交")
+        subject = _text(self._git("log", "-1", "--pretty=format:%s", sha).stdout.decode("utf-8", "replace"))
+        title = _clip((sha[:7] + " " + subject.replace("\n", " ")).strip(), 80)
+        with tempfile.TemporaryFile() as output:
+            args = ["git", "--no-pager", "show", "-m", "--first-parent", "--no-color", "--no-ext-diff",
+                    "--no-textconv", "--find-renames", "--pretty=format:", sha]
+            try:
+                result = subprocess.run(args, cwd=self.root, env=self._env, stdout=output,
+                                        stderr=subprocess.PIPE, timeout=10)
+            except subprocess.TimeoutExpired as error:
+                raise ProjectError("Git show 超时（10s）") from error
+            except OSError as error:
+                raise ProjectError(_text(error)) from error
+            if result.returncode:
+                raise ProjectError(_text(result.stderr.decode("utf-8", "replace")))
+            output.seek(0)
+            raw = output.read(self.DIFF_LIMIT + 1)
+        text = raw[:self.DIFF_LIMIT].decode("utf-8", "replace")
+        if len(raw) > self.DIFF_LIMIT:
+            text += "\n[Diff 超过 512KiB，显示已截断]\n"
+        return {"title": title, "text": _text(text)}
 
     def _supervisor_rows(self):
         if self.omp_executable is None:
@@ -2492,7 +2549,8 @@ class ProjectState:
             branch = self._git("symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
             name = _text(branch.stdout.decode("utf-8", "replace").strip()) if branch.returncode == 0 else "detached"
             head, changes, errors = self._changes()
-            cache.value = name, head, changes, errors
+            history = self._history(self.HISTORY_LIMIT)
+            cache.value = name, head, changes, errors, history
             cache.checked_at, cache.expires_at = now, time.monotonic() + 1
             return cache.value
 
@@ -2500,14 +2558,14 @@ class ProjectState:
         snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.cwd),
                     "git": False, "branch": "", "head": "",
                     "changes": {"added": 0, "removed": 0, "files": 0, "staged": 0,
-                                "reference": "HEAD", "entries": []}, "scripts": [], "servers": [],
+                                "reference": "HEAD", "entries": []}, "history": [], "scripts": [], "servers": [],
                     "agentTasks": [], "subagents": []}
         errors = []
         try:
             snapshot["git"] = self._repository()
             snapshot["root"] = _text(self.root)
             if snapshot["git"]:
-                snapshot["branch"], snapshot["head"], snapshot["changes"], git_errors = self._git_summary()
+                snapshot["branch"], snapshot["head"], snapshot["changes"], git_errors, snapshot["history"] = self._git_summary()
                 errors.extend(git_errors)
                 if not snapshot["changes"]["headExists"]:
                     errors.append("HEAD 尚不存在；Changes 相对空树")

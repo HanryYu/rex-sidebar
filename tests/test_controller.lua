@@ -300,6 +300,12 @@ restore.c:event { type = "response", root = "/private/root", event = { type = "d
 local preview = before.preview
 restore.c:event { type = "response", root = "/private/root", event = { type = "diff", text = "+two" } }
 check(before.preview == preview, "subsequent previews reuse one floating pane")
+restore.c:event { type = "response", root = "/private/root", event = { type = "diff", title = "aaaaaaa extend tracked", text = "+line" } }
+local titled
+for _, message in ipairs(restore.messages) do
+  if message.type == "publish" and message.name == "preview.json" then titled = message.data end
+end
+check(titled and titled.title == "aaaaaaa extend tracked", "a commit patch keeps its subject as the diff title")
 restore.request("close-preview", nil, "preview")
 check(not before.preview and restore.view.windows[1].focused_block_id == before.panel, "closing preview returns focus to its panel")
 local orphan = fixture(false)
@@ -458,6 +464,9 @@ for _, provider in ipairs({"omp-cli", "codex", "agy", "pi"}) do
   generic.request("diff")
   check(generic.messages[#generic.messages].type == "project" and
     generic.messages[#generic.messages].request.type == "diff", provider .. " retains Git Changes")
+  generic.request("show-commit")
+  check(generic.messages[#generic.messages].type == "project" and
+    generic.messages[#generic.messages].request.type == "show-commit", provider .. " retains commit history")
   for _, action in ipairs({"run-script", "open-editor"}) do
     generic.request(action)
     check(generic.messages[#generic.messages].type == "project" and
