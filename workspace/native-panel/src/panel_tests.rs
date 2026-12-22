@@ -526,6 +526,16 @@ fn history_lists_commits_and_opens_the_selected_patch() {
 }
 
 #[test]
+fn history_length_defaults_to_30_and_selects_another_size() {
+    let mut f = Fixture::new(40, 48);
+    f.panel = Panel::settings();
+    f.snapshot = json!({"v":5, "autoShow":["claude"], "editor":"auto", "entries":["history"]});
+    f.refresh();
+    assert!(f.screen().contains("● 30 commits"));
+    assert_eq!(f.click("○ 60 commits"), Some(json!({"type":"set-history-limit","id":"60"})));
+}
+
+#[test]
 fn multi_repo_parent_directory_renders_prs_group_folding_and_ids() {
     let mut f = Fixture::new(48, 30);
     f.snapshot["project"]["cwd"] = json!("/workspace/parent");

@@ -147,6 +147,20 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(project.ProjectError):
             self.state.show_commit("not-a-commit")
 
+    def test_history_limit_caps_the_log_and_rejects_other_sizes(self):
+        self.repository()
+        for number in range(2, 17):
+            (self.repo / "tracked.txt").write_text("%s\n" % number, encoding="utf-8")
+            self.git("add", "tracked.txt")
+            self.git("commit", "-m", "commit %s" % number)
+        self.state.invalidate_git()
+        short = self.state.refresh(history_limit=15)["history"]
+        self.assertEqual(len(short), 15)
+        self.assertEqual(short[0]["subject"], "commit 16")
+        self.assertNotIn("initial", [row["subject"] for row in short])
+        self.state.invalidate_git()
+        self.assertEqual(len(self.state.refresh(history_limit=999)["history"]), 16)
+
     def test_show_commit_uses_the_first_parent_of_a_merge(self):
         self.repository()
         self.git("checkout", "-b", "side")

@@ -121,8 +121,8 @@ class PreferencesTests(Fixture):
         previous = {"v": 1, "autoShow": ["agy", "pi"], "editor": "zed", "entries": ["changes"]}
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
-        self.assertEqual(upgraded, {"v": 4, "autoShow": ["claude", "opencode", "pi", "agy"],
-                                   "editor": "zed", "entries": ["changes", "history", "pr"]})
+        self.assertEqual(upgraded, {"v": 5, "autoShow": ["claude", "opencode", "pi", "agy"],
+                                   "editor": "zed", "entries": ["changes", "history", "pr"], "historyLimit": "30"})
         self.assertEqual(worker.read_json(path), upgraded)
         muted = dict(upgraded, autoShow=["opencode", "pi", "agy"])
         private_write(path, muted)
@@ -134,15 +134,30 @@ class PreferencesTests(Fixture):
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
         self.assertEqual(upgraded, {
-            "v": 4,
+            "v": 5,
             "autoShow": ["claude"],
             "editor": "cursor",
             "entries": ["editor", "changes", "history", "pr", "tasks"],
+            "historyLimit": "30",
         })
         self.assertEqual(worker.read_json(path), upgraded)
         disabled_pr = dict(upgraded, entries=["editor", "changes", "tasks"])
         private_write(path, disabled_pr)
         self.assertEqual(worker.read_preferences(self.watcher.state), disabled_pr)
+
+    def test_v4_gains_history_limit_30_and_the_choice_can_change(self):
+        path = self.watcher.state / worker.PREFERENCES_NAME
+        previous = {"v": 4, "autoShow": ["claude"], "editor": "auto", "entries": ["history"]}
+        private_write(path, previous)
+        upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
+        self.assertEqual(upgraded["v"], 5)
+        self.assertEqual(upgraded["historyLimit"], "30")
+        self.assertEqual(upgraded["entries"], ["history"])
+        updated = worker.update_preference(self.watcher.state, "set-history-limit", "60")
+        self.assertEqual(updated["historyLimit"], "60")
+        self.assertEqual(worker.read_json(path)["historyLimit"], "60")
+        with self.assertRaises(ValueError):
+            worker.update_preference(self.watcher.state, "set-history-limit", "45")
 
 
 class SecurityTests(Fixture):

@@ -238,6 +238,7 @@ class ProjectState:
     SUPERVISOR_INTERVAL = 15
     DIFF_LIMIT = 512 * 1024
     HISTORY_LIMIT = 30
+    HISTORY_CHOICES = (15, 30, 60, 100)
     SCRIPT_SCAN_LIMIT = 4096
     TASK_TAIL_LIMIT = 96 * 1024
     REFRESH_INTERVAL = PROJECT_REFRESH_INTERVAL
@@ -2534,9 +2535,9 @@ class ProjectState:
         if self._checkout_git is not None:
             self._checkout_git.dirty_at = time.monotonic()
 
-    def _git_summary(self):
+    def _git_summary(self, history_limit):
         key = (self.root, self._env["XDG_CONFIG_HOME"], self._env.get("PATH"),
-               tuple(sorted((k, v) for k, v in self._env.items() if k.startswith("GIT_"))))
+               tuple(sorted((k, v) for k, v in self._env.items() if k.startswith("GIT_"))), history_limit)
         with _git_cache_guard:
             cache = _git_cache.get(key)
             if cache is None:
@@ -2549,12 +2550,14 @@ class ProjectState:
             branch = self._git("symbolic-ref", "--quiet", "--short", "HEAD", allowed=(0, 1))
             name = _text(branch.stdout.decode("utf-8", "replace").strip()) if branch.returncode == 0 else "detached"
             head, changes, errors = self._changes()
-            history = self._history(self.HISTORY_LIMIT)
+            history = self._history(history_limit)
             cache.value = name, head, changes, errors, history
             cache.checked_at, cache.expires_at = now, time.monotonic() + 1
             return cache.value
 
-    def refresh(self, preferred_editor="auto"):
+    def refresh(self, preferred_editor="auto", history_limit=None):
+        if history_limit not in self.HISTORY_CHOICES:
+            history_limit = self.HISTORY_LIMIT
         snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.cwd),
                     "git": False, "branch": "", "head": "",
                     "changes": {"added": 0, "removed": 0, "files": 0, "staged": 0,
@@ -2565,7 +2568,7 @@ class ProjectState:
             snapshot["git"] = self._repository()
             snapshot["root"] = _text(self.root)
             if snapshot["git"]:
-                snapshot["branch"], snapshot["head"], snapshot["changes"], git_errors, snapshot["history"] = self._git_summary()
+                snapshot["branch"], snapshot["head"], snapshot["changes"], git_errors, snapshot["history"] = self._git_summary(history_limit)
                 errors.extend(git_errors)
                 if not snapshot["changes"]["headExists"]:
                     errors.append("HEAD 尚不存在；Changes 相对空树")

@@ -560,6 +560,14 @@ impl Panel {
                     Some(Action::id(action, id)), None);
             }
         }
+        rows.plain("", Role::Text, "gap:historyLimit");
+        rows.plain("History length", Role::Heading, "historyLimit");
+        let selected = self.snapshot.get("historyLimit").and_then(Value::as_str).unwrap_or("30");
+        for id in ["15", "30", "60", "100"] {
+            let marker = if selected == id { "●" } else { "○" };
+            rows.add(format!("{marker} {id} commits"), Role::Text, format!("historyLimit:{id}"),
+                Some(Action::id("set-history-limit", id)), None);
+        }
         rows.0
     }
 

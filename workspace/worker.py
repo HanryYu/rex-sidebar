@@ -51,7 +51,9 @@ EDITOR_LABELS = {"auto": "Automatic", **{spec[0]: spec[1] for spec in ProjectSta
 ENTRIES = ("editor", "terminal", "changes", "commit", "history", "pr", "subagents", "scripts", "servers", "tasks")
 ADDED_ENTRIES_IN_PREFERENCES_V3 = ("pr",)
 ADDED_ENTRIES_IN_PREFERENCES_V4 = ("history",)
-DEFAULT_PREFERENCES = {"v": 4, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
+HISTORY_LIMITS = ("15", "30", "60", "100")
+DEFAULT_PREFERENCES = {"v": 5, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES),
+                       "historyLimit": "30"}
 
 
 def digest(value):
@@ -458,24 +460,31 @@ def read_preferences(state, *, ensure_file=False):
         changed = True
     else:
         version = value.get("v")
-        if (set(value) != set(DEFAULT_PREFERENCES) or type(version) is not int or version not in (1, 2, 3, 4)
+        expected = set(DEFAULT_PREFERENCES)
+        if version in (1, 2, 3, 4):
+            expected = expected - {"historyLimit"}
+        if (set(value) != expected or type(version) is not int or version not in (1, 2, 3, 4, 5)
                 or value["editor"] not in EDITORS
+                or (version == 5 and value["historyLimit"] not in HISTORY_LIMITS)
                 or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
                        for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
             raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
-        changed = version in (1, 2, 3)
+        changed = version in (1, 2, 3, 4)
+        limit = DEFAULT_PREFERENCES["historyLimit"]
         if version == 1:
             # Enable newly supported agents and entries without resetting any existing choice.
             enabled_agents = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
-            value = dict(value, v=4,
+            value = dict(value, v=5, historyLimit=limit,
                          autoShow=[agent for agent in AGENTS if agent in enabled_agents],
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 2:
-            value = dict(value, v=4,
+            value = dict(value, v=5, historyLimit=limit,
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 3:
-            value = dict(value, v=4,
+            value = dict(value, v=5, historyLimit=limit,
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V4))
+        elif version == 4:
+            value = dict(value, v=5, historyLimit=limit)
     # The interactive editor also reads this file directly. Persist under its lock.
     if ensure_file and changed:
         atomic_json(state, PREFERENCES_NAME, value)
@@ -489,6 +498,8 @@ def update_preference(state, kind, item):
         previous = read_preferences(state, ensure_file=True)
         if kind == "set-editor" and item in EDITORS:
             current = dict(previous, editor=item)
+        elif kind == "set-history-limit" and item in HISTORY_LIMITS:
+            current = dict(previous, historyLimit=item)
         elif ((kind == "toggle-auto" and item in AGENTS)
               or (kind == "toggle-entry" and item in ENTRIES)):
             field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
@@ -628,7 +639,7 @@ class ProjectSlot:
         project = self.project
         if kind == "refresh":
             prefs = self.preferences
-            snapshot = project.refresh(prefs["editor"])
+            snapshot = project.refresh(prefs["editor"], int(prefs["historyLimit"]))
             snapshot["entries"] = prefs["entries"]
             return snapshot
         if kind == "diff":
