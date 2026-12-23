@@ -147,6 +147,11 @@ return function(options)
         end,
     })
 
+    -- Rex Server 1.1+ pure Lua custom block plugin (gracefully skipped on Rex 1.0.x).
+    if type(rex.plugin) == "table" or type(rex.plugin) == "function" then
+        rex.plugin({ name = "com.hanryyu.rexsidebar", module = "rex_sidebar_block" })
+    end
+
     -- The worker launches the all-session watcher under its singleton lock.
     -- A detached launcher survives the return from this configuration load.
     local handle, err = rex.exec.start(command(

@@ -66,6 +66,19 @@ end
 rex.on("block_closed", function(ctx, ev)
   if controller and not stopping then controller:block_closed(ctx.session_id, ev.block_id) end
 end)
+rex.on("block_event", function(ctx, ev)
+  if not controller or stopping or type(ev) ~= "table" then return end
+  if ev.creator_name ~= "com.hanryyu.rexsidebar.panel" and ev.creator_name ~= "com.hanryyu.rexsidebar" then return end
+  local kind = ev.event or ev.type
+  if kind ~= "sidebar_action" then return end
+  local raw = type(ev.payload) == "table" and ev.payload.payload or nil
+  if type(raw) ~= "string" or raw == "" then return end
+  local ok, action = pcall(rex.json.decode, raw)
+  if ok and type(action) == "table" then
+    local call_ok, err = pcall(controller.sidebar_block_action, controller, ctx.session_id, ev.block_id, action)
+    if not call_ok then log(err) end
+  end
+end)
 rex.on("session_view_changed", function(ctx)
   if controller and not stopping then
     local ok, err = pcall(controller.layout_changed, controller, ctx.session_id)

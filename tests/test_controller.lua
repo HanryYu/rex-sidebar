@@ -974,4 +974,37 @@ do
     "select-pr from preview forwards to project worker when PR preview is open")
 end
 
+-- Rex 1.1 pure Lua custom block mode vs Rex 1.0 terminal fallback.
+do
+  local lua_f = fixture(false)
+  local orig_call = lua_f.api.call
+  local refreshed = 0
+  lua_f.api.call = function(method, args)
+    if method == "block_creator.list" then
+      return { creators = { { name = "com.hanryyu.rexsidebar", flavors = { { flavor = "com.hanryyu.rexsidebar.panel" } } } } }
+    end
+    return orig_call(method, args)
+  end
+  local orig_block_call = lua_f.api.block.call
+  lua_f.api.block.call = function(creator, method, args)
+    if creator == "com.hanryyu.rexsidebar.panel" and method == "refresh" then
+      refreshed = refreshed + 1
+      return { ok = true }
+    end
+    return orig_block_call(creator, method, args)
+  end
+  lua_f.update()
+  local st = lua_f.state()
+  local spec = lua_f.c:layout("panel", st, "Sidebar")
+  check(spec.block.flavor == "com.hanryyu.rexsidebar.panel" and spec.block.options.root == "/private/root",
+    "Rex 1.1 with registered Lua custom block uses com.hanryyu.rexsidebar.panel flavor")
+  check(st.panel_kind == "lua", "panel_kind is recorded as lua")
+  lua_f.c:sidebar_block_action(st.source.session, st.panel, { type = "diff" })
+  local last_msg = lua_f.messages[#lua_f.messages]
+  check(last_msg.type == "project" and last_msg.request and last_msg.request.type == "diff",
+    "sidebar_block_action forwards Lua custom block events into Controller:request")
+  lua_f.c:event {type = "project", root = "/private/root", project = { cwd = "/project", git = true }}
+  check(refreshed >= 1, "view.json publish pushes instant refresh to Lua custom block")
+end
+
 print("Lua controller behavior checks passed")

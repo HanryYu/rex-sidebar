@@ -2,6 +2,7 @@
 local Controller = {}
 Controller.__index = Controller
 local terminal = "com.superlogical.terminal"
+local lua_panel_block = "com.hanryyu.rexsidebar.panel"
 local terminal_ratio = 5 / 6
 local restore_sweep_delay = 6
 local idle_shells = {
@@ -286,6 +287,10 @@ function Controller:write(state, name, data)
   if state.serialized[name] == encoded then return end
   state.serialized[name] = encoded
   self:emit(state, "publish", { name = name, data = data })
+  if name == "view.json" and state.panel and state.panel_kind == "lua" and self.api.block and self.api.block.call then
+    pcall(self.api.block.call, lua_panel_block, "refresh", {
+      session_id = state.source.session, block_id = state.panel })
+  end
 end
 
 local function companion_kind(label, process)
@@ -576,6 +581,33 @@ function Controller:valid_anchor(state)
   error("The anchor pane does not belong to this conversation; no layout was changed", 0)
 end
 
+function Controller:supports_lua_panel()
+  local mode = (os.getenv("REX_SIDEBAR_BLOCK_MODE") or "auto"):lower()
+  if mode == "terminal" then return false end
+  if self.lua_panel_supported ~= nil then return self.lua_panel_supported end
+  local ok, result = pcall(self.api.call, "block_creator.list", {})
+  if not ok or type(result) ~= "table" then
+    self.lua_panel_supported = false
+    return false
+  end
+  for _, creator in ipairs(result.creators or {}) do
+    if type(creator) == "table" then
+      if creator.name == lua_panel_block then
+        self.lua_panel_supported = true
+        return true
+      end
+      for _, flavor in ipairs(creator.flavors or {}) do
+        if type(flavor) == "table" and (flavor.flavor == lua_panel_block or flavor.name == lua_panel_block) then
+          self.lua_panel_supported = true
+          return true
+        end
+      end
+    end
+  end
+  self.lua_panel_supported = false
+  return false
+end
+
 function Controller:layout(program, state, label)
   if program == "detail" then
     if (state.source.provider or "omp") ~= "omp" then error("Native details require native OMP", 0) end
@@ -583,6 +615,12 @@ function Controller:layout(program, state, label)
       options = { shell = "none", cwd = effective_cwd(state),
         command = { state.source.ompExecutable, "rex-view", "--root", state.root, "--module", self.module } } }
   end
+  if program == "panel" and self:supports_lua_panel() then
+    state.panel_kind = "lua"
+    return self.api.layout.block { flavor = lua_panel_block, label = label,
+      options = { root = state.root } }
+  end
+  if program == "panel" then state.panel_kind = "terminal" end
   return self.api.layout.block { flavor = terminal .. ".shell", label = label,
     options = { shell = "none", cwd = effective_cwd(state),
       command = { self.module .. "/tui-entry", program, state.root, "request",
@@ -722,7 +760,14 @@ function Controller:is_reclaimable_observer(session, block_id, opts)
   opts = opts or {}
   local ok, process = pcall(self.api.block.call, terminal, "process", {
     session_id = session, block_id = block_id })
-  if not ok or type(process) ~= "table" then return false end
+  if not ok or type(process) ~= "table" then
+    if opts.allow_stale_panel then
+      local lua_ok, lua_state = pcall(self.api.block.call, lua_panel_block, "state", {
+        session_id = session, block_id = block_id })
+      if lua_ok and type(lua_state) == "table" then return true end
+    end
+    return false
+  end
   if is_idle_shell_process(process) then return true end
   local fg = proc_name(process.foreground)
   if opts.allow_stale_panel and (fg == "rex-workspace-panel" or fg == "tui-entry") then
@@ -1449,6 +1494,16 @@ function Controller:request(event)
     else error("Unknown workspace action", 0) end
   end)
   if not ok then self:notice(state, err, true) end
+end
+
+function Controller:sidebar_block_action(session_id, block_id, action)
+  if type(action) ~= "table" or type(action.type) ~= "string" then return end
+  for _, state in pairs(self.roots) do
+    if state.source and state.source.session == session_id and state.panel == block_id then
+      self:request({ root = state.root, view = "panel", request = action })
+      return
+    end
+  end
 end
 
 function Controller:gone(root)
