@@ -1,3 +1,4 @@
+mod clipboard;
 mod detail;
 mod diff;
 mod diff_content;
@@ -90,6 +91,15 @@ impl View {
             Self::Diff(view) => view.event(event),
             Self::Task(view) => view.event(event),
             Self::Pr(view) => view.event(event),
+        }
+    }
+
+    fn take_copy(&mut self) -> Option<String> {
+        match self {
+            Self::Panel(view) => view.take_copy(),
+            Self::Diff(view) => view.take_copy(),
+            Self::Task(view) => view.take_copy(),
+            Self::Pr(view) => view.take_copy(),
         }
     }
 
@@ -360,7 +370,11 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
                 updated
             }
             Message::Input(event) if !closing => {
-                if let Some(action) = view.event(event) {
+                let action = view.event(event);
+                if let Some(copied) = view.take_copy() {
+                    let _ = clipboard::write_osc52(&mut io::stdout(), &copied);
+                }
+                if let Some(action) = action {
                     let exit = matches!(action["type"].as_str(), Some("hide" | "close-preview" | "close-settings"));
                     if let Some(actions) = &actions {
                         if action["type"].as_str() == Some("hide") && matches!(mode, Some(Mode::Observer)) { break; }

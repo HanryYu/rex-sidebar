@@ -88,6 +88,18 @@ local function agent_of(state, key)
   end
 end
 
+local function effective_cwd(state)
+  local project = type(state.project) == "table" and state.project or nil
+  if project and project.cwdMissing == true then
+    local home = os.getenv("HOME")
+    return (type(home) == "string" and home ~= "") and home or "/"
+  end
+  if project and type(project.cwd) == "string" and project.cwd ~= "" then
+    return project.cwd
+  end
+  return state.source.main.cwd
+end
+
 local function window_label(state)
   local main = state.source.main
   local label = type(main.title) == "string" and main.title:match("^%s*(.-)%s*$") or ""
@@ -248,7 +260,7 @@ function Controller:open_terminal(state)
     local created = self:call("session.new_split", { session_id = state.source.session,
       anchor_id = state.source.anchor, direction = "vertical", side = "after", ratio = terminal_ratio, focus = false,
       layout = self.api.layout.block { flavor = terminal .. ".shell", label = "Terminal",
-        options = { cwd = state.source.main.cwd } } })
+        options = { cwd = effective_cwd(state) } } })
     state.project_terminal = created.block_ids[1]
     -- The GUI may mount the terminal with its equal-split default.
     state.terminal_settle_until = os.time() + 3
@@ -568,11 +580,11 @@ function Controller:layout(program, state, label)
   if program == "detail" then
     if (state.source.provider or "omp") ~= "omp" then error("Native details require native OMP", 0) end
     return self.api.layout.block { flavor = terminal .. ".shell", label = label,
-      options = { shell = "none", cwd = state.source.main.cwd,
+      options = { shell = "none", cwd = effective_cwd(state),
         command = { state.source.ompExecutable, "rex-view", "--root", state.root, "--module", self.module } } }
   end
   return self.api.layout.block { flavor = terminal .. ".shell", label = label,
-    options = { shell = "none", cwd = state.source.main.cwd,
+    options = { shell = "none", cwd = effective_cwd(state),
       command = { self.module .. "/tui-entry", program, state.root, "request",
         self.python, "-B", self.module .. "/worker.py", "request", "--root", state.root,
         "--module", self.module, "--state-dir", self.state_dir,

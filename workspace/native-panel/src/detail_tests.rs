@@ -436,3 +436,62 @@ fn subagent_conversation_renders_parent_followups_subagent_replies_and_reports()
     assert!(all_text.contains("10:00:20  ▸ Subagent → Parent"));
     assert!(all_text.contains("  Ready to merge."));
 }
+
+#[test]
+fn subagent_popup_copies_full_conversation_latest_reply_and_header_button() {
+    use crossterm::event::MouseButton;
+    let mut fixture = Fixture::new(80, 20);
+    fixture.receive(json!({"task": {
+        "id": "agy-sub-copy",
+        "label": "Copy Tester",
+        "kind": "subagent",
+        "state": "done",
+        "elapsed": "00:35",
+        "command": "Inspect the deleted worktree error and explain why.",
+        "steps": [
+            {"title": "Inspect launcher.py", "status": "done"},
+            {"title": "Verify fix", "status": "in_progress"}
+        ],
+        "events": [
+            {"time": "10:00:01", "kind": "reply", "text": "▸ Intermediate update."},
+            {"time": "10:00:05", "kind": "message", "text": "← Parent: Follow up question"},
+            {"time": "10:00:10", "kind": "report", "target": "Parent", "text": "▸ Final unwrapped answer.\nLine 2 of answer."}
+        ],
+        "text": "fallback"
+    }}));
+
+    // Top-right [y Copy] button is rendered on row 0.
+    assert!(fixture.lines()[0].contains("[y Copy]"));
+
+    // Pressing 'y' copies full unwrapped conversation + prompt + steps.
+    assert_eq!(fixture.key(KeyCode::Char('y')), None);
+    let full = fixture.view.take_copy().expect("full copy payload");
+    assert!(full.contains("## Prompt\nInspect the deleted worktree error and explain why."));
+    assert!(full.contains("✓ Inspect launcher.py"));
+    assert!(full.contains("10:00:05  ← Parent\nFollow up question"));
+    assert!(full.contains("10:00:10  ▸ Subagent → Parent\nFinal unwrapped answer.\nLine 2 of answer."));
+    assert!(fixture.screen().contains("Copied conversation to clipboard"));
+
+    // Pressing 'Y' copies only the latest reply/report body.
+    assert_eq!(fixture.key(KeyCode::Char('Y')), None);
+    let latest = fixture.view.take_copy().expect("latest reply payload");
+    assert_eq!(latest, "Final unwrapped answer.\nLine 2 of answer.");
+    assert!(fixture.screen().contains("Copied latest reply to clipboard"));
+
+    // Clicking [y Copy] on row 0 triggers full copy.
+    let btn_col = fixture.lines()[0].find("[y Copy]").unwrap() as u16;
+    assert_eq!(fixture.event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: btn_col + 2,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    })), None);
+    assert_eq!(fixture.event(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Up(MouseButton::Left),
+        column: btn_col + 2,
+        row: 0,
+        modifiers: KeyModifiers::NONE,
+    })), None);
+    let clicked = fixture.view.take_copy().expect("header button copy payload");
+    assert!(clicked.contains("## Conversation"));
+}

@@ -189,6 +189,28 @@ class Launchers(unittest.TestCase):
         self.assertIn("unsafe source", errors.getvalue())
         self.assertNotIn("REX_SESSION", call[2])
 
+    def test_deleted_cwd_never_blocks_cli_launch_and_uses_pwd_or_home_fallback(self):
+        deleted = "/Users/henry/.codex/worktrees/a05a/jobright-autofill-mcp"
+        with mock.patch.object(launcher.os, "getcwd", side_effect=FileNotFoundError(2, "No such file or directory")):
+            call, _, _ = self.execute(
+                "agy",
+                ["--conversation=747234b0-8aaf-4fae-855d-8af01f6d8429"],
+                environment={"REX_BLOCK": ANCHOR, "PWD": deleted, "PATH": ":" + str(Path(BINARY).parent)},
+            )
+        self.assertEqual(call[0], BINARY)
+        self.assertEqual(call[1], [BINARY, "--conversation=747234b0-8aaf-4fae-855d-8af01f6d8429"])
+        self.assertEqual(worker.read_json(self.source())["main"]["cwd"], deleted)
+
+        # Even without PWD and with a relative PATH segment, native_binary & exec still succeed.
+        with mock.patch.object(launcher.os, "getcwd", side_effect=FileNotFoundError(2, "No such file or directory")), \
+                mock.patch.dict(os.environ, {"PATH": ":" + str(Path(BINARY).parent)}, clear=True):
+            self.assertEqual(launcher.native_binary(Path(BINARY).name), BINARY)
+        with mock.patch.object(launcher.os, "getcwd", side_effect=FileNotFoundError(2, "No such file or directory")):
+            call2, _, _ = self.execute("agy", ["--conversation=747234b0-8aaf-4fae-855d-8af01f6d8429"],
+                                       environment={"REX_BLOCK": ANCHOR})
+        self.assertEqual(call2[0], BINARY)
+        self.assertEqual(worker.read_json(self.source())["main"]["cwd"], str(Path.home()))
+
     def test_missing_native_is_a_visible_127(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors:
             code = launcher.main([*self.base, "--codex-bin", str(self.directory / "missing"), "codex", "--version"])

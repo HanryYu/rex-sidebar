@@ -734,3 +734,29 @@ fn pr_card_uses_semantic_colors_readable_title_full_card_click_and_colored_chang
     assert!(f.screen().contains("#43 · Open"));
     assert!(f.screen().contains("New open PR"));
 }
+
+#[test]
+fn sidebar_error_banner_and_y_key_copy_full_unwrapped_message() {
+    let mut f = Fixture::new(42, 40);
+    let long_error = "工作目录不存在: /Users/henry/.codex/worktrees/a05a/jobright-autofill-mcp";
+    f.snapshot["project"]["error"] = json!(long_error);
+    f.refresh();
+    assert!(f.screen().contains("/Users/henry/"));
+
+    // Clicking any wrapped line of the error banner copies the full unwrapped message.
+    assert_eq!(f.click("/Users/henry/"), None);
+    assert_eq!(f.panel.take_copy().as_deref(), Some(long_error));
+    assert!(f.lines().last().unwrap().contains("Copied error to clipboard"));
+
+    // Pressing 'y' also copies the active project error.
+    assert_eq!(f.key(KeyCode::Char('y')), None);
+    assert_eq!(f.panel.take_copy().as_deref(), Some(long_error));
+
+    // Clicking an active error notice in the footer copies that notice too.
+    f.panel.report("Show Sidebar could not be completed", true);
+    f.redraw();
+    let footer_row = (f.lines().len() - 1) as u16;
+    assert_eq!(f.click_at(footer_row, 2), None);
+    assert_eq!(f.panel.take_copy().as_deref(), Some("Show Sidebar could not be completed"));
+    assert!(f.lines().last().unwrap().contains("Copied error to clipboard"));
+}

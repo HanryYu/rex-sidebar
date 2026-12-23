@@ -646,7 +646,7 @@ class PullRequestObserver:
         return ""
 
     @staticmethod
-    def _run_gh(args, root, env, timeout=GH_TIMEOUT):
+    def _run_gh(args, root, env, timeout=GH_TIMEOUT, *, allow_cwd_fallback=False):
         gh_env = dict(env, GH_PROMPT_DISABLED="1", NO_COLOR="1")
         kwargs = dict(
             env=gh_env,
@@ -657,7 +657,14 @@ class PullRequestObserver:
         )
         if root:
             kwargs["cwd"] = root
-        return subprocess.run(args, **kwargs)
+        try:
+            return subprocess.run(args, **kwargs)
+        except FileNotFoundError:
+            if allow_cwd_fallback and root and not os.path.isdir(root):
+                home = str(Path.home())
+                kwargs["cwd"] = home if os.path.isdir(home) else "/"
+                return subprocess.run(args, **kwargs)
+            raise
 
     def _viewer_login(self, hostname, env):
         """Resolve the authenticated gh username for `hostname` from hosts.yml (or cached gh api for token auth)."""
@@ -717,7 +724,7 @@ class PullRequestObserver:
         cmd += ["user", "--jq", ".login"]
         login = ""
         try:
-            res = self._run_gh(cmd, None, env, timeout=4)
+            res = self._run_gh(cmd, None, env, timeout=4, allow_cwd_fallback=True)
             if res.returncode == 0:
                 login = res.stdout.decode("utf-8", "replace").strip().splitlines()[0].strip() if res.stdout else ""
         except (OSError, subprocess.TimeoutExpired, IndexError):
@@ -746,7 +753,7 @@ class PullRequestObserver:
             "-F", f"number={number}",
         ]
         try:
-            res = self._run_gh(gql_cmd, root, env)
+            res = self._run_gh(gql_cmd, root, env, allow_cwd_fallback=True)
             if res.returncode == 0:
                 payload = json.loads(res.stdout.decode("utf-8", "replace"))
                 if isinstance(payload, dict) and not payload.get("errors"):
@@ -758,7 +765,7 @@ class PullRequestObserver:
         if hostname and hostname.lower() != "github.com":
             rest_cmd += ["--hostname", hostname]
         try:
-            res = self._run_gh(rest_cmd, root, env)
+            res = self._run_gh(rest_cmd, root, env, allow_cwd_fallback=True)
             if res.returncode == 0:
                 payload = json.loads(res.stdout.decode("utf-8", "replace"))
                 return _parse_rest_threads(payload, pr_url), True
@@ -959,6 +966,10 @@ class PullRequestObserver:
             res = self._run_gh(cmd, root, env)
         except subprocess.TimeoutExpired:
             return None, f"gh pr view timed out ({GH_TIMEOUT}s)"
+        except FileNotFoundError as error:
+            if root and not os.path.isdir(root):
+                return None, None
+            return None, f"gh pr view failed: {_text(error)}"
         except OSError as error:
             return None, f"gh pr view failed: {_text(error)}"
         if res.returncode != 0:
@@ -979,7 +990,7 @@ class PullRequestObserver:
     def _fetch_url_raw(self, pr_url, gh_cwd, env):
         cmd = ["gh", "pr", "view", pr_url, "--json", PR_VIEW_FIELDS]
         try:
-            res = self._run_gh(cmd, gh_cwd, env)
+            res = self._run_gh(cmd, gh_cwd, env, allow_cwd_fallback=True)
         except subprocess.TimeoutExpired:
             return None, f"gh pr view timed out ({GH_TIMEOUT}s)"
         except OSError as error:

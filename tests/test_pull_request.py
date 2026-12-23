@@ -885,6 +885,40 @@ class PullRequestObserverTests(unittest.TestCase):
                 self.assertNotIn("https://github.com/beejmaxx/awesome-rex/pull/99", fetched_urls)
                 self.assertIn("https://github.com/beejmaxx/awesome-rex/pull/100", fetched_urls)
 
+    def test_deleted_worktree_cwd_falls_back_for_bound_urls_and_skips_missing_probe_repo(self):
+        deleted_dir = "/tmp/rex-sidebar-definitely-missing-worktree-a05a"
+        pr42 = _sample_pr_json(
+            number=42, title="Worktree PR",
+            url="https://github.com/octo/rex-sidebar/pull/42",
+        )
+        seen_cwds = []
+
+        def fake_run(args, **kwargs):
+            cwd = kwargs.get("cwd")
+            seen_cwds.append((args[:3], cwd))
+            if cwd == deleted_dir:
+                raise FileNotFoundError(2, "No such file or directory", deleted_dir)
+            if args[:3] == ["gh", "pr", "view"]:
+                return _completed(stdout=json.dumps(pr42))
+            if args[:3] == ["gh", "api", "graphql"]:
+                return _completed(stdout=json.dumps({"data": {}}))
+            return _completed(stdout="")
+
+        targets = {
+            "session_token": "sess-deleted-wt",
+            "pr_urls": ["https://github.com/octo/rex-sidebar/pull/42"],
+            "probe_repos": [deleted_dir],
+            "repo_modes": {deleted_dir: "gh_pr"},
+            "wake_at": 10.0,
+            "workspace_cwd": deleted_dir,
+        }
+        with mock.patch.object(pull_request.shutil, "which", return_value="/usr/bin/gh"), \
+             mock.patch.object(pull_request.subprocess, "run", side_effect=fake_run):
+            details = self.observer.fetch_all(targets, self.env, force=True)
+        self.assertEqual([d["key"] for d in details], ["octo/rex-sidebar#42"])
+        self.assertEqual(details[0]["error"], "")
+        self.assertTrue(any(cmd == ["gh", "pr", "view"] and cwd != deleted_dir for cmd, cwd in seen_cwds))
+
 
 if __name__ == "__main__":
     unittest.main()
