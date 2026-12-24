@@ -27,7 +27,7 @@ PYTHON_PAYLOAD = (
     "worker.py", "project.py", "pull_request.py", "path_links.py", "path_opener.py",
     "launcher.py", "enroll.py", "agy_title.py", "agy_tasks.py", "agent_hooks.py",
 )
-LUA_PAYLOAD = ("init.lua", "controller.lua", "watcher.lua", "ui.lua", "unicode.lua", "open-path.lua")
+LUA_PAYLOAD = ("init.lua", "controller.lua", "watcher.lua", "ui.lua", "unicode.lua", "open-path.lua", "block.lua")
 NOTICE_PAYLOAD = ("LICENSE", "NOTICE.md", "LICENSES/Unicode-3.0.txt")
 AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 HOOK_STATUS_MESSAGE = "rex-sidebar"
@@ -289,6 +289,11 @@ def merge_block(original, block, expected=None):
     return original + (b"\n" if original and not original.endswith(b"\n") else b"") + block
 
 
+def block_plugin_shim(prefix):
+    target = str(prefix / "workspace/lua/block.lua")
+    return ("-- Managed by rex-sidebar: " + str(prefix) + "\ndofile(" + json.dumps(target, ensure_ascii=False) + ")\n").encode()
+
+
 def shim(prefix, paths):
     command = [paths["python"], "-B", str(prefix / "workspace/launcher.py"), "--rex", paths["rex"],
                "--state-dir", str(prefix / "state"), "--scan-dir", str(prefix / "sources")]
@@ -465,11 +470,14 @@ def opencode_plugin_source(prefix, paths):
         "    child.unref();\n"
         "  } catch {}\n"
         "}\n\n"
+        "function safeCwd(): string {\n"
+        "  try { return process.cwd(); } catch { return process.env.PWD || process.env.HOME || \"/\"; }\n"
+        "}\n\n"
         "export const RexSidebarPlugin = async ({ directory }: { directory?: string } = {}) => {\n"
         "  if (!process.env.REX_BLOCK) return {};\n"
         "  let rootSession = \"\";\n"
         "  const subagents = new Set<string>();\n"
-        "  const cwd = typeof directory === \"string\" && directory ? directory : process.cwd();\n"
+        "  const cwd = typeof directory === \"string\" && directory ? directory : safeCwd();\n"
         "  return {\n"
         "    event: async ({ event }: { event?: Record<string, unknown> } = {}) => {\n"
         "      const ev = (event || {}) as Record<string, any>;\n"
@@ -566,11 +574,14 @@ def pi_extension_source(prefix, paths, provider):
         "    child.unref();\n"
         "  } catch {}\n"
         "}\n\n"
+        "function safeCwd(): string {\n"
+        "  try { return process.cwd(); } catch { return process.env.PWD || process.env.HOME || \"/\"; }\n"
+        "}\n\n"
         "function meta(ctx: any): Record<string, unknown> {\n"
         "  const sm = ctx?.sessionManager;\n"
         "  const sessionId = sm?.getSessionId?.() || \"\";\n"
         "  const sessionFile = sm?.getSessionFile?.() || \"\";\n"
-        "  const cwd = ctx?.cwd || sm?.getCwd?.() || process.cwd();\n"
+        "  const cwd = ctx?.cwd || sm?.getCwd?.() || safeCwd();\n"
         "  const parent = ctx?.parentSessionId || sm?.getParentSessionId?.() || \"\";\n"
         "  const isSub = ctx?.agent?.kind === \"sub\" || Boolean(parent) || Boolean(ctx?.agentId);\n"
         "  const out: Record<string, unknown> = { session_id: sessionId, cwd };\n"
@@ -690,7 +701,7 @@ def locations(args, current):
     bin_dir, config = Path(paths["bin"]), Path(paths["config"])
     if prefix == bin_dir or prefix in bin_dir.parents or bin_dir in prefix.parents or prefix == config or prefix in config.parents:
         raise InstallError("Prefix, command directory and Rex configuration must not overlap")
-    owned_targets = [config, bin_dir / "rex-sidebar"]
+    owned_targets = [config, config.parent / "rex_sidebar_block.lua", bin_dir / "rex-sidebar"]
     for hook_key in defaults:
         if paths[hook_key]:
             owned_targets.append(Path(paths[hook_key]))
@@ -723,12 +734,14 @@ def install(args, prefix, current, paths):
     command = Path(paths["bin"]) / "rex-sidebar"
     check_owned_file(command, files.get(str(command)))
     config = Path(paths["config"])
+    block_module = config.parent / "rex_sidebar_block.lua"
+    check_owned_file(block_module, files.get(str(block_module)))
     original = read_file(config) or b""
     block = config_block(prefix, paths["python"], paths["rex"])
     updated = merge_block(original, block, current["config_block"].encode() if current else None)
-    edits = {command: (shim(prefix, paths), 0o700), config: (updated, None)}
+    edits = {command: (shim(prefix, paths), 0o700), block_module: (block_plugin_shim(prefix), 0o600), config: (updated, None)}
     edits[owner_path] = (owner_data, 0o600)
-    new_files = {str(command): digest(edits[command][0])}
+    new_files = {str(command): digest(edits[command][0]), str(block_module): digest(edits[block_module][0])}
     hooks = None
     if paths["agy_hooks"]:
         hook_path = Path(paths["agy_hooks"])

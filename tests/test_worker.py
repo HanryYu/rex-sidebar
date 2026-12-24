@@ -1568,6 +1568,163 @@ class PullRequestWorkerTests(Fixture):
             for event in self.events[start:]
         ))
 
+    def test_focus_command_priority_queue_and_dead_root_view_closure(self):
+        slot = self.observe()
+        # Focus false -> true immediately triggers refresh_soon(0) and marks event_woken.
+        self.watcher.command({"type": "focus", "root": str(self.root), "active": False})
+        self.assertFalse(slot.active)
+        slot.refresh_at = time.monotonic() + 100
+        self.watcher.command({"type": "focus", "root": str(self.root), "active": True})
+        self.assertTrue(slot.active)
+        self.assertTrue(slot.event_woken)
+        self.assertLessEqual(slot.refresh_at, time.monotonic() + 0.1)
+
+        # Interactive actions jump ahead of queued background refresh/task-tail.
+        slot.pending.clear()
+        slot.enqueue("refresh")
+        slot.enqueue("diff")
+        self.assertEqual([item[0] for item in slot.pending], ["diff", "refresh"])
+
+        # Dead source root has its view.json marked closed=True so orphaned TUI panels exit.
+        dead_root = self.scan / f"rsv-{os.getuid()}-99999999-{worker.digest('dead-anchor')[:10]}"
+        dead_root.mkdir(mode=0o700)
+        private_write(dead_root / "view.json", {"v": 1, "closed": False, "project": {}})
+        with mock.patch.object(worker, "alive", side_effect=lambda pid: pid != 99999999):
+            self.watcher.scan()
+        self.assertTrue(worker.read_json(dead_root / "view.json")["closed"])
+
+    def test_fs_mutating_post_tool_hooks_wake_state_files(self):
+        import agy_tasks
+        import agent_hooks
+
+        agy_state = {"v": 1, "conversationId": "11111111-1111-4111-8111-111111111111", "tasks": {}}
+        changed = agy_tasks.apply_event(agy_state, "PostToolUse", {
+            "conversationId": "11111111-1111-4111-8111-111111111111",
+            "artifactDirectoryPath": str(self.base),
+            "cwd": str(self.repo),
+            "toolCall": {"id": "e1", "name": "edit_file", "args": {"Path": str(self.repo / "a.py")}},
+        }, now=500.0)
+        self.assertTrue(changed)
+        self.assertEqual(agy_state.get("fsWakeAt"), 500.0)
+
+        hook_state = {"v": 1, "provider": "claude", "sessionId": "s1", "cwd": str(self.repo), "tasks": {}}
+        self.assertTrue(agent_hooks.apply_event(hook_state, "claude", "PostToolUse", {
+            "session_id": "s1", "tool_name": "Edit", "tool_use_id": "ed1",
+            "tool_input": {"file_path": str(self.repo / "a.py")},
+        }, now=510.0))
+        self.assertEqual(hook_state.get("fsWakeAt"), 510.0)
+
+    def test_prefs_and_inspect_cli_helpers(self):
+        import io as pyio
+        from contextlib import redirect_stdout
+
+        state_dir = self.watcher.state
+        buf = pyio.StringIO()
+        with redirect_stdout(buf):
+            code = worker.main(["prefs", "--module", str(HERE), "--state-dir", str(state_dir)])
+        self.assertEqual(code, 0)
+        initial = json.loads(buf.getvalue())
+        self.assertEqual(initial["preferences"]["editor"], "auto")
+        self.assertEqual(initial["agents"], list(worker.AGENTS))
+        self.assertEqual(initial["entries"], list(worker.ENTRIES))
+        self.assertIsInstance(initial["editors"], list)
+
+        # Batch-set autoShow (including empty list) and entries via prefs --set
+        for payload, expected_key, expected_val in (
+            ({"type": "set-editor", "id": "cursor"}, "editor", "cursor"),
+            ({"type": "set-auto", "ids": ["agy", "claude"]}, "autoShow", ["claude", "agy"]),
+            ({"type": "set-auto", "ids": []}, "autoShow", []),
+            ({"type": "set-entries", "ids": ["pr", "editor"]}, "entries", ["editor", "pr"]),
+        ):
+            out = pyio.StringIO()
+            fake_stdin = mock.Mock()
+            fake_stdin.buffer = pyio.BytesIO(json.dumps(payload).encode("utf-8"))
+            with mock.patch.object(worker.sys, "stdin", fake_stdin), redirect_stdout(out):
+                rc = worker.main(["prefs", "--module", str(HERE), "--state-dir", str(state_dir), "--set"])
+            self.assertEqual(rc, 0)
+            updated = json.loads(out.getvalue())["preferences"]
+            self.assertEqual(updated[expected_key], expected_val)
+
+        # inspect returns found=false for unmatched pane
+        out_missing = pyio.StringIO()
+        with redirect_stdout(out_missing):
+            rc = worker.main([
+                "inspect", "--module", str(HERE), "--state-dir", str(state_dir),
+                "--scan-dir", str(self.scan), "--session", "other", "--anchor", "block:none",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(json.loads(out_missing.getvalue())["found"])
+
+        # inspect resolves active workspace via anchor OR managed panel block
+        source = self.source[1]
+        private_write(self.root / "workspace.json", {
+            "v": 2, "controller": "lua", "ompPid": source["pid"],
+            "session": source["session"], "anchor": source["anchor"],
+            "sessionId": source["sessionId"], "panel": "block:panel-9",
+            "hidden": False, "widthOverride": 28,
+        })
+        private_write(self.root / "view.json", {
+            "v": 1,
+            "project": {
+                "cwd": str(self.repo), "branch": "feat/ui", "git": True,
+                "changes": {"files": 2, "staged": 1},
+                "editor": {"id": "cursor", "label": "Cursor", "available": True},
+                "editors": [{"id": "cursor", "label": "Cursor", "category": "editor", "available": True}],
+                "scripts": [{"id": "dev", "label": "Dev", "command": "npm run dev", "interactive": True}],
+            },
+            "scriptPanes": [],
+        })
+        out_found = pyio.StringIO()
+        with redirect_stdout(out_found):
+            rc = worker.main([
+                "inspect", "--module", str(HERE), "--state-dir", str(state_dir),
+                "--scan-dir", str(self.scan), "--session", source["session"], "--anchor", "block:panel-9",
+            ])
+        self.assertEqual(rc, 0)
+        inspected = json.loads(out_found.getvalue())
+        self.assertTrue(inspected["found"])
+        self.assertTrue(inspected["panelOpen"])
+        self.assertEqual(inspected["width"], 28)
+        self.assertEqual(inspected["staged"], 1)
+        self.assertEqual(inspected["scripts"][0]["id"], "dev")
+
+    def test_background_script_detail_exposes_stop_and_restart(self):
+        slot = self.observe()
+        slot.project.set_scripts([
+            {"name": "Sleep", "command": "python3 -c 'import time; print(\"ready\", flush=True); time.sleep(30)'", "cwd": "."},
+        ], 0)
+        slot.snapshot = slot.project.refresh("auto")
+        script_id = slot.snapshot["scripts"][0]["id"]
+        slot.project.run_script(script_id)
+        try:
+            run = slot.project.open_task(script_id)
+            snap = slot.project.task_snapshot(run)
+            self.assertEqual(snap["kind"], "script")
+            self.assertTrue(snap["stoppable"])
+            self.assertTrue(snap["restartable"])
+            self.assertEqual(snap["state"], "running")
+
+            # Restart replaces the running PID with a fresh running process.
+            old_pid = snap["pid"]
+            restarted = slot.project.restart_script_task(script_id)
+            snap2 = slot.project.task_snapshot(restarted)
+            self.assertNotEqual(snap2["pid"], old_pid)
+            self.assertEqual(snap2["state"], "running")
+
+            # Stop terminates the script cleanly, and open_task still opens its detail view after exit.
+            msg = slot.project.stop_task(script_id, force=False)
+            self.assertIn("已发送停止信号", msg)
+            restarted["child"].wait(timeout=3)
+            after_stop = slot.project.task_snapshot(slot.project.open_task(script_id))
+            self.assertFalse(after_stop["stoppable"])
+            self.assertTrue(after_stop["restartable"])
+            self.assertNotEqual(after_stop["state"], "running")
+        finally:
+            try:
+                slot.project.stop_script_task(script_id, force=True)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1112,6 +1112,50 @@ class ServerOwnershipTests(unittest.TestCase):
                 ["fork1", "fork2", "fork3", "origin"],
             )
 
+    def test_deleted_worktree_cwd_reports_single_clean_warning_and_recovers_from_hook_cwd(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            worktree = base / "deleted-worktree"
+            worktree.mkdir()
+            live_repo = base / "live-repo"
+            live_repo.mkdir()
+            hook_dir = base / "hook-state"
+            (hook_dir / "agy-tasks").mkdir(parents=True)
+            anchor = "block:01a29b32-d33a-7659-a54e-e88990536d05"
+
+            state = project.ProjectState(
+                str(worktree), os.getpid(), str(base / "state"),
+                provider="agy", anchor=anchor, hook_state_dir=str(hook_dir),
+            )
+            self.addCleanup(state.close)
+            worktree.rmdir()
+
+            # Refreshing after the worktree is deleted must NOT emit raw [Errno 2] or fail ps/Servers.
+            with mock.patch.object(state, "_can_use_process_cache", return_value=False), \
+                    mock.patch.object(state, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, b"", b"")) as run_mock:
+                snap = state.refresh()
+                script_snap = state.script_snapshot()
+
+            self.assertTrue(snap.get("cwdMissing"))
+            self.assertFalse(snap["git"])
+            self.assertIn("工作目录不存在", snap["error"])
+            self.assertNotIn("Errno 2", snap["error"])
+            self.assertNotIn("Servers:", snap["error"])
+            self.assertEqual(snap["scripts"], [])
+            self.assertEqual(script_snap["scripts"], [])
+            self.assertTrue(any("工作目录不存在" in e for e in script_snap["errors"]))
+            # ps calls received a safe fallback cwd instead of the deleted worktree
+            self.assertTrue(all(call.kwargs.get("cwd") not in (None, str(worktree)) for call in run_mock.call_args_list))
+
+            # Once hook state records an existing cwd, refresh adopts it automatically and clears cwdMissing.
+            hook_file = state._agy_hook_state_path()
+            hook_file.write_text(json.dumps({"v": 1, "cwd": str(live_repo), "tasks": {}}), encoding="utf-8")
+            with mock.patch.object(state, "_servers", return_value=([], [])):
+                recovered = state.refresh()
+            self.assertNotIn("cwdMissing", recovered)
+            self.assertEqual(recovered["cwd"], str(live_repo))
+            self.assertNotIn("error", recovered)
+
 
 if __name__ == "__main__":
     unittest.main()

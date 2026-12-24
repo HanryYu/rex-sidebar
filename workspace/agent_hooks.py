@@ -27,6 +27,10 @@ SUBAGENT_WAKE_TOOLS = frozenset(("followup_task", "send_input", "send_message", 
 SUBAGENT_WAIT_TOOLS = frozenset(("wait_agent", "wait"))
 SUBAGENT_STOP_TOOLS = frozenset(("close_agent", "taskstop", "stop_agent", "manage_subagents"))
 COMMAND_TOOLS = frozenset(("bash", "shell", "shell_command", "exec_command", "run_command", "terminal", "command"))
+FS_MUTATING_TOOLS = frozenset((
+    "edit", "edit_file", "write", "write_file", "multiedit", "multi_edit",
+    "notebookedit", "apply_patch", "patch", "delete_file", "create_file", "remove_file",
+))
 PLAN_TOOLS = frozenset(("todowrite", "todo_write", "update_plan", "update_steps", "taskcreate", "taskupdate"))
 
 MAX_STORED_EVENTS = 80
@@ -605,6 +609,8 @@ def apply_event(state, provider, event, payload, now=None):
                         sub_args["command"] = last_cmd["command"]
                     if last_cmd.get("cwd") and not sub_cwd:
                         sub_cwd = last_cmd["cwd"]
+            if sub_tool_name.lower() in FS_MUTATING_TOOLS or sub_tool_name.lower() in COMMAND_TOOLS:
+                state["fsWakeAt"] = now
             if sub_tool_name.lower() in COMMAND_TOOLS:
                 resp_text = _extract_response_text(payload)
                 cmd_failed = failed
@@ -833,7 +839,10 @@ def apply_event(state, provider, event, payload, now=None):
                     state["updatedAt"] = now
                     _prune_tasks(state, now)
                     return True
-            if pr_changed:
+            fs_mutated = post_tool.lower() in FS_MUTATING_TOOLS or post_tool.lower() in COMMAND_TOOLS
+            if fs_mutated:
+                state["fsWakeAt"] = now
+            if pr_changed or fs_mutated:
                 state["updatedAt"] = now
                 return True
             return False
@@ -897,10 +906,11 @@ def apply_event(state, provider, event, payload, now=None):
                 item["state"] = "done"
                 item["finishedAt"] = now
                 changed = True
+        state["fsWakeAt"] = now
+        state["updatedAt"] = now
         if changed:
-            state["updatedAt"] = now
             _prune_tasks(state, now)
-        return changed
+        return True
 
     state["updatedAt"] = now
     return True

@@ -533,4 +533,27 @@ do
     "adopt reclaims an unrecorded degraded Workspace shell instead of stranding hidden=true")
 end
 
+-- 12. Orphaned frozen rex-workspace-panel from a dead agent is reclaimed in place instead of duplicating.
+do
+  local view = { active_window_id = "work", windows = {
+    { window_id = "work", label = "Work", focused_block_id = "main", layers = {
+      { layer_id = "tiled",
+        blocks = { { block_id = "main", label = "shell" }, { block_id = "zombie-tui", label = "Workspace" } },
+        layout = { split = { direction = "horizontal", ratio = 0.8, before = block("main"), after = block("zombie-tui") } } }
+    } }
+  } }
+  local env = make_env(view, {
+    main = { foreground = { pid = 999 } },
+    ["zombie-tui"] = {
+      child = { pid = 9200, name = "login", path = "/usr/bin/login" },
+      foreground = { pid = 9205, name = "rex-workspace-panel", path = "/Users/henry/.local/share/rex-sidebar/workspace/rex-workspace-panel" },
+      ancestors = { { pid = 9200, name = "login", path = "/usr/bin/login" } },
+    },
+  })
+  env.c:event { type = "source", root = "/private/root-zombie", source = make_source({ pid = 999 }) }
+  local s = env.c.roots["/private/root-zombie"]
+  check(s.panel and s.panel ~= "zombie-tui" and not env.locate("zombie-tui"),
+    "reclaims orphaned rex-workspace-panel beside anchor instead of leaving a frozen duplicate")
+end
+
 print("Rex restore recovery checks passed: " .. tostring(checks.count))

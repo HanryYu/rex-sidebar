@@ -144,12 +144,17 @@ _editors_cache = {}
 _lsof_cache_guard = threading.Lock()
 _lsof_listeners_cache = {"expires_at": 0.0, "by_pid": None}
 _lsof_cwd_cache = {}
-PROJECT_REFRESH_INTERVAL = 12
+ACTIVE_PROJECT_REFRESH_INTERVAL = 4
+PROJECT_REFRESH_INTERVAL = 10
 PROJECT_EVENT_DELAY = 0.15
-PROCESS_CACHE_TTL = 3.0
+PROCESS_CACHE_TTL = 2.0
 EDITORS_CACHE_TTL = 60.0
-LSOF_LISTENERS_TTL = 3.0
+LSOF_LISTENERS_TTL = 2.0
 LSOF_CWD_TTL = 5.0
+_SKIP_WATCH_DIRS = frozenset((
+    ".git", "node_modules", "target", "dist", "build", "__pycache__",
+    ".venv", "venv", ".next", ".turbo", "vendor", "Pods", "DerivedData",
+))
 
 
 def _invalidate_process_caches():
@@ -250,6 +255,7 @@ class ProjectState:
 
     def __init__(self, cwd, omp_pid, state_dir, *, omp_executable=None, command_path=None, agent_dir=None, config_home=None, provider=None, anchor=None, hook_state_dir=None):
         self.cwd = os.path.realpath(cwd)
+        self._initial_cwd = self.cwd
         self.omp_pid = int(omp_pid)
         self.state_dir = Path(state_dir)
         self.omp_executable = omp_executable
@@ -297,6 +303,82 @@ class ProjectState:
         if agent_dir is not None:
             self._env["PI_CODING_AGENT_DIR"] = agent_dir
         self._env["XDG_CONFIG_HOME"] = config_home
+
+    def _safe_cwd(self):
+        if os.path.isdir(self.cwd):
+            return None
+        home = str(Path.home())
+        return home if os.path.isdir(home) else "/"
+
+    def _set_cwd(self, new_cwd):
+        real = os.path.realpath(new_cwd)
+        if real == self.cwd:
+            return False
+        self.cwd = real
+        self.root = next((str(path) for path in (Path(self.cwd), *Path(self.cwd).parents)
+                          if (path / ".git").exists()), self.cwd)
+        self.project_key = "dir-" + _identity(self.cwd)
+        self.config = self._config_directory / (self.project_key + ".json")
+        self._worktrees = [self.root]
+        self._checkout_git = None
+        self._child_git_roots_cache = None
+        return True
+
+    def _read_hook_candidate_cwd(self):
+        seen = set()
+        for path in (self._agy_hook_state_path(), self._hook_pr_state_path()):
+            if path is None or path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except OSError:
+                continue
+            try:
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid():
+                        continue
+                    data = json.loads(stream.read(1024 * 1024))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            cand = data.get("cwd")
+            if isinstance(cand, str) and os.path.isabs(cand) and os.path.isdir(cand):
+                return cand
+            for repo in reversed(data.get("trackedRepos") or ()):
+                if isinstance(repo, str) and os.path.isabs(repo) and os.path.isdir(repo):
+                    return repo
+        return None
+
+    def _reconcile_cwd(self):
+        if self.cwd != self._initial_cwd and os.path.isdir(self._initial_cwd):
+            self._set_cwd(self._initial_cwd)
+            return True
+        if os.path.isdir(self.cwd):
+            return True
+        candidate = self._read_hook_candidate_cwd()
+        if candidate:
+            self._set_cwd(candidate)
+            return True
+        if self._can_use_process_cache():
+            try:
+                processes = self._basic_processes()
+                if self.omp_pid in processes:
+                    agent_pids = [self.omp_pid]
+                    for pid, info in processes.items():
+                        if info["parent"] == self.omp_pid and self._is_agent_process(info):
+                            agent_pids.append(pid)
+                    cwds = self._cached_cwds(agent_pids, processes)
+                    for pid in reversed(agent_pids):
+                        proc_cwd = cwds.get(pid)
+                        if isinstance(proc_cwd, str) and os.path.isabs(proc_cwd) and os.path.isdir(proc_cwd):
+                            self._set_cwd(proc_cwd)
+                            return True
+            except (OSError, ProjectError):
+                pass
+        return False
 
     def _run(self, args, cwd=None, timeout=None, allowed=(0,), input=None):
         try:
@@ -961,6 +1043,15 @@ class ProjectState:
     def _snapshot(self, include_candidates=False):
         with self._lock:
             scripts, candidates, errors, revision = {}, {}, [], 0
+            if not self._reconcile_cwd():
+                self._scripts = {}
+                errors.append("工作目录不存在: " + _text(self.cwd))
+                snapshot = {"scripts": [], "errors": errors,
+                            "project": {"key": self.project_key, "root": self.root,
+                                        "config": str(self.config), "revision": 0}}
+                if include_candidates:
+                    snapshot["candidates"] = []
+                return snapshot
             try:
                 self._script_project()
                 scripts, candidates, errors, revision = self._load_scripts()
@@ -1092,7 +1183,7 @@ class ProjectState:
             }
 
     def open_task(self, id):
-        """Authorize a live selected script, then retain this exact invocation."""
+        """Authorize a selected script run, retaining this exact invocation."""
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
@@ -1103,17 +1194,72 @@ class ProjectState:
             if id not in current:
                 raise ProjectError("命令已变化，请刷新后重试" + (": " + "; ".join(errors) if errors else ""))
             run = self._script_runs.get(id)
-            if not run or run["child"].poll() is not None:
-                raise ProjectError("脚本已停止，请刷新")
+            if not run:
+                raise ProjectError("脚本暂无运行记录")
             return dict(run, id=id)
 
+    def stop_script_task(self, id, force=False):
+        """Stop a running background project script (SIGTERM or SIGKILL)."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            run = self._script_runs.get(id)
+        if not run:
+            raise ProjectError("脚本未在运行")
+        child = run["child"]
+        if child.poll() is not None:
+            raise ProjectError("脚本已停止")
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError as error:
+            raise ProjectError("脚本已停止") from error
+        except OSError:
+            try:
+                child.kill() if force else child.terminate()
+            except ProcessLookupError as error:
+                raise ProjectError("脚本已停止") from error
+            except OSError as error:
+                raise ProjectError("无法停止脚本: " + _text(error)) from error
+        _invalidate_process_caches()
+        verb = "已强制终止" if force else "已发送停止信号"
+        return "%s %s · PID %d" % (verb, _text(run["label"]), child.pid)
+
+    def restart_script_task(self, id):
+        """Stop a running background script if needed, then start a fresh run."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            run = self._script_runs.get(id)
+        if run and run["child"].poll() is None:
+            child = run["child"]
+            try:
+                self.stop_script_task(id, force=False)
+            except ProjectError:
+                pass
+            try:
+                child.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.stop_script_task(id, force=True)
+                except ProjectError:
+                    pass
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.run_script(id)
+        return self.open_task(id)
+
     def task_snapshot(self, task):
-        """Read only a bounded file tail; never scrape a terminal or signal a job."""
+        """Read only a bounded file tail; never scrape a terminal."""
         child = task["child"]
         code = child.poll()
         snapshot = {key: _text(task[key]) for key in ("id", "label", "command", "cwd", "logFile")}
-        snapshot.update(pid=child.pid, state="running" if code is None else "done" if code == 0 else "failed",
-                        exitCode=code, text="", offset=0, truncated=False)
+        snapshot.update(kind="script", pid=child.pid,
+                        state="running" if code is None else "done" if code == 0 else "failed",
+                        exitCode=code, stoppable=(code is None), restartable=True,
+                        text="", offset=0, truncated=False)
         fd = os.open(task["logFile"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -1282,6 +1428,8 @@ class ProjectState:
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
+            if not os.path.isdir(self.cwd) and not self._reconcile_cwd():
+                raise ProjectError("工作目录不存在: " + _text(self.cwd))
             editor = self._editor(preferred)
             if editor is None:
                 raise ProjectError("No supported editor found.")
@@ -1296,6 +1444,8 @@ class ProjectState:
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
+            if not os.path.isdir(self.cwd) and not self._reconcile_cwd():
+                raise ProjectError("工作目录不存在: " + _text(self.cwd))
             if not self._repository():
                 raise ProjectError("当前目录不是 Git 仓库")
             baseline, _ = self._baseline()
@@ -1308,6 +1458,8 @@ class ProjectState:
             return _text(result.stdout.decode("utf-8", "replace").strip()) or "提交完成"
 
     def diff(self):
+        if not os.path.isdir(self.cwd) and not self._reconcile_cwd():
+            raise ProjectError("工作目录不存在: " + _text(self.cwd))
         if not self._repository():
             raise ProjectError("当前目录不是 Git 仓库")
         baseline, exists = self._baseline()
@@ -1399,7 +1551,7 @@ class ProjectState:
             return self._supervisor, self._supervisor_error
         self._supervisor_at = now
         try:
-            raw = self._run([self.omp_executable, "ps", "--plain", "--json", "--dir", self.cwd]).stdout
+            raw = self._run([self.omp_executable, "ps", "--plain", "--json", "--dir", self.cwd], cwd=self._safe_cwd()).stdout
             output = json.loads(raw)
             board = isinstance(output, dict)
             reports = output.get("reports") if board else output
@@ -1466,7 +1618,7 @@ class ProjectState:
         return result
 
     def _lsof(self, pids, *arguments):
-        result = self._run(["lsof", "-nP", "-a", "-p", ",".join(map(str, sorted(pids))), *arguments], allowed=(0, 1))
+        result = self._run(["lsof", "-nP", "-a", "-p", ",".join(map(str, sorted(pids))), *arguments], cwd=self._safe_cwd(), allowed=(0, 1))
         if result.returncode == 1 and result.stderr.strip():
             raise ProjectError(_text(result.stderr.decode("utf-8", "replace").strip()))
         return result.stdout.decode("utf-8", "replace")
@@ -1515,7 +1667,7 @@ class ProjectState:
         with _lsof_cache_guard:
             if _lsof_listeners_cache["by_pid"] is not None and now < _lsof_listeners_cache["expires_at"]:
                 return _lsof_listeners_cache["by_pid"]
-        raw = self._run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpnT"], allowed=(0, 1))
+        raw = self._run(["lsof", "-nP", "-iTCP", "-sTCP:LISTEN", "-FpnT"], cwd=self._safe_cwd(), allowed=(0, 1))
         if raw.returncode == 1 and raw.stderr.strip():
             raise ProjectError(_text(raw.stderr.decode("utf-8", "replace").strip()))
         by_pid = {}
@@ -1605,7 +1757,7 @@ class ProjectState:
             with _process_cache_guard:
                 if _process_cache["detailed"] is not None and now < _process_cache["expires_at"]:
                     return _process_cache["detailed"]
-        raw = self._run(["ps", "-axo", "pid=,ppid=,uid=,etime=,lstart=,args="]).stdout
+        raw = self._run(["ps", "-axo", "pid=,ppid=,uid=,etime=,lstart=,args="], cwd=self._safe_cwd()).stdout
         processes = {}
         basic = {}
         for line in raw.decode("utf-8", "replace").splitlines():
@@ -1754,11 +1906,14 @@ class ProjectState:
             data = json.loads(raw)
         except (OSError, ValueError):
             return None
-        if not isinstance(data, dict) or not isinstance(data.get("tasks"), dict):
+        if not isinstance(data, dict):
+            return None
+        self._agy_transcript_path = data.get("transcriptPath") or ""
+        if not isinstance(data.get("tasks"), dict):
             return None
         if self.provider == "agy":
             agy_tasks.reconcile_transcript(data)
-        self._agy_transcript_path = data.get("transcriptPath") or ""
+            self._agy_transcript_path = data.get("transcriptPath") or self._agy_transcript_path
         return data
 
     def _collect_agent_processes(self):
@@ -2302,8 +2457,16 @@ class ProjectState:
             "truncated": truncated,
         }
 
-    def stop_agent_task(self, id):
-        """Send SIGTERM only after re-verifying exact UID, start time, and session ancestry."""
+    def stop_task(self, id, force=False):
+        """Stop either a background project script or a stoppable agent task."""
+        with self._lock:
+            is_script = isinstance(id, str) and id in self._script_runs
+        if is_script:
+            return self.stop_script_task(id, force=force)
+        return self.stop_agent_task(id, force=force)
+
+    def stop_agent_task(self, id, force=False):
+        """Send SIGTERM/SIGKILL only after re-verifying exact UID, start time, and session ancestry."""
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
@@ -2320,20 +2483,22 @@ class ProjectState:
         descendants = self._descendants(processes, {self.omp_pid}) - {self.omp_pid}
         if pid not in descendants:
             raise ProjectError("该进程不属于当前 Agent 会话")
+        sig = signal.SIGKILL if force else signal.SIGTERM
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, sig)
         except ProcessLookupError as error:
             raise ProjectError("任务已停止") from error
         except OSError as error:
             raise ProjectError("无法停止任务: " + _text(error)) from error
-        return "已发送停止信号 %s · PID %d" % (_text(label), pid)
+        verb = "已强制终止" if force else "已发送停止信号"
+        return "%s %s · PID %d" % (verb, _text(label), pid)
 
     def _servers(self):
         rows, supervisor_error = self._supervisor_rows()
         errors = [supervisor_error] if supervisor_error else []
         use_cache = self._can_use_process_cache()
         processes = self._basic_processes() if use_cache else self._process_table(
-            self._run(["ps", "-axo", "pid=,ppid=,lstart=,comm="]).stdout
+            self._run(["ps", "-axo", "pid=,ppid=,lstart=,comm="], cwd=self._safe_cwd()).stdout
         )
         roots = {self.omp_pid}
         labels = {}
@@ -2426,15 +2591,24 @@ class ProjectState:
         return sorted(servers, key=lambda item: (item["port"], item["pid"], item["url"])), errors
 
     def agy_watch_paths(self):
-        """Return AGY/agent hook state and active transcript paths (changes need no Git invalidation)."""
+        """Return AGY/agent hook state and active transcript paths."""
         paths = set()
+        if self.hook_state_dir is not None:
+            paths.add(self.hook_state_dir)
+            for subdir in ("agy-tasks", "agent-tasks"):
+                candidate_dir = self.hook_state_dir / subdir
+                if candidate_dir.is_dir():
+                    paths.add(candidate_dir)
         for hook_state in (self._agy_hook_state_path(), self._hook_pr_state_path()):
             if hook_state is not None:
                 paths.update((hook_state.parent, hook_state))
                 if not hook_state.parent.exists():
                     paths.add(hook_state.parent.parent)
         if self._agy_transcript_path and os.path.isabs(self._agy_transcript_path):
-            paths.add(Path(agy_tasks.compact_transcript_path(self._agy_transcript_path)))
+            tx = Path(agy_tasks.compact_transcript_path(self._agy_transcript_path))
+            paths.add(tx)
+            if tx.parent.is_dir():
+                paths.add(tx.parent)
         with self._lock:
             sub_paths = list(self._subagent_transcript_paths)
         for sub_path in sub_paths:
@@ -2518,10 +2692,52 @@ class ProjectState:
                     paths.add(common / "FETCH_HEAD")
             checkout = self._checkout_git
             if checkout is not None and checkout.value is not None:
-                for entry in checkout.value[2]["entries"][:32]:
+                for entry in checkout.value[2]["entries"][:128]:
                     candidate = root / entry["path"]
                     if _within(candidate, self.root):
                         paths.add(candidate)
+                        if _within(candidate.parent, self.root):
+                            paths.add(candidate.parent)
+            # Watch bounded top-level & second-level source directories so manual edits
+            # in subdirectories also wake kqueue without waiting for periodic refresh.
+            dir_budget = 96
+            watched_dirs = 0
+            try:
+                with os.scandir(root) as top_entries:
+                    first_level = sorted(
+                        (e for e in top_entries if not e.name.startswith(".") and e.name not in _SKIP_WATCH_DIRS),
+                        key=lambda e: e.name,
+                    )
+                for entry in first_level:
+                    if watched_dirs >= dir_budget:
+                        break
+                    try:
+                        if not entry.is_dir(follow_symlinks=False):
+                            continue
+                    except OSError:
+                        continue
+                    sub = Path(entry.path)
+                    paths.add(sub)
+                    watched_dirs += 1
+                    try:
+                        with os.scandir(sub) as sub_entries:
+                            second_level = sorted(
+                                (c for c in sub_entries if not c.name.startswith(".") and c.name not in _SKIP_WATCH_DIRS),
+                                key=lambda c: c.name,
+                            )
+                        for child in second_level[:8]:
+                            if watched_dirs >= dir_budget:
+                                break
+                            try:
+                                if child.is_dir(follow_symlinks=False):
+                                    paths.add(Path(child.path))
+                                    watched_dirs += 1
+                            except OSError:
+                                continue
+                    except OSError:
+                        continue
+            except OSError:
+                pass
         except (OSError, ValueError):
             pass  # Deleted or moved checkout: the next full observation reconciles it.
         return paths
@@ -2558,31 +2774,44 @@ class ProjectState:
     def refresh(self, preferred_editor="auto", history_limit=None):
         if history_limit not in self.HISTORY_CHOICES:
             history_limit = self.HISTORY_LIMIT
-        snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.cwd),
+        with self._lock:
+            cwd_ok = self._reconcile_cwd()
+        snapshot = {"host": _text(socket.gethostname()), "cwd": _text(self.cwd), "root": _text(self.root if cwd_ok else self.cwd),
                     "git": False, "branch": "", "head": "",
                     "changes": {"added": 0, "removed": 0, "files": 0, "staged": 0,
                                 "reference": "HEAD", "entries": []}, "history": [], "scripts": [], "servers": [],
                     "agentTasks": [], "subagents": []}
         errors = []
-        try:
-            snapshot["git"] = self._repository()
-            snapshot["root"] = _text(self.root)
-            if snapshot["git"]:
-                snapshot["branch"], snapshot["head"], snapshot["changes"], git_errors, snapshot["history"] = self._git_summary(history_limit)
-                errors.extend(git_errors)
-                if not snapshot["changes"]["headExists"]:
-                    errors.append("HEAD 尚不存在；Changes 相对空树")
-        except (OSError, ValueError, ProjectError) as error:
-            errors.append("Git: " + _text(error))
-            snapshot["changes"]["incomplete"] = True
+        if cwd_ok:
+            try:
+                snapshot["git"] = self._repository()
+                snapshot["root"] = _text(self.root)
+                if snapshot["git"]:
+                    snapshot["branch"], snapshot["head"], snapshot["changes"], git_errors, snapshot["history"] = self._git_summary(history_limit)
+                    errors.extend(git_errors)
+                    if not snapshot["changes"]["headExists"]:
+                        errors.append("HEAD 尚不存在；Changes 相对空树")
+            except (OSError, ValueError, ProjectError) as error:
+                errors.append("Git: " + _text(error))
+                snapshot["changes"]["incomplete"] = True
+        else:
+            snapshot["cwdMissing"] = True
+            errors.append("工作目录不存在: " + _text(self.cwd))
         prs = self._pr.cached_summaries()
         if prs:
             snapshot["prs"] = prs
             snapshot["pr"] = prs[0]
-        commands = self.script_snapshot()
-        errors.extend(commands["errors"])
-        snapshot["scripts"] = commands["scripts"]
-        snapshot["scriptProject"] = commands["project"]
+        if cwd_ok:
+            commands = self.script_snapshot()
+            errors.extend(commands["errors"])
+            snapshot["scripts"] = commands["scripts"]
+            snapshot["scriptProject"] = commands["project"]
+        else:
+            with self._lock:
+                self._scripts = {}
+            snapshot["scripts"] = []
+            snapshot["scriptProject"] = {"key": self.project_key, "root": self.root,
+                                         "config": str(self.config), "revision": 0}
         snapshot["editor"] = self.editor_info(preferred_editor)
         snapshot["editors"] = self.editors_info()
         try:

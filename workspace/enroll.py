@@ -15,8 +15,8 @@ import time
 import uuid
 
 from worker import (LEGACY_SOURCE_PARENT, ROOT_PATTERN, adopt, adoption_path, alive, digest,
-                    private_directory, read_json, read_preferences, register_pending_native,
-                    validate_adopted_source, validate_source)
+                    locked, private_directory, read_json, read_preferences, register_pending_native,
+                    start as start_watcher, validate_adopted_source, validate_source)
 from launcher import invocation
 
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -579,6 +579,11 @@ def enroll(module, binary, state, scan, session, anchor, environment, *, auto_pi
             adopt(module, state, scan, [native_root])
         else:
             publish(scan, session, anchor, current[1], current[2], environment)
+        try:
+            if not locked(state) and (os.path.isfile(binary) or (os.sep not in binary)):
+                start_watcher(module, binary, state, scan, sys.executable)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
         return
     first = foreground(binary, session, anchor, environment)
     sources = matching_sources(scan, session, anchor)
@@ -603,6 +608,7 @@ def enroll(module, binary, state, scan, session, anchor, environment, *, auto_pi
             raise ValueError("existing workspace source conflicts with the exact Rex foreground ownership")
     else:
         publish(scan, session, anchor, current[1], current[2], environment)
+    started_watcher = False
     deadline = time.monotonic() + 6
     while True:
         if len(matching_sources(scan, session, anchor)) > 1:
@@ -611,10 +617,15 @@ def enroll(module, binary, state, scan, session, anchor, environment, *, auto_pi
             show(module, state, session, anchor, environment)
             return
         except ValueError as error:
-            if str(error) != NO_WORKSPACE:
+            msg = str(error)
+            if not started_watcher and ("No such file or directory" in msg or "Connection refused" in msg) and not locked(state):
+                started_watcher = True
+                start_watcher(module, binary, state, scan, sys.executable)
+                continue
+            if msg != NO_WORKSPACE:
                 raise
             if time.monotonic() >= deadline:
-                raise ValueError("workspace enrollment is pending watcher discovery; retry Show Sidebar (" + str(error) + ")") from error
+                raise ValueError("workspace enrollment is pending watcher discovery; retry Show Sidebar (" + msg + ")") from error
             time.sleep(0.15)
 
 

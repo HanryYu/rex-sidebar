@@ -204,6 +204,7 @@ pub struct PrView {
     dirty: bool,
     cached_pane: usize,
     body_rows: Vec<Row>,
+    pending_copy: Option<String>,
 }
 
 impl PrView {
@@ -237,6 +238,107 @@ impl PrView {
             dirty: true,
             cached_pane: 0,
             body_rows: Vec::new(),
+            pending_copy: None,
+        }
+    }
+
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.pending_copy.take()
+    }
+
+    fn copy_current_tab_text(&self) -> Option<String> {
+        if !self.has_pr() {
+            let err = field(&self.pr, "error", false);
+            return (!err.is_empty()).then_some(err);
+        }
+        match self.tab {
+            Tab::Overview => {
+                let mut out = Vec::new();
+                let num = self.pr["number"].as_u64().unwrap_or(0);
+                let title = field(&self.pr, "title", true);
+                let repo = field(&self.pr, "repoFullName", true);
+                if repo.is_empty() {
+                    out.push(format!("#{num} {title}"));
+                } else {
+                    out.push(format!("{repo} #{num} {title}"));
+                }
+                let url = field(&self.pr, "url", true);
+                if !url.is_empty() { out.push(url); }
+                let head = field(&self.pr, "headRefName", true);
+                let base = field(&self.pr, "baseRefName", true);
+                if !head.is_empty() || !base.is_empty() {
+                    out.push(format!("Branch: {head} -> {base}"));
+                }
+                let state = field(&self.pr, "state", true);
+                if !state.is_empty() { out.push(format!("State: {state}")); }
+                let body = field(&self.pr, "body", false);
+                if !body.is_empty() {
+                    out.push(String::new());
+                    out.push(body);
+                }
+                let err = field(&self.pr, "error", false);
+                if !err.is_empty() {
+                    out.push(String::new());
+                    out.push(format!("Error: {err}"));
+                }
+                Some(out.join("\n"))
+            }
+            Tab::Checks => {
+                let items = self.check_items();
+                if let Some(item) = items.get(self.check_selected) {
+                    let mut out = Vec::new();
+                    let name = field(item, "name", true);
+                    let workflow = field(item, "workflow", true);
+                    let status = field(item, "statusText", true);
+                    out.push(if workflow.is_empty() {
+                        format!("{name}: {status}")
+                    } else {
+                        format!("{name} ({workflow}): {status}")
+                    });
+                    let desc = field(item, "description", false);
+                    if !desc.is_empty() { out.push(desc); }
+                    let url = field(item, "url", true);
+                    if !url.is_empty() { out.push(url); }
+                    return Some(out.join("\n"));
+                }
+                None
+            }
+            Tab::Comments => {
+                let items = self.filtered_comments();
+                match items.get(self.comment_selected).copied()? {
+                    CommentSource::Thread(idx) => {
+                        let thread = self.threads().get(idx).copied()?;
+                        let mut out = Vec::new();
+                        let path = field(thread, "path", true);
+                        let line = thread["line"].as_u64().or_else(|| thread["originalLine"].as_u64());
+                        let loc = match line {
+                            Some(n) if n > 0 => format!("{path}:{n}"),
+                            _ => path,
+                        };
+                        if !loc.is_empty() { out.push(loc); }
+                        let hunk = field(thread, "diffHunk", false);
+                        if !hunk.is_empty() { out.push(hunk); }
+                        for c in records(property(thread, "comments")) {
+                            let author = field(c, "author", true);
+                            let body = field(c, "body", false);
+                            out.push(format!("@{author}: {body}"));
+                        }
+                        let url = field(thread, "url", true);
+                        if !url.is_empty() { out.push(url); }
+                        Some(out.join("\n"))
+                    }
+                    CommentSource::Conversation(idx) => {
+                        let c = self.conversation().get(idx).copied()?;
+                        let author = field(c, "author", true);
+                        let state = field(c, "stateLabel", true);
+                        let body = field(c, "body", false);
+                        let url = field(c, "url", true);
+                        let mut out = vec![format!("@{author} ({state})\n{body}")];
+                        if !url.is_empty() { out.push(url); }
+                        Some(out.join("\n"))
+                    }
+                }
+            }
         }
     }
 
@@ -1351,6 +1453,14 @@ impl PrView {
                         return None;
                     }
                     KeyCode::Tab => { self.set_tab(self.tab.next()); return None; }
+                    KeyCode::Char('y') => {
+                        if let Some(text) = self.copy_current_tab_text() {
+                            self.pending_copy = Some(text);
+                            self.notice = "Copied to clipboard".to_owned();
+                            self.notice_error = false;
+                        }
+                        return None;
+                    }
                     KeyCode::Char('r') => {
                         self.notice = "Refreshing PR…".to_owned();
                         self.notice_error = false;

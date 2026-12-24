@@ -370,12 +370,17 @@ impl Rows {
             click_action: None, group: None, detail, detail_role: Role::Muted, detail_spans: Vec::new(), selected: false });
         self.0.last_mut().unwrap()
     }
-    fn plain(&mut self, text: impl Into<String>, role: Role, identity: impl Into<String>) {
-        self.add(text, role, identity, None, None);
+    fn plain(&mut self, text: impl Into<String>, role: Role, identity: impl Into<String>) -> &mut Item {
+        self.add(text, role, identity, None, None)
     }
     fn wrapped(&mut self, value: &str, width: usize, role: Role, identity: &str) {
         for (i, line) in wrap(value, width).into_iter().enumerate() {
             self.plain(line, role, format!("{identity}:{i}"));
+        }
+    }
+    fn wrapped_clickable(&mut self, value: &str, width: usize, role: Role, identity: &str, click: Action) {
+        for (i, line) in wrap(value, width).into_iter().enumerate() {
+            self.plain(line, role, format!("{identity}:{i}")).click_action = Some(click.clone());
         }
     }
     fn group(&mut self, id: &'static str, label: &str, count: Option<usize>, collapsed: &HashSet<String>) -> bool {
@@ -430,6 +435,7 @@ pub struct Panel {
     press: Option<Press>,
     curation_pending: bool,
     curation_before: Option<Value>,
+    pending_copy: Option<String>,
 }
 
 impl Panel {
@@ -439,7 +445,67 @@ impl Panel {
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
             pending_script: None, collapsed: HashSet::new(), open_menu: false, available_editors: Vec::new(), keyboard: false, focus: None,
-            press: None, curation_pending: false, curation_before: None }
+            press: None, curation_pending: false, curation_before: None, pending_copy: None }
+    }
+
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.pending_copy.take()
+    }
+
+    fn copy_text(&mut self, text: String, is_error: bool) {
+        if text.is_empty() { return; }
+        self.pending_copy = Some(text);
+        self.notice = if is_error { "Copied error to clipboard" } else { "Copied to clipboard" }.to_owned();
+        self.notice_error = false;
+    }
+
+    fn focused_copy_text(&self) -> Option<String> {
+        let project = property(&self.snapshot, "project");
+        let main = property(&self.snapshot, "main");
+        let cwd = field(project, "cwd", &field(main, "cwd", "", 4096), 4096);
+        let action = self.focus.as_ref()?;
+        match action.kind {
+            "open-pr" => {
+                let prs = project_prs(project);
+                let pr = match action.id.as_deref() {
+                    Some(key) => prs.iter().copied().find(|p| p["key"].as_str() == Some(key)).or_else(|| prs.first().copied()),
+                    None => prs.first().copied(),
+                }?;
+                let url = field(pr, "url", "", 2048);
+                if !url.is_empty() { return Some(url); }
+                let title = field(pr, "title", "", 512);
+                (!title.is_empty()).then_some(title)
+            }
+            "open-agent-task" => {
+                let id = action.id.as_deref()?;
+                let item = project_subagent(&self.snapshot, id)
+                    .or_else(|| records(property(project, "agentTasks")).find(|t| t["id"].as_str() == Some(id)))?;
+                let label = field(item, "label", id, 256);
+                let cmd = field(item, "command", "", 2048);
+                let activity = field(item, "activity", "", 512);
+                if !cmd.is_empty() { Some(format!("{label}\n{cmd}")) }
+                else if !activity.is_empty() { Some(format!("{label}: {activity}")) }
+                else { Some(label) }
+            }
+            "run-script" | "open-task" => {
+                let id = action.id.as_deref()?;
+                let entry = script(&self.snapshot, id)?;
+                let cmd = field(entry, "command", "", 4096);
+                (!cmd.is_empty()).then_some(cmd)
+            }
+            "open-url" => {
+                let id = action.id.as_deref()?;
+                let server = records(property(project, "servers")).find(|s| s["id"].as_str() == Some(id))?;
+                let url = field(server, "url", "", 2048);
+                (!url.is_empty()).then_some(url)
+            }
+            "diff" | "commit" => {
+                let branch = field(project, "branch", "", 256);
+                if !branch.is_empty() { Some(branch) } else if !cwd.is_empty() { Some(cwd) } else { None }
+            }
+            "open-editor" | "toggle-open-menu" => (!cwd.is_empty()).then_some(cwd),
+            _ => (!cwd.is_empty()).then_some(cwd),
+        }
     }
 
     pub fn settings() -> Self {
@@ -885,7 +951,7 @@ impl Panel {
             }
             if curation["phase"] == "error" {
                 if let Some(error) = curation["error"].as_str() {
-                    rows.wrapped(&clean(error, true), self.width, Role::Error, "curation-error");
+                    rows.wrapped_clickable(&clean(error, true), self.width, Role::Error, "curation-error", Action::new("copy-curation-error"));
                 }
             }
         }
@@ -912,7 +978,7 @@ impl Panel {
         if let Some(error) = project["error"].as_str().filter(|e| !e.is_empty()) {
             rows.plain("", Role::Text, "gap:error");
             for (i, line) in wrap(&format!("! {}", clean(error, true)), self.width.saturating_sub(2)).into_iter().enumerate() {
-                rows.plain(format!("  {line}"), Role::Error, format!("error:{i}"));
+                rows.plain(format!("  {line}"), Role::Error, format!("error:{i}")).click_action = Some(Action::new("copy-project-error"));
             }
         }
         let running_total = tasks.len() + script_panes.len() + agent_tasks.len();
@@ -929,7 +995,7 @@ impl Panel {
             for pane in script_panes {
                 let id = pane["id"].as_str().unwrap();
                 let spans = vec![("● ".to_owned(), Role::Good), (field(pane, "label", id, 256), Role::Text)];
-                let item = rows.add(concat_spans(&spans), Role::Text, format!("script-pane:{id}"), Some(Action::id("focus-script-pane", id)), Some("pane".to_owned()));
+                let item = rows.add(concat_spans(&spans), Role::Text, format!("script-pane:{id}"), Some(Action::id("open-script-pane", id)), Some("pane".to_owned()));
                 item.spans = spans;
             }
             for task in agent_tasks {
@@ -990,9 +1056,14 @@ impl Panel {
         if let Some(press) = &self.press {
             let local_y = press.y.checked_sub(self.area.y).map(usize::from);
             let local_x = press.x.checked_sub(self.area.x).map(usize::from);
-            let footer_hit = press.identity == "footer:open-settings"
+            let footer_hit = (press.identity == "footer:open-settings"
                 && local_y == Some(self.available)
-                && self.footer_settings_slot().is_some_and(|(_, start, end)| local_x.is_some_and(|x| x >= start && x < end));
+                && self.footer_settings_slot().is_some_and(|(_, start, end)| local_x.is_some_and(|x| x >= start && x < end)))
+                || (press.identity == "footer:copy-notice"
+                    && local_y == Some(self.available)
+                    && local_x.is_some_and(|x| x < self.width)
+                    && !self.notice.is_empty()
+                    && !self.notice.starts_with("Copied "));
             let hit = local_y.filter(|y| *y < self.available).and_then(|y| self.rows.get(self.offset + y));
             let chevron_hit = press.identity == "editor:chevron"
                 && hit.is_some_and(|r| local_x.is_some_and(|x| self.editor_chevron_hit(r, x)));
@@ -1211,6 +1282,18 @@ impl Panel {
                 self.layout();
                 Some(Action::id("open-editor", &id).json())
             }
+            "copy-project-error" => {
+                if let Some(error) = property(&self.snapshot, "project")["error"].as_str().filter(|e| !e.is_empty()) {
+                    self.copy_text(clean(error, false), true);
+                }
+                None
+            }
+            "copy-curation-error" => {
+                if let Some(error) = property(&self.snapshot, "scriptCuration")["error"].as_str().filter(|e| !e.is_empty()) {
+                    self.copy_text(clean(error, false), true);
+                }
+                None
+            }
             "diagnostics" => { self.report("Use rex-omp to include eval agents", true); None }
             "run-script" => {
                 let id = action.id?;
@@ -1350,6 +1433,26 @@ impl Panel {
                     self.focus.clone_from(&row.action);
                 }
             }
+            KeyCode::Char('y' | 'Y') if !self.settings => {
+                let project_err = property(&self.snapshot, "project")["error"]
+                    .as_str()
+                    .filter(|e| !e.is_empty())
+                    .map(|e| clean(e, false));
+                let curation = property(&self.snapshot, "scriptCuration");
+                let curation_err = (curation["phase"] == "error")
+                    .then(|| curation["error"].as_str().filter(|e| !e.is_empty()).map(|e| clean(e, false)))
+                    .flatten();
+                if self.notice_error && !self.notice.is_empty() {
+                    let msg = self.notice.clone();
+                    self.copy_text(msg, true);
+                } else if let Some(err) = project_err {
+                    self.copy_text(err, true);
+                } else if let Some(err) = curation_err {
+                    self.copy_text(err, true);
+                } else if let Some(text) = self.focused_copy_text() {
+                    self.copy_text(text, false);
+                }
+            }
             KeyCode::Char('r') if !self.settings => {
                 if self.focus.as_ref().is_some_and(|a| a.kind == "open-pr") {
                     self.notice = "Refreshing PR…".to_owned();
@@ -1460,6 +1563,10 @@ impl Panel {
                         .is_some_and(|(_, start, end)| x >= start && x < end),
                     _ => false,
                 };
+                let footer_notice = !footer_settings
+                    && !self.notice.is_empty()
+                    && !self.notice.starts_with("Copied ")
+                    && matches!((x, y), (Some(x), Some(y)) if x < self.width && y == self.available);
                 let item = match (x, y) {
                     (Some(x), Some(y)) if x < self.width && y < self.available => self.rows.get(self.offset + y),
                     _ => None,
@@ -1472,6 +1579,9 @@ impl Panel {
                     MouseEventKind::Down(MouseButton::Left) => {
                         self.press = if footer_settings {
                             Some(Press { action: Action::new("open-settings"), identity: "footer:open-settings".to_owned(),
+                                x: event.column, y: event.row })
+                        } else if footer_notice {
+                            Some(Press { action: Action::new("copy-notice"), identity: "footer:copy-notice".to_owned(),
                                 x: event.column, y: event.row })
                         } else if chevron_hit {
                             Some(Press { action: Action::new("toggle-open-menu"), identity: "editor:chevron".to_owned(),
@@ -1490,6 +1600,12 @@ impl Panel {
                                     self.notice_error = false;
                                     return Some(Action::new("open-settings").json());
                                 }
+                                if footer_notice && press.identity == "footer:copy-notice" {
+                                    let msg = self.notice.clone();
+                                    let is_err = self.notice_error;
+                                    self.copy_text(msg, is_err);
+                                    return None;
+                                }
                                 if chevron_hit && press.identity == "editor:chevron" {
                                     self.open_menu = !self.open_menu;
                                     self.notice.clear();
@@ -1501,7 +1617,9 @@ impl Panel {
                                 if let Some(item) = item {
                                     if press.identity == item.identity && item.click_action() == Some(&press.action) {
                                         let action = press.action;
-                                        self.focus = Some(action.clone());
+                                        if self.rows.iter().any(|r| r.action.as_ref() == Some(&action)) {
+                                            self.focus = Some(action.clone());
+                                        }
                                         return self.activate(action);
                                     }
                                 }

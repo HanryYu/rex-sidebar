@@ -24,7 +24,8 @@ import time
 from urllib.parse import urlparse
 import uuid
 
-from project import PROJECT_EVENT_DELAY, PROJECT_REFRESH_INTERVAL, PathEvents, ProjectError, ProjectState
+from project import (ACTIVE_PROJECT_REFRESH_INTERVAL, PROJECT_EVENT_DELAY,
+                     PROJECT_REFRESH_INTERVAL, PathEvents, ProjectError, ProjectState)
 
 FRAME_LIMIT = 1024 * 1024
 MAX_STDOUT_BUFFER = 16 * 1024 * 1024
@@ -505,6 +506,11 @@ def update_preference(state, kind, item):
             field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
             chosen = set(previous[field]) ^ {item}
             current = dict(previous, **{field: [key for key in choices if key in chosen]})
+        elif ((kind == "set-auto" and isinstance(item, list) and all(isinstance(x, str) and x in AGENTS for x in item))
+              or (kind == "set-entries" and isinstance(item, list) and all(isinstance(x, str) and x in ENTRIES for x in item))):
+            field, choices = ("autoShow", AGENTS) if kind == "set-auto" else ("entries", ENTRIES)
+            chosen = set(item)
+            current = dict(previous, **{field: [key for key in choices if key in chosen]})
         else:
             raise ValueError("Unknown sidebar settings option")
         if current != previous:
@@ -512,6 +518,137 @@ def update_preference(state, kind, item):
         return current
     finally:
         os.close(lock)
+
+
+def prefs_command(module, state_dir, update=False):
+    state = state_directory(module, override=state_dir)
+    if update:
+        raw = sys.stdin.buffer.read(FRAME_LIMIT + 1)
+        if len(raw) > FRAME_LIMIT:
+            raise ValueError("preferences payload exceeds 1MiB")
+        value = json.loads(raw)
+        if not isinstance(value, dict) or not isinstance(value.get("type"), str):
+            raise ValueError("Invalid sidebar preferences action")
+        kind = value["type"]
+        if kind in ("set-auto", "set-entries"):
+            if set(value) != {"type", "ids"} or not isinstance(value.get("ids"), list):
+                raise ValueError("Invalid sidebar preferences list payload")
+            updated = update_preference(state, kind, value["ids"])
+        else:
+            if set(value) != {"type", "id"}:
+                raise ValueError("Invalid sidebar preferences action")
+            updated = update_preference(state, kind, value["id"])
+        print(json.dumps({"preferences": updated}, ensure_ascii=False))
+        return 0
+    lock = lock_file(state, "preferences.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = read_preferences(state, ensure_file=True)
+    finally:
+        os.close(lock)
+    payload = {
+        "preferences": current,
+        "editors": ProjectState.available_editors(os.environ),
+        "editorLabels": EDITOR_LABELS,
+        "agents": list(AGENTS),
+        "entries": list(ENTRIES),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def inspect_workspace(module, state_dir, scan_dir, session, anchor):
+    state = state_directory(module, override=state_dir)
+    scan = Path(scan_dir or os.environ.get("REX_WORKSPACE_SCAN_DIR") or Path(module).resolve().parent / "sources").resolve()
+    lock = lock_file(state, "preferences.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        preferences = read_preferences(state, ensure_file=True)
+    finally:
+        os.close(lock)
+    available_editors = ProjectState.available_editors(os.environ)
+    candidates = []
+    try:
+        adopted = read_adopted_roots(state)
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        adopted = set()
+    roots = list(adopted)
+    try:
+        roots.extend(scan.iterdir())
+    except OSError:
+        pass
+    seen = set()
+    for path in roots:
+        if not ROOT_PATTERN.fullmatch(path.name):
+            continue
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if path in adopted:
+                root, source = validate_adopted_source(path)
+            else:
+                root, source = validate_source(path)
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            continue
+        if source.get("session") != session:
+            continue
+        blocks = [source["anchor"]]
+        layout = None
+        try:
+            candidate_layout = read_json(root / "workspace.json")
+            if (candidate_layout.get("v") == 2 and candidate_layout.get("controller") == "lua"
+                    and candidate_layout.get("ompPid") == source["pid"]
+                    and candidate_layout.get("session") == session
+                    and candidate_layout.get("anchor") == source["anchor"]
+                    and candidate_layout.get("sessionId") == source["sessionId"]):
+                layout = candidate_layout
+                blocks.extend(layout.get(name) for name in ("panel", "detail", "preview", "terminal"))
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            pass
+        if anchor in blocks:
+            candidates.append((root, source, layout))
+    if len(candidates) != 1:
+        print(json.dumps({
+            "found": False,
+            "multiple": len(candidates) > 1,
+            "editors": available_editors,
+            "preferences": preferences,
+        }, ensure_ascii=False))
+        return 0
+    root, source, layout = candidates[0]
+    view = {}
+    try:
+        view = read_json(root / "view.json")
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        view = {}
+    project = view.get("project") if isinstance(view.get("project"), dict) else {}
+    changes = project.get("changes") if isinstance(project.get("changes"), dict) else {}
+    editors = project.get("editors") if isinstance(project.get("editors"), list) and project.get("editors") else available_editors
+    display_width = source.get("display", {}).get("width") if isinstance(source.get("display"), dict) else None
+    width = (layout.get("widthOverride") if isinstance(layout, dict) else None) or (
+        layout.get("sidebarPercent") if isinstance(layout, dict) else None
+    ) or display_width or 20
+    panel_open = bool(isinstance(layout, dict) and layout.get("panel") and not layout.get("hidden"))
+    payload = {
+        "found": True,
+        "root": str(root),
+        "cwd": project.get("cwd") or source.get("main", {}).get("cwd") or "",
+        "branch": project.get("branch") or "",
+        "git": project.get("git") is True,
+        "staged": int(changes.get("staged") or 0),
+        "files": int(changes.get("files") or 0),
+        "width": int(width),
+        "panelOpen": panel_open,
+        "editor": project.get("editor") if isinstance(project.get("editor"), dict) else None,
+        "editors": editors,
+        "scripts": project.get("scripts") if isinstance(project.get("scripts"), list) else [],
+        "scriptPanes": view.get("scriptPanes") if isinstance(view.get("scriptPanes"), list) else [],
+        "preferences": preferences,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
 
 
 def settings(module, state, update=False):
@@ -605,6 +742,8 @@ class ProjectSlot:
         self.kind = None
         self.refresh_at = 0
         self.visible = True
+        self.active = True
+        self.event_woken = False
         self.watch_paths = self.project.watch_paths()
         self.retired = False
         self.task = None
@@ -627,6 +766,14 @@ class ProjectSlot:
             if kind in ("refresh", "task-tail"):
                 return
             raise ValueError("project action queue is full")
+        if kind not in ("refresh", "task-tail") and self.pending:
+            head = []
+            while self.pending and self.pending[0][0] not in ("refresh", "task-tail"):
+                head.append(self.pending.popleft())
+            self.pending.appendleft((kind, request))
+            for item in reversed(head):
+                self.pending.appendleft(item)
+            return
         self.pending.append((kind, request))
 
     def refresh_soon(self, delay=0):
@@ -653,7 +800,13 @@ class ProjectSlot:
         if kind == "run-script-terminal":
             return project.script_launch_spec(request.get("id"))
         if kind == "stop-task":
-            return project.stop_agent_task(request.get("id"))
+            return project.stop_task(request.get("id"), force=bool(request.get("force")))
+        if kind == "restart-task":
+            run = project.restart_script_task(request.get("id"))
+            snapshot = project.task_snapshot(run)
+            token = request.get("taskToken") or (self.task["token"] if self.task else 1)
+            self.task = {"token": token, "run": run, "snapshot": snapshot, "agent": False}
+            return {"taskToken": self.task["token"], "task": snapshot}
         if kind == "open-task":
             run = project.open_task(request.get("id"))
             snapshot = project.task_snapshot(run)
@@ -735,7 +888,8 @@ class Watcher:
         self.pending_sources = set()
         self.adopted_roots = set()
         self.pending_native = {}
-        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-project")
+        self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="rex-project")
+        self.fast_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="rex-fast")
         self.pr_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="rex-pr")
         self._async_stdout = emit is None
         self.stdout_fd = None
@@ -942,19 +1096,23 @@ class Watcher:
             self.scan()
         elif source_paths:
             self.scan(source_paths)
+        hook_dirs_changed = bool(changed & {self.state, self.state / "agy-tasks", self.state / "agent-tasks"})
         for entry in self.roots.values():
             slot = entry["project"]
             if slot and slot.visible:
                 hits = changed & slot.watch_paths
+                if not hits and hook_dirs_changed:
+                    hook_path = slot.project._agy_hook_state_path()
+                    if hook_path is not None and hook_path.is_file() and hook_path not in slot.watch_paths:
+                        slot.watch_paths = slot.project.watch_paths()
+                        hits = {hook_path}
                 if hits:
                     agy_paths = slot.project.agy_watch_paths()
                     if (hits & agy_paths) and slot.project.consume_pr_wake():
                         self._schedule_pr_wake(slot)
-                    if not hits.issubset(agy_paths):
-                        slot.project.invalidate_git()
-                        slot.refresh_soon(PROJECT_EVENT_DELAY)
-                    else:
-                        slot.refresh_soon(0.4)
+                    slot.project.invalidate_git()
+                    slot.event_woken = True
+                    slot.refresh_soon(PROJECT_EVENT_DELAY)
         self.sync_events()  # Rearm files replaced by atomic rename.
 
     def _has_scan_conflict(self, session, anchor):
@@ -1037,6 +1195,7 @@ class Watcher:
     def scan(self, targets=None):
         self.refresh_preferences()
         found = set()
+        scan_entries = ()
         if targets is None:
             self.pending_sources.clear()
             try:
@@ -1046,9 +1205,10 @@ class Watcher:
             self.promote_pending_native()
             paths = set(self.adopted_roots)
             try:
-                paths.update(self.scan_dir.iterdir())
+                scan_entries = tuple(self.scan_dir.iterdir())
+                paths.update(scan_entries)
             except OSError:
-                pass
+                scan_entries = ()
         else:
             targets = {Path(path) for path in targets
                        if Path(path).parent == self.scan_dir or Path(path) in self.adopted_roots}
@@ -1115,6 +1275,28 @@ class Watcher:
                 self.retire_project(entry)
                 self.emit({"type": "gone", "root": key})
                 self.release_server(key)
+        if targets is None:
+            self._close_dead_root_views(scan_entries)
+
+    def _close_dead_root_views(self, candidates):
+        """Mark view.json closed for dead sources so orphaned TUI panels exit cleanly."""
+        for path in candidates:
+            match = ROOT_PATTERN.fullmatch(path.name)
+            if not match or int(match[1]) != os.getuid():
+                continue
+            key = str(path)
+            if key in self.roots or alive(int(match[2])):
+                continue
+            view_path = path / "view.json"
+            if not view_path.is_file():
+                continue
+            try:
+                view_data = read_json(view_path)
+                if view_data.get("closed") is True:
+                    continue
+                atomic_json(path, "view.json", dict(view_data, closed=True))
+            except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+                continue
 
     def root_entry(self, value, active=True):
         if not isinstance(value, str):
@@ -1189,6 +1371,15 @@ class Watcher:
                 slot.pr_pending_wake = False
                 slot.pending = deque(item for item in slot.pending if item[0] not in ("refresh", "task-tail"))
                 self.sync_events()
+        elif kind == "focus":
+            if slot := entry["project"]:
+                is_active = bool(command.get("active"))
+                became_active = is_active and not slot.active
+                slot.active = is_active
+                if became_active and slot.visible:
+                    slot.project.invalidate_git()
+                    slot.event_woken = True
+                    slot.refresh_soon(0)
         elif kind == "curate-scripts":
             request_script_curation(entry["root"])
             self.emit({"type": "response", "root": root, "event": {
@@ -1302,13 +1493,13 @@ class Watcher:
                     slot.pr_force = True
                 return
             if action not in ("diff", "show-commit", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
-                              "close-task", "stop-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
+                              "close-task", "stop-task", "restart-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
                 raise ValueError("unknown project action")
-            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task", "show-commit"):
+            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task", "restart-task", "show-commit"):
                 if action == "open-url":
                     rows = slot.snapshot.get("servers", [])
                 elif action == "stop-task":
-                    rows = slot.snapshot.get("agentTasks", [])
+                    rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("scripts", [])]
                 elif action == "open-agent-task":
                     rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("subagents", [])]
                 elif action == "show-commit":
@@ -1343,7 +1534,7 @@ class Watcher:
                             self.emit({"type": "project", "root": key, "project": result})
                             slot.watch_paths = slot.project.watch_paths()
                             self.sync_events()
-                    elif kind in ("open-task", "open-agent-task", "task-tail"):
+                    elif kind in ("open-task", "open-agent-task", "restart-task", "task-tail"):
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": dict(result, type="task")})
                     elif kind == "run-script-terminal":
@@ -1432,13 +1623,18 @@ class Watcher:
                     slot.refresh_soon(0)
             if slot.visible and slot.kind != "refresh" and now >= slot.refresh_at:
                 slot.enqueue("refresh")
-                slot.refresh_at = now + PROJECT_REFRESH_INTERVAL
+                interval = ACTIVE_PROJECT_REFRESH_INTERVAL if slot.active else PROJECT_REFRESH_INTERVAL
+                slot.refresh_at = now + interval
             if slot.visible and slot.task is not None and now - slot.task_at >= 1:
                 slot.enqueue("task-tail")
                 slot.task_at = now
             if slot.future is None and slot.pending:
                 slot.kind, request = slot.pending.popleft()
-                slot.future = self.pool.submit(slot.execute, slot.kind, request)
+                use_fast = slot.kind != "refresh" or slot.active or slot.event_woken
+                if slot.kind == "refresh":
+                    slot.event_woken = False
+                executor = self.fast_pool if use_fast else self.pool
+                slot.future = executor.submit(slot.execute, slot.kind, request)
         remaining = []
         for slot in self.retired:
             if (slot.future and not slot.future.done()) or (slot.pr_future and not slot.pr_future.done()):
@@ -1686,6 +1882,7 @@ class Watcher:
         # Never close ProjectState while a serial action holds its lock; drain
         # queued OS work before releasing observers, without signaling services.
         self.pool.shutdown(wait=True, cancel_futures=True)
+        self.fast_pool.shutdown(wait=True, cancel_futures=True)
         self.pr_pool.shutdown(wait=True, cancel_futures=True)
         for slot in self.retired:
             slot.project.close()
@@ -1777,6 +1974,16 @@ def main(argv=None):
     command.add_argument("--module", default=str(Path(__file__).resolve().parent))
     command.add_argument("--state-dir")
     command.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
+    command = commands.add_parser("prefs", help="Read or update Rex Sidebar preferences as JSON")
+    command.add_argument("--module", default=str(Path(__file__).resolve().parent))
+    command.add_argument("--state-dir")
+    command.add_argument("--set", dest="set_prefs", action="store_true")
+    command = commands.add_parser("inspect", help="Inspect current workspace snapshot for a session/block as JSON")
+    command.add_argument("--module", default=str(Path(__file__).resolve().parent))
+    command.add_argument("--state-dir")
+    command.add_argument("--scan-dir")
+    command.add_argument("--session", required=True)
+    command.add_argument("--anchor", required=True)
     command = commands.add_parser("scripts", help="Inspect candidates or replace curated commands without executing them")
     command.add_argument("--cwd", help="Project checkout (required except for guide)")
     script_commands = command.add_subparsers(dest="script_action", required=True)
@@ -1797,6 +2004,10 @@ def main(argv=None):
             return adopt(args.module, args.state_dir, args.scan_dir, args.roots)
         if args.command == "settings":
             return settings(args.module, args.state_dir, args.update)
+        if args.command == "prefs":
+            return prefs_command(args.module, args.state_dir, args.set_prefs)
+        if args.command == "inspect":
+            return inspect_workspace(args.module, args.state_dir, args.scan_dir, args.session, args.anchor)
         if args.command == "scripts":
             if args.script_action == "guide":
                 print("""Configure scripts for the current Rex sidebar:

@@ -10,7 +10,7 @@ import subprocess
 import sys
 import uuid
 
-from worker import AGENTS, atomic_json, digest, private_directory
+from worker import AGENTS, atomic_json, digest, locked, private_directory
 
 MODULE = Path(__file__).resolve().parent
 UUID = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
@@ -86,6 +86,37 @@ def rex_environment(environment):
     return result
 
 
+def _safe_getcwd(environment=None):
+    try:
+        return os.getcwd()
+    except OSError:
+        env = os.environ if environment is None else environment
+        pwd = env.get("PWD", "") if hasattr(env, "get") else ""
+        if isinstance(pwd, str) and os.path.isabs(pwd) and "\0" not in pwd:
+            return os.path.normpath(pwd)
+        home = str(Path.home())
+        return home if os.path.isabs(home) and "\0" not in home else "/"
+
+
+def _resolve_arg_path(value, base_cwd):
+    expanded = os.path.expanduser(value)
+    if os.path.isabs(expanded):
+        return os.path.normpath(expanded)
+    try:
+        return os.path.abspath(expanded)
+    except OSError:
+        return os.path.normpath(os.path.join(base_cwd, expanded))
+
+
+def _subprocess_safe_cwd():
+    try:
+        os.getcwd()
+        return None
+    except OSError:
+        home = str(Path.home())
+        return home if os.path.isdir(home) else "/"
+
+
 def own_rex(rex, environment):
     """An inherited session is never evidence that this terminal owns a pane."""
     anchor = environment.get("REX_BLOCK", "")
@@ -94,8 +125,11 @@ def own_rex(rex, environment):
     server = environment.get("REX_SERVER")
     if server and not server.startswith("unix:///"):
         return None  # Do not connect to a remote or ambiguous endpoint.
+    safe_cwd = _subprocess_safe_cwd()
+    extra = {"cwd": safe_cwd} if safe_cwd else {}
     result = subprocess.run([rex, "--autostart=false", "--timeout", "2s", "whoami", "--json"],
-                            env=rex_environment(environment), capture_output=True, text=True, timeout=3, check=True)
+                            env=rex_environment(environment), capture_output=True, text=True, timeout=3, check=True,
+                            **extra)
     identity = json.loads(result.stdout)
     if not isinstance(identity, dict):
         return None
@@ -107,9 +141,9 @@ def own_rex(rex, environment):
     return session, anchor
 
 
-def invocation(provider, arguments, *, observed_cwd=None):
+def invocation(provider, arguments, *, observed_cwd=None, environment=None):
     """Return interactive eligibility and the CLI's declared initial cwd."""
-    cwd = observed_cwd or os.getcwd()
+    cwd = observed_cwd or _safe_getcwd(environment)
     interactive = True
     first_positional = True
     index = 0
@@ -147,15 +181,15 @@ def invocation(provider, arguments, *, observed_cwd=None):
             if provider == "pi" and (not value or key == "--mode" and value != "text"):
                 interactive = False
             if (provider == "omp" and key == "--cwd") or (provider == "codex" and key in ("-C", "--cd")):
-                cwd = os.path.abspath(os.path.expanduser(value))
+                cwd = _resolve_arg_path(value, cwd)
         elif provider == "codex" and argument.startswith("-C") and len(argument) > 2:
-            cwd = os.path.abspath(os.path.expanduser(argument[2:]))
+            cwd = _resolve_arg_path(argument[2:], cwd)
         elif provider in ("omp", "agy", "pi") and argument.startswith("-p") and not argument.startswith("--"):
             interactive = False
         elif not argument.startswith("-") and first_positional:
             interactive = interactive and argument not in NONINTERACTIVE[provider]
             if provider == "opencode" and interactive and observed_cwd is None:
-                cwd = os.path.abspath(argument)
+                cwd = _resolve_arg_path(argument, cwd)
                 interactive = os.path.isdir(cwd)
             first_positional = False
         index += 1
@@ -184,7 +218,16 @@ def wrapper(path):
 def native_binary(provider, explicit=None):
     candidates = [explicit] if explicit else [str(Path(item) / provider) for item in os.get_exec_path()]
     for candidate in candidates:
-        path = Path(candidate).expanduser().absolute()
+        expanded = Path(candidate).expanduser()
+        if expanded.is_absolute():
+            path = expanded
+        else:
+            try:
+                path = expanded.absolute()
+            except OSError:
+                if explicit:
+                    raise FileNotFoundError("native " + provider + " executable is unavailable: " + explicit) from None
+                continue
         if not path.is_file() or not os.access(path, os.X_OK):
             continue
         if wrapper(path):
@@ -276,9 +319,9 @@ def main(argv=None):
         provider = options.command
         binary = native_binary(provider, getattr(options, provider + "_bin"))
         environment = clean_environment(os.environ)
-        interactive, cwd = invocation(provider, arguments)
-        if interactive and sys.stdin.isatty() and sys.stdout.isatty():
-            try:
+        try:
+            interactive, cwd = invocation(provider, arguments, environment=environment)
+            if interactive and sys.stdin.isatty() and sys.stdout.isatty():
                 ownership = own_rex(options.rex, environment)
                 if ownership:
                     environment.update(REX_SESSION=ownership[0], REX_WORKSPACE_SCAN_DIR=str(options.scan_dir),
@@ -291,9 +334,22 @@ def main(argv=None):
                         if provider == "agy":
                             environment.update(REX_SIDEBAR_AGY_ROOT=str(root), REX_SIDEBAR_AGY_PID=str(os.getpid()),
                                                REX_SIDEBAR_AGY_TOKEN=identity)
-            except (OSError, ValueError, subprocess.SubprocessError) as error:
-                print("rex-sidebar: sidebar unavailable: " + str(error), file=sys.stderr)
-                environment = clean_environment(environment)
+                        try:
+                            if not locked(options.state_dir):
+                                safe_cwd = _subprocess_safe_cwd()
+                                popen_extra = {"cwd": safe_cwd} if safe_cwd else {}
+                                subprocess.Popen(
+                                    [sys.executable, "-B", str(MODULE / "worker.py"), "start",
+                                     "--module", str(MODULE), "--rex", options.rex, "--python", sys.executable,
+                                     "--state-dir", str(options.state_dir), "--scan-dir", str(options.scan_dir)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, close_fds=True, **popen_extra,
+                                )
+                        except (OSError, ValueError):
+                            pass
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            print("rex-sidebar: sidebar unavailable: " + str(error), file=sys.stderr)
+            environment = clean_environment(environment)
         # No child process, shell, extra PTY, model/auth/profile/permission settings, or cwd mutation.
         os.execve(binary, [binary, *arguments], environment)
     except FileNotFoundError as error:

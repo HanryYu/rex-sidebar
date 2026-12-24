@@ -1,0 +1,831 @@
+-- Pure Lua custom block plugin for Rex Server 1.1+.
+-- Loaded via `rex.plugin({ name = "com.hanryyu.rexsidebar", module = "rex_sidebar_block" })`.
+-- Rex 1.0.x does not define `rex.plugin` and automatically falls back to the terminal TUI.
+
+local BLOCK_NAME = "com.hanryyu.rexsidebar.panel"
+
+local STYLES = {
+  text = rex.tui.style({}),
+  muted = rex.tui.style({ fg = 8 }),
+  accent = rex.tui.style({ fg = 6 }),
+  error = rex.tui.style({ fg = 1 }),
+  good = rex.tui.style({ fg = 2 }),
+  warn = rex.tui.style({ fg = 3 }),
+  merged = rex.tui.style({ fg = 5 }),
+  heading = rex.tui.style({ bold = true }),
+  project = rex.tui.style({ fg = 6, bold = true }),
+  selected = rex.tui.style({ reverse = true }),
+}
+
+local function clean(value, single_line)
+  if value == nil then return "" end
+  local s = tostring(value)
+  s = s:gsub("\x1b%[[0-9;?]*[ -/]*[@-~]", "")
+  s = s:gsub("\x1b%][^\x07\x1b]*[\x07]", "")
+  if single_line then
+    s = s:gsub("[%c]+", " "):gsub("%s+", " "):match("^%s*(.-)%s*$") or ""
+  else
+    s = s:gsub("\r\n", "\n"):gsub("\r", "\n"):gsub("[%z\1-\8\11\12\14-\31\127]", "")
+  end
+  return s
+end
+
+local function text_width(s)
+  if type(rex.text) == "table" and type(rex.text.width) == "function" then
+    return rex.text.width(s)
+  end
+  return #s
+end
+
+local function text_wrap(s, max_width)
+  if type(rex.text) == "table" and type(rex.text.wrap) == "function" then
+    return rex.text.wrap(s, max_width)
+  end
+  local out = {}
+  local w = math.max(1, max_width)
+  for i = 1, #s, w do
+    out[#out + 1] = s:sub(i, i + w - 1)
+  end
+  return #out > 0 and out or { "" }
+end
+
+local function clip(s, max_width)
+  if max_width <= 0 then return "" end
+  if text_width(s) <= max_width then return s end
+  if type(rex.text) == "table" and type(rex.text.truncate) == "function" then
+    return rex.text.truncate(s, max_width, "…")
+  end
+  if max_width == 1 then return "…" end
+  return s:sub(1, max_width - 1) .. "…"
+end
+
+local function stat_stamp(path)
+  if type(rex.fs) == "table" and type(rex.fs.stat) == "function" then
+    local ok, info = pcall(rex.fs.stat, path)
+    if not ok or type(info) ~= "table" then return nil, false end
+    return tostring(info.mtime or "") .. ":" .. tostring(info.size or ""), true
+  end
+  return nil, false
+end
+
+local function read_file(path)
+  if type(rex.fs) == "table" and type(rex.fs.read) == "function" then
+    local ok, data = pcall(rex.fs.read, path)
+    if ok and type(data) == "string" then return data end
+  end
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local data = f:read("*a")
+  f:close()
+  return data
+end
+
+local function project_prs(project)
+  if type(project) ~= "table" then return {} end
+  local out = {}
+  if type(project.prs) == "table" and #project.prs > 0 then
+    for _, pr in ipairs(project.prs) do
+      if type(pr) == "table" and type(pr.number) == "number" and pr.number > 0 and pr.state ~= "merged" then
+        out[#out + 1] = pr
+      end
+    end
+  elseif type(project.pr) == "table" and type(project.pr.number) == "number" and project.pr.number > 0 and project.pr.state ~= "merged" then
+    out[1] = project.pr
+  end
+  return out
+end
+
+local function entry_enabled(project, id)
+  if type(project) ~= "table" or type(project.entries) ~= "table" then return true end
+  for _, name in ipairs(project.entries) do
+    if name == id then return true end
+  end
+  return false
+end
+
+local function build_rows(snap, collapsed, width)
+  local rows = {}
+  local function add(row)
+    rows[#rows + 1] = row
+    return row
+  end
+  local function plain(text, role, id)
+    return add({ text = text, role = role or "text", id = id })
+  end
+  local function group(id, label, count)
+    if #rows > 0 then plain("", "text", "gap:" .. id) end
+    local detail = count and tostring(count) or nil
+    add({
+      text = label,
+      role = "heading",
+      id = "group:" .. id,
+      group = id,
+      detail = detail,
+      detail_role = "muted",
+      action = { type = "toggle", id = id },
+    })
+    return not collapsed[id]
+  end
+
+  if type(snap) ~= "table" then
+    plain("Loading workspace…", "muted", "loading")
+    return rows
+  end
+
+  local project = type(snap.project) == "table" and snap.project or {}
+  local main = type(snap.main) == "table" and snap.main or {}
+  local cwd = clean(project.cwd or main.cwd or "", true)
+  local title = cwd:match("([^/]+)/?$") or (cwd ~= "" and cwd or "Workspace")
+  local subtitle = clean(project.branch, true)
+  if subtitle == "" then
+    local host = clean(project.host, true)
+    if host ~= "" then subtitle = host end
+  end
+  add({
+    text = "▌ " .. title,
+    role = "project",
+    id = "header",
+    detail = subtitle ~= "" and subtitle or nil,
+    detail_role = "muted",
+  })
+
+  if entry_enabled(project, "editor") then
+    local editor = type(project.editor) == "table" and project.editor or nil
+    local label = editor and clean(editor.label, true) or ""
+    if editor and editor.available == true and label ~= "" then
+      add({
+        text = "Open in " .. label,
+        role = "accent",
+        id = "editor",
+        action = { type = "open-editor", id = editor.id },
+      })
+    elseif label ~= "" then
+      add({
+        text = label .. " unavailable",
+        role = "muted",
+        id = "editor",
+        action = { type = "open-editor" },
+      })
+    end
+  end
+
+  if entry_enabled(project, "terminal") then
+    add({
+      text = "Terminal",
+      role = "accent",
+      id = "terminal",
+      action = { type = "open-terminal" },
+    })
+  end
+
+  local prs = project_prs(project)
+  if entry_enabled(project, "pr") and #prs > 0 then
+    if group("pr", #prs > 1 and "Pull Requests" or "Pull Request", #prs > 1 and #prs or nil) then
+      for idx, pr in ipairs(prs) do
+        local state = clean(pr.state, true):lower()
+        local icon, role, state_label = "●", "good", "Open"
+        if state == "draft" then icon, role, state_label = "○", "warn", "Draft"
+        elseif state == "closed" then icon, role, state_label = "✗", "error", "Closed" end
+        local repo = clean(pr.repo, true)
+        local prefix = (#prs > 1 and repo ~= "" and repo ~= title) and repo or "PR"
+        local checks = type(pr.checks) == "table" and pr.checks or {}
+        local detail, detail_role = nil, "muted"
+        if (checks.failed or 0) > 0 then
+          detail, detail_role = "✗ " .. tostring(checks.failed) .. " failed", "error"
+        elseif (checks.pending or 0) > 0 then
+          detail, detail_role = "◐ pending", "warn"
+        elseif (checks.total or 0) > 0 then
+          detail, detail_role = "✓ " .. tostring(checks.passed or 0) .. "/" .. tostring(checks.total), "good"
+        end
+        local pr_action = (type(pr.key) == "string" and pr.key ~= "")
+          and { type = "open-pr", id = pr.key }
+          or { type = "open-pr" }
+        add({
+          text = string.format("%s %s #%d · %s", icon, prefix, pr.number, state_label),
+          role = role,
+          id = "pr:" .. tostring(pr.key or idx),
+          detail = detail,
+          detail_role = detail_role,
+          action = pr_action,
+          pr = pr,
+        })
+        local pr_title = clean(pr.title, true)
+        if pr_title ~= "" then
+          plain("  │ " .. pr_title, "text", "pr-title:" .. tostring(pr.key or idx))
+        end
+      end
+    end
+  end
+
+  if project.git == true and (entry_enabled(project, "changes") or entry_enabled(project, "commit")) then
+    local changes = type(project.changes) == "table" and project.changes or {}
+    local files = tonumber(changes.files) or 0
+    local added = tonumber(changes.added) or 0
+    local removed = tonumber(changes.removed) or 0
+    local staged = tonumber(changes.staged) or 0
+    if group("git", "Git", files > 0 and files or nil) then
+      if entry_enabled(project, "changes") then
+        local label = files > 0 and ("Changes · " .. tostring(files) .. (files == 1 and " file" or " files")) or "Changes"
+        local detail = (added > 0 or removed > 0) and string.format("+%d -%d", added, removed) or "clean"
+        add({
+          text = label,
+          role = "text",
+          id = "changes",
+          detail = detail,
+          detail_role = (added > 0 or removed > 0) and "good" or "muted",
+          action = { type = "diff" },
+        })
+      end
+      if entry_enabled(project, "commit") then
+        add({
+          text = "Commit staged",
+          role = staged > 0 and "accent" or "muted",
+          id = "commit",
+          detail = staged > 0 and (tostring(staged) .. " staged") or "0",
+          detail_role = staged > 0 and "good" or "muted",
+          action = { type = "commit" },
+        })
+      end
+    end
+  end
+
+  local omp_agents = {}
+  if type(snap.agents) == "table" then
+    for _, a in ipairs(snap.agents) do
+      if type(a) == "table" and type(a.key) == "string" then omp_agents[#omp_agents + 1] = a end
+    end
+  end
+  local subagents, seen_sub = {}, {}
+  if type(project.subagents) == "table" then
+    for _, sub in ipairs(project.subagents) do
+      if type(sub) == "table" and type(sub.id) == "string" and not seen_sub[sub.id] then
+        seen_sub[sub.id] = true
+        subagents[#subagents + 1] = sub
+      end
+    end
+  end
+  if type(project.agentTasks) == "table" then
+    for _, t in ipairs(project.agentTasks) do
+      if type(t) == "table" and t.kind == "subagent" and type(t.id) == "string" and not seen_sub[t.id] then
+        seen_sub[t.id] = true
+        subagents[#subagents + 1] = t
+      end
+    end
+  end
+
+  local sub_total = #omp_agents + #subagents
+  if entry_enabled(project, "subagents") and sub_total > 0 then
+    if group("agents", "Subagents", sub_total) then
+      for _, agent in ipairs(omp_agents) do
+        local st = clean(agent.status, true)
+        local detail_role = st == "working" and "warn" or ((st == "done" or st == "idle" or st == "completed") and "good" or (st == "failed" and "error" or "muted"))
+        add({
+          text = clean(agent.name or agent.id or agent.key, true),
+          role = snap.selected == agent.key and "accent" or (st == "failed" and "error" or "text"),
+          id = "agent:" .. agent.key,
+          detail = st ~= "" and st or "unknown",
+          detail_role = detail_role,
+          action = { type = "select", key = agent.key },
+        })
+      end
+      for _, sub in ipairs(subagents) do
+        local st = clean(sub.state, true):lower()
+        local icon, role, detail, detail_role = "○ ", "text", st, "muted"
+        if st == "running" or st == "working" then
+          icon, detail_role = "● ", "warn"
+          local tot = tonumber(sub.stepsTotal) or 0
+          local done = tonumber(sub.stepsDone) or 0
+          if tot > 0 then
+            detail = string.format("%d/%d", done, tot)
+          else
+            detail = clean(sub.elapsed or sub.detail or "running", true)
+          end
+        elseif st == "done" or st == "completed" or st == "idle" then
+          icon, detail, detail_role = "✓ ", "done", "good"
+        elseif st == "failed" or st == "error" then
+          icon, role, detail, detail_role = "✗ ", "error", "failed", "error"
+        end
+        add({
+          text = icon .. clean(sub.label or sub.id, true),
+          role = role,
+          id = "subagent:" .. sub.id,
+          detail = detail,
+          detail_role = detail_role,
+          action = { type = "open-agent-task", id = sub.id },
+          subagent = sub,
+        })
+      end
+    end
+  end
+
+  local running_scripts, script_panes, agent_tasks = {}, {}, {}
+  local running_ids = {}
+  if type(project.scripts) == "table" then
+    for _, sc in ipairs(project.scripts) do
+      if type(sc) == "table" and type(sc.id) == "string" and sc.state == "running" then
+        running_scripts[#running_scripts + 1] = sc
+        running_ids[sc.id] = true
+      end
+    end
+  end
+  if type(snap.scriptPanes) == "table" then
+    for _, sp in ipairs(snap.scriptPanes) do
+      if type(sp) == "table" and type(sp.id) == "string" and type(sp.blockId) == "string" then
+        script_panes[#script_panes + 1] = sp
+        running_ids[sp.id] = true
+      end
+    end
+  end
+  if type(project.agentTasks) == "table" then
+    for _, t in ipairs(project.agentTasks) do
+      if type(t) == "table" and type(t.id) == "string" and t.kind ~= "subagent" then
+        agent_tasks[#agent_tasks + 1] = t
+      end
+    end
+  end
+
+  local idle_scripts = {}
+  if type(project.scripts) == "table" then
+    for _, sc in ipairs(project.scripts) do
+      if type(sc) == "table" and type(sc.id) == "string" and not running_ids[sc.id] then
+        idle_scripts[#idle_scripts + 1] = sc
+      end
+    end
+  end
+  if entry_enabled(project, "scripts") then
+    if group("scripts", "Scripts", #idle_scripts > 0 and #idle_scripts or nil) then
+      for _, sc in ipairs(idle_scripts) do
+        local st = clean(sc.state, true)
+        local detail = st ~= "" and st or (sc.interactive == true and "tty" or nil)
+        add({
+          text = "Run " .. clean(sc.label or sc.id, true),
+          role = st == "failed" and "error" or "text",
+          id = "script:" .. sc.id,
+          detail = detail,
+          detail_role = st == "failed" and "error" or "muted",
+          action = { type = sc.interactive == true and "run-script-terminal" or "run-script", id = sc.id },
+          script = sc,
+        })
+      end
+      local caps = type(snap.capabilities) == "table" and snap.capabilities or {}
+      add({
+        text = "Add script",
+        role = "accent",
+        id = "add-script",
+        action = { type = caps.scriptCuration == true and "curate-scripts" or "draft-scripts" },
+      })
+    end
+  end
+
+  if entry_enabled(project, "servers") and type(project.servers) == "table" and #project.servers > 0 then
+    if group("servers", "Servers", #project.servers) then
+      for _, srv in ipairs(project.servers) do
+        if type(srv) == "table" and type(srv.id) == "string" then
+          add({
+            text = clean(srv.label or srv.url or srv.id, true),
+            role = "accent",
+            id = "server:" .. srv.id,
+            detail = srv.port and (":" .. tostring(srv.port)) or nil,
+            detail_role = "muted",
+            action = { type = "open-url", id = srv.id },
+            server = srv,
+          })
+        end
+      end
+    end
+  end
+
+  if entry_enabled(project, "servers") and type(snap.companions) == "table" and #snap.companions > 0 then
+    if group("views", "Views", #snap.companions) then
+      for _, c in ipairs(snap.companions) do
+        if type(c) == "table" and type(c.id) == "string" then
+          add({
+            text = clean(c.label or c.id, true),
+            role = "accent",
+            id = "companion:" .. c.id,
+            detail = c.detail and clean(c.detail, true) or nil,
+            detail_role = "muted",
+            action = { type = "focus-companion", id = c.id },
+          })
+        end
+      end
+    end
+  end
+
+  local project_error = clean(project.error, true)
+  if project_error ~= "" then
+    plain("", "text", "gap:error")
+    local wrapped = text_wrap("! " .. project_error, math.max(10, width - 2))
+    for i, line in ipairs(wrapped) do
+      plain("  " .. line, "error", "error:" .. tostring(i))
+    end
+  end
+
+  local running_total = #running_scripts + #script_panes + #agent_tasks
+  if entry_enabled(project, "tasks") and running_total > 0 then
+    plain("", "text", "gap:running")
+    plain("Running · " .. tostring(running_total), "heading", "running")
+    for _, t in ipairs(running_scripts) do
+      add({
+        text = "● " .. clean(t.label or t.id, true),
+        role = "good",
+        id = "task:" .. t.id,
+        action = { type = "open-task", id = t.id },
+      })
+    end
+    for _, sp in ipairs(script_panes) do
+      add({
+        text = "● " .. clean(sp.label or sp.id, true),
+        role = "good",
+        id = "script-pane:" .. sp.id,
+        detail = "pane",
+        detail_role = "muted",
+        action = { type = "open-script-pane", id = sp.id },
+      })
+    end
+    for _, t in ipairs(agent_tasks) do
+      add({
+        text = "● " .. clean(t.label or t.id, true),
+        role = "warn",
+        id = "agent-task:" .. t.id,
+        detail = clean(t.detail or t.elapsed or "", true),
+        detail_role = "warn",
+        action = { type = "open-agent-task", id = t.id },
+        subagent = t,
+      })
+    end
+  end
+
+  return rows
+end
+
+local function load_snapshot(self, force, is_create)
+  local root = self.options and self.options.root
+  if type(root) ~= "string" or root == "" then return false end
+  local path = root .. "/view.json"
+  local stamp, has_stat = stat_stamp(path)
+  if has_stat and not force and self.cache.stamp == stamp then return false end
+  local raw = read_file(path)
+  if type(raw) ~= "string" or raw == "" then return false end
+  if not has_stat and not force and self.cache.raw == raw then return false end
+  local ok, data = pcall(rex.json.decode, raw)
+  if not ok or type(data) ~= "table" then return false end
+  self.cache.stamp = stamp
+  self.cache.raw = raw
+  if data.closed == true then
+    -- Never self-close during create() or before observing an open snapshot:
+    -- when reopening a previously hidden sidebar, view.json on disk still
+    -- carries closed=true until controller:publish() flushes closed=false.
+    if not is_create and self.cache.ever_open == true then
+      self.cache.snap = data
+      self:close()
+      return true
+    end
+    return false
+  end
+  self.cache.ever_open = true
+  self.cache.snap = data
+  local project = type(data.project) == "table" and data.project or {}
+  local main = type(data.main) == "table" and data.main or {}
+  local cwd = clean(project.cwd or main.cwd or "", true)
+  local name = cwd:match("([^/]+)/?$")
+  if name and name ~= "" then
+    self:set_title("Sidebar · " .. name)
+  end
+  if type(data.notice) == "string" then
+    if data.notice ~= self.cache.remote_notice or data.noticeError ~= self.cache.remote_error then
+      self.cache.notice = clean(data.notice, true)
+      self.cache.notice_error = data.noticeError == true
+      self.cache.remote_notice = data.notice
+      self.cache.remote_error = data.noticeError == true
+    end
+  end
+  self.cache.dirty = true
+  return true
+end
+
+local function ensure_rows(self, width)
+  width = math.max(12, width or self.cache.width or 30)
+  if self.cache.dirty or self.cache.width ~= width or not self.cache.rows then
+    self.cache.width = width
+    self.cache.rows = build_rows(self.cache.snap, self.state.collapsed, width)
+    self.cache.dirty = false
+    local focus_id = self.state.focus_id
+    local found = false
+    if focus_id then
+      for _, row in ipairs(self.cache.rows) do
+        if row.action and row.id == focus_id then
+          found = true
+          break
+        end
+      end
+    end
+    if not found then
+      for _, row in ipairs(self.cache.rows) do
+        if row.action then
+          self.state.focus_id = row.id
+          break
+        end
+      end
+    end
+  end
+  return self.cache.rows
+end
+
+local function focus_index(self)
+  local rows = ensure_rows(self)
+  for i, row in ipairs(rows) do
+    if row.action and row.id == self.state.focus_id then return i, row end
+  end
+  return nil, nil
+end
+
+local function move_focus(self, delta)
+  local rows = ensure_rows(self)
+  local indices = {}
+  local cur_pos = 1
+  for i, row in ipairs(rows) do
+    if row.action then
+      indices[#indices + 1] = i
+      if row.id == self.state.focus_id then cur_pos = #indices end
+    end
+  end
+  if #indices == 0 then return end
+  local next_pos = math.max(1, math.min(#indices, cur_pos + delta))
+  local row_idx = indices[next_pos]
+  self.state.focus_id = rows[row_idx].id
+  local avail = math.max(1, (self.cache.height or 24) - 1)
+  local offset = self.cache.offset or 0
+  if row_idx - 1 < offset then
+    self.cache.offset = row_idx - 1
+  elseif row_idx > offset + avail then
+    self.cache.offset = row_idx - avail
+  end
+  self:redraw()
+end
+
+local function emit_action(self, action)
+  self.cache.notice = ""
+  self.cache.notice_error = false
+  self:emit("sidebar_action", { payload = rex.json.encode(action) })
+end
+
+local function copy_best(self)
+  local snap = type(self.cache.snap) == "table" and self.cache.snap or {}
+  local project = type(snap.project) == "table" and snap.project or {}
+  local main = type(snap.main) == "table" and snap.main or {}
+  local text, is_err = nil, false
+  if self.cache.notice_error and type(self.cache.notice) == "string" and self.cache.notice ~= "" then
+    text, is_err = self.cache.notice, true
+  elseif type(project.error) == "string" and project.error ~= "" then
+    text, is_err = clean(project.error, false), true
+  else
+    local _, row = focus_index(self)
+    if row then
+      if row.pr and type(row.pr.url) == "string" and row.pr.url ~= "" then
+        text = row.pr.url
+      elseif row.script and type(row.script.command) == "string" and row.script.command ~= "" then
+        text = row.script.command
+      elseif row.server and type(row.server.url) == "string" and row.server.url ~= "" then
+        text = row.server.url
+      elseif row.subagent then
+        text = clean(row.subagent.command or row.subagent.activity or row.subagent.label or "", false)
+      else
+        text = clean(project.cwd or main.cwd or row.text, false)
+      end
+    end
+  end
+  if text and text ~= "" then
+    local copied = false
+    if type(self.copy) == "function" then
+      copied = pcall(self.copy, self, text)
+    end
+    if copied then
+      self.cache.notice = is_err and "Copied error to clipboard" or "Copied to clipboard"
+      self.cache.notice_error = false
+    else
+      self.cache.notice = "Clipboard unavailable"
+      self.cache.notice_error = true
+    end
+    self:redraw()
+  end
+end
+
+rex.block_type({
+  name = BLOCK_NAME,
+  title = "Rex Sidebar",
+  description = "Agent workspace sidebar rendered as a pure Lua custom block.",
+  options = { root = "string" },
+  events = {
+    sidebar_action = { payload = "string" },
+  },
+  methods = {
+    refresh = {
+      description = "Reload view.json and redraw the sidebar immediately.",
+      run = function(self)
+        load_snapshot(self, true)
+        self:redraw()
+        return { ok = true }
+      end,
+    },
+    state = {
+      description = "Return current sidebar state for inspection.",
+      run = function(self)
+        local rows = ensure_rows(self)
+        return {
+          root = self.options and self.options.root or "",
+          focus = self.state.focus_id or "",
+          collapsed = self.state.collapsed or {},
+          rowCount = #rows,
+        }
+      end,
+    },
+    toggle_group = {
+      description = "Fold or unfold a sidebar section.",
+      run = function(self, args)
+        local id = type(args) == "table" and args.id
+        if type(id) ~= "string" or id == "" then return { ok = false } end
+        self.state.collapsed[id] = not self.state.collapsed[id] or nil
+        self.cache.dirty = true
+        self:redraw()
+        return { ok = true, collapsed = self.state.collapsed[id] == true }
+      end,
+    },
+  },
+  create = function(self)
+    if type(self.state.collapsed) ~= "table" then self.state.collapsed = {} end
+    self.cache.offset = 0
+    self.cache.dirty = true
+    self.cache.notice = ""
+    self.cache.notice_error = false
+    self.cache.ever_open = false
+    load_snapshot(self, true, true)
+    self:every(0.5, function()
+      if load_snapshot(self, false, false) then
+        self:redraw()
+      end
+    end)
+  end,
+  key = function(self, ev)
+    local k = type(ev) == "table" and tostring(ev.key or "") or ""
+    if self.cache.commit_field then
+      if k == "escape" or k == "esc" then
+        self.cache.commit_field = nil
+        self:redraw()
+        return
+      elseif k == "enter" or k == "return" then
+        local msg = clean(self.cache.commit_field.text, true)
+        self.cache.commit_field = nil
+        if msg ~= "" then
+          emit_action(self, { type = "commit", message = msg })
+        else
+          self.cache.notice = "Enter a commit message"
+          self.cache.notice_error = true
+        end
+        self:redraw()
+        return
+      else
+        self.cache.commit_field:key(ev)
+        self:redraw()
+        return
+      end
+    end
+
+    if k == "q" or k == "ctrl+c" or k == "ctrl+d" then
+      emit_action(self, { type = "hide" })
+      return
+    elseif k == "," then
+      emit_action(self, { type = "open-settings" })
+      return
+    elseif k == "j" or k == "down" or k == "tab" then
+      move_focus(self, 1)
+    elseif k == "k" or k == "up" or k == "shift+tab" or k == "backtab" then
+      move_focus(self, -1)
+    elseif k == "pageup" then
+      move_focus(self, -math.max(1, (self.cache.height or 24) - 2))
+    elseif k == "pagedown" then
+      move_focus(self, math.max(1, (self.cache.height or 24) - 2))
+    elseif k == "home" or k == "g" then
+      move_focus(self, -10000)
+    elseif k == "end" or k == "G" then
+      move_focus(self, 10000)
+    elseif k == "y" or k == "Y" then
+      copy_best(self)
+    elseif k == "r" then
+      local _, row = focus_index(self)
+      if row and row.action and row.action.type == "open-pr" then
+        self.cache.notice = "Refreshing PR…"
+        self.cache.notice_error = false
+        emit_action(self, { type = "refresh-pr" })
+        self:redraw()
+      else
+        load_snapshot(self, true)
+        self:redraw()
+      end
+    elseif k == "left" or k == "right" then
+      local _, row = focus_index(self)
+      if row and row.group then
+        self.state.collapsed[row.group] = (k == "left") or nil
+        self.cache.dirty = true
+        self:redraw()
+      end
+    elseif k == "enter" or k == "return" or k == " " or k == "space" then
+      local _, row = focus_index(self)
+      if not row or not row.action then return end
+      if row.action.type == "toggle" and row.action.id then
+        self.state.collapsed[row.action.id] = not self.state.collapsed[row.action.id] or nil
+        self.cache.dirty = true
+        self:redraw()
+      elseif row.action.type == "commit" then
+        if type(rex.tui) == "table" and type(rex.tui.field) == "function" then
+          self.cache.commit_field = rex.tui.field({ placeholder = "Commit message…" })
+          self:redraw()
+        else
+          emit_action(self, row.action)
+        end
+      else
+        emit_action(self, row.action)
+      end
+    end
+  end,
+  draw = function(self, frame)
+    frame:fill()
+    local w = math.max(1, frame.width)
+    local h = math.max(1, frame.height)
+    self.cache.height = h
+    local has_input = self.cache.commit_field ~= nil
+    local footer_rows = h > (has_input and 1 or 0) and 1 or 0
+    local avail = math.max(0, h - footer_rows - (has_input and 1 or 0))
+    local rows = ensure_rows(self, w)
+    local max_offset = math.max(0, #rows - avail)
+    local offset = math.min(self.cache.offset or 0, max_offset)
+    self.cache.offset = offset
+
+    for i = 1, avail do
+      local row = rows[offset + i]
+      if not row then break end
+      local focused = row.action ~= nil and row.id == self.state.focus_id and not has_input
+      local marker = ""
+      if row.action then
+        if row.group then
+          marker = self.state.collapsed[row.group] and "▸ " or "▾ "
+        elseif focused then
+          marker = "› "
+        else
+          marker = "  "
+        end
+      end
+      local label = marker .. row.text
+      local style = focused and STYLES.selected or (STYLES[row.role] or STYLES.text)
+      local detail = row.detail
+      if detail and detail ~= "" and w >= 12 then
+        local dw = text_width(detail)
+        if dw + 4 < w then
+          local budget = w - dw - 2
+          local left = clip(label, budget)
+          local pad_len = math.max(1, w - text_width(left) - dw)
+          if focused then
+            frame:print(1, i, style(left .. string.rep(" ", pad_len) .. detail))
+          else
+            local dstyle = STYLES[row.detail_role or "muted"] or STYLES.muted
+            frame:print(1, i, style(left), string.rep(" ", pad_len), dstyle(detail))
+          end
+        else
+          frame:print(1, i, style(clip(label, w)))
+        end
+      else
+        local out = clip(label, w)
+        if focused then
+          local pad_len = math.max(0, w - text_width(out))
+          frame:print(1, i, style(out .. string.rep(" ", pad_len)))
+        else
+          frame:print(1, i, style(out))
+        end
+      end
+    end
+
+    if footer_rows > 0 then
+      local fy = avail + 1
+      local footer = self.cache.notice or ""
+      local fstyle = self.cache.notice_error and STYLES.error or STYLES.muted
+      if self.cache.notice_error and footer ~= "" then footer = "! " .. footer end
+      if footer == "" then
+        footer = w >= 28 and "↑↓ Move  ↵ Open  y Copy  q Hide" or "↑↓ ↵ y q"
+      end
+      local settings_hint = w >= 24 and ", Settings" or ""
+      if settings_hint ~= "" and w > text_width(settings_hint) + 4 then
+        local left_budget = w - text_width(settings_hint) - 1
+        local left = clip(footer, left_budget)
+        local pad_len = math.max(1, w - text_width(left) - text_width(settings_hint))
+        frame:print(1, fy, fstyle(left), string.rep(" ", pad_len), STYLES.muted(settings_hint))
+      else
+        frame:print(1, fy, fstyle(clip(footer, w)))
+      end
+    end
+
+    if has_input and h >= 2 then
+      frame:print(1, h, STYLES.accent("Commit › "))
+      frame:field(10, h, math.max(1, w - 9), self.cache.commit_field)
+    end
+  end,
+})

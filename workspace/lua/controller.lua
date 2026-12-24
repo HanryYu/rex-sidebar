@@ -2,6 +2,8 @@
 local Controller = {}
 Controller.__index = Controller
 local terminal = "com.superlogical.terminal"
+local lua_panel_creator = "com.hanryyu.rexsidebar"
+local lua_panel_block = "com.hanryyu.rexsidebar.panel"
 local terminal_ratio = 5 / 6
 local restore_sweep_delay = 6
 local idle_shells = {
@@ -86,6 +88,18 @@ local function agent_of(state, key)
   for _, agent in ipairs(state.source.agents or {}) do
     if agent.key == key then return agent end
   end
+end
+
+local function effective_cwd(state)
+  local project = type(state.project) == "table" and state.project or nil
+  if project and project.cwdMissing == true then
+    local home = os.getenv("HOME")
+    return (type(home) == "string" and home ~= "") and home or "/"
+  end
+  if project and type(project.cwd) == "string" and project.cwd ~= "" then
+    return project.cwd
+  end
+  return state.source.main.cwd
 end
 
 local function window_label(state)
@@ -248,7 +262,7 @@ function Controller:open_terminal(state)
     local created = self:call("session.new_split", { session_id = state.source.session,
       anchor_id = state.source.anchor, direction = "vertical", side = "after", ratio = terminal_ratio, focus = false,
       layout = self.api.layout.block { flavor = terminal .. ".shell", label = "Terminal",
-        options = { cwd = state.source.main.cwd } } })
+        options = { cwd = effective_cwd(state) } } })
     state.project_terminal = created.block_ids[1]
     -- The GUI may mount the terminal with its equal-split default.
     state.terminal_settle_until = os.time() + 3
@@ -274,6 +288,10 @@ function Controller:write(state, name, data)
   if state.serialized[name] == encoded then return end
   state.serialized[name] = encoded
   self:emit(state, "publish", { name = name, data = data })
+  if name == "view.json" and state.panel and state.panel_kind == "lua" and self.api.block and self.api.block.call then
+    pcall(self.api.block.call, lua_panel_creator, "refresh", {
+      session_id = state.source.session, block_id = state.panel })
+  end
 end
 
 local function companion_kind(label, process)
@@ -496,9 +514,89 @@ function Controller:open_script_terminal(state, spec)
     },
   })
   local block_id = created.block_ids[1]
-  state.script_panes[spec.id] = { id = spec.id, blockId = block_id, label = label }
+  state.script_panes[spec.id] = {
+    id = spec.id,
+    blockId = block_id,
+    label = label,
+    command = type(spec.command) == "string" and spec.command or "",
+    cwd = spec.cwd,
+  }
   self:disown(state, block_id)
   self:notice(state, "Running " .. label .. " in pane")
+  self:publish(state)
+end
+
+function Controller:script_pane_snapshot(state, pane, stopped)
+  local running = false
+  local pid, exit_code = nil, nil
+  if not stopped and pane.blockId then
+    local ok, process = pcall(self.api.block.call, terminal, "process", {
+      session_id = state.source.session, block_id = pane.blockId })
+    if ok and type(process) == "table" then
+      local proc = process.foreground or process.child
+      if type(proc) == "table" and type(proc.pid) == "number" then pid = proc.pid end
+      if type(process.last_exit) == "table" then
+        exit_code = process.last_exit.exit_code
+        running = false
+      else
+        running = true
+      end
+    end
+  end
+  local task_state = stopped and "stopped" or (running and "running" or (exit_code == 0 and "done" or "failed"))
+  local lines = {
+    "Interactive terminal pane (" .. tostring(pane.blockId or "closed") .. ")",
+    "",
+    running and "Status: running in interactive Rex pane." or (stopped and "Status: stopped and pane closed." or "Status: process exited."),
+    "Shortcuts: f Focus pane · x Stop · X Force kill · r Restart · Esc Close",
+  }
+  return {
+    id = pane.id,
+    label = pane.label,
+    kind = "script-pane",
+    command = pane.command or "",
+    cwd = pane.cwd or "",
+    pid = pid,
+    state = task_state,
+    exitCode = exit_code,
+    stoppable = running,
+    restartable = true,
+    focusable = not stopped,
+    text = table.concat(lines, "\n"),
+  }
+end
+
+function Controller:open_script_pane(state, id)
+  if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+  if type(id) ~= "string" or id == "" then error("Invalid script pane ID", 0) end
+  local view, window = self:valid_anchor(state)
+  if window_of(view, state.panel) ~= window or state.window ~= window.window_id then
+    error("The workspace panel is no longer in its source window", 0)
+  end
+  local pane = state.script_panes and state.script_panes[id]
+  if not pane or window_of(view, pane.blockId) ~= window then
+    if state.script_panes then state.script_panes[id] = nil end
+    self:publish(state)
+    error("The script pane is closed", 0)
+  end
+  self:close_preview(state, false)
+  state.task_seq = (state.task_seq or 0) + 1
+  state.task_token = state.task_seq
+  state.preview_script_pane = id
+  local snapshot = self:script_pane_snapshot(state, pane, false)
+  self:preview(state, { type = "task", taskToken = state.task_token, task = snapshot })
+end
+
+function Controller:stop_script_pane(state, id)
+  local pane = state.script_panes and state.script_panes[id]
+  if not pane then error("The script pane is already closed", 0) end
+  self:close_block(state, pane.blockId)
+  state.script_panes[id] = nil
+  local snapshot = self:script_pane_snapshot(state, pane, true)
+  if state.preview and state.preview_kind == "task" and state.preview_script_pane == id then
+    self:write(state, "task.json", { v = 1, task = snapshot })
+  end
+  self:notice(state, "Stopped " .. tostring(pane.label or id))
   self:publish(state)
 end
 
@@ -520,7 +618,7 @@ function Controller:publish(state)
   self:write(state, "workspace.json", { v = 2, controller = "lua", pid = self.worker_pid,
     renderer = "ratatui",
     ompPid = source.pid, session = source.session, anchor = source.anchor,
-    sessionId = source.sessionId, panel = state.panel, detail = state.detail,
+    sessionId = source.sessionId, panel = state.panel, panelKind = state.panel_kind, detail = state.detail,
     taskId = source.taskId,
     preview = state.preview, previewLayer = state.preview_layer, window = state.window,
     previewKind = state.preview_kind,
@@ -564,15 +662,48 @@ function Controller:valid_anchor(state)
   error("The anchor pane does not belong to this conversation; no layout was changed", 0)
 end
 
+function Controller:supports_lua_panel()
+  local mode = (os.getenv("REX_SIDEBAR_BLOCK_MODE") or "auto"):lower()
+  if mode == "terminal" then return false end
+  if self.lua_panel_supported ~= nil then return self.lua_panel_supported end
+  local ok, result = pcall(self.api.call, "block_creator.list", {})
+  if not ok or type(result) ~= "table" then
+    self.lua_panel_supported = false
+    return false
+  end
+  for _, creator in ipairs(result.creators or {}) do
+    if type(creator) == "table" then
+      if creator.name == lua_panel_block then
+        self.lua_panel_supported = true
+        return true
+      end
+      for _, flavor in ipairs(creator.flavors or {}) do
+        if type(flavor) == "table" and (flavor.flavor == lua_panel_block or flavor.name == lua_panel_block) then
+          self.lua_panel_supported = true
+          return true
+        end
+      end
+    end
+  end
+  self.lua_panel_supported = false
+  return false
+end
+
 function Controller:layout(program, state, label)
   if program == "detail" then
     if (state.source.provider or "omp") ~= "omp" then error("Native details require native OMP", 0) end
     return self.api.layout.block { flavor = terminal .. ".shell", label = label,
-      options = { shell = "none", cwd = state.source.main.cwd,
+      options = { shell = "none", cwd = effective_cwd(state),
         command = { state.source.ompExecutable, "rex-view", "--root", state.root, "--module", self.module } } }
   end
+  if program == "panel" and self:supports_lua_panel() then
+    state.panel_kind = "lua"
+    return self.api.layout.block { flavor = lua_panel_block, label = label,
+      options = { root = state.root } }
+  end
+  if program == "panel" then state.panel_kind = "terminal" end
   return self.api.layout.block { flavor = terminal .. ".shell", label = label,
-    options = { shell = "none", cwd = state.source.main.cwd,
+    options = { shell = "none", cwd = effective_cwd(state),
       command = { self.module .. "/tui-entry", program, state.root, "request",
         self.python, "-B", self.module .. "/worker.py", "request", "--root", state.root,
         "--module", self.module, "--state-dir", self.state_dir,
@@ -636,7 +767,7 @@ end
 
 function Controller:close_preview(state, restore_focus)
   local id, layer = state.preview, state.preview_layer
-  state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
+  state.preview, state.preview_layer, state.preview_kind, state.preview_script_pane = nil, nil, nil, nil
   self:stop_task(state)
   self:stop_pr(state)
   local active = false
@@ -710,10 +841,21 @@ function Controller:is_reclaimable_observer(session, block_id, opts)
   opts = opts or {}
   local ok, process = pcall(self.api.block.call, terminal, "process", {
     session_id = session, block_id = block_id })
-  if not ok or type(process) ~= "table" then return false end
+  if not ok or type(process) ~= "table" then
+    if opts.allow_stale_panel then
+      local lua_ok, lua_state = pcall(self.api.block.call, lua_panel_creator, "state", {
+        session_id = session, block_id = block_id })
+      if lua_ok and type(lua_state) == "table" then return true end
+    end
+    return false
+  end
   if is_idle_shell_process(process) then return true end
+  local fg = proc_name(process.foreground)
+  if opts.allow_stale_panel and (fg == "rex-workspace-panel" or fg == "tui-entry") then
+    return true
+  end
   if opts.tracked and opts.allow_stale_login then
-    if proc_name(process.foreground) == "login" and #(process.ancestors or {}) == 0 then
+    if fg == "login" and #(process.ancestors or {}) == 0 then
       return true
     end
   end
@@ -757,22 +899,22 @@ function Controller:collect_stale_observers(state, view, window)
     end
     local allow_stale_login = entry.pid ~= nil and entry.pid ~= state.source.pid
     if entry.panel and not live[entry.panel] and window_of(view, entry.panel) == window then
-      if self:is_reclaimable_observer(session, entry.panel, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.panel, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_panel(entry.panel)
       end
     end
     if entry.detail and not live[entry.detail] and window_of(view, entry.detail) == window then
-      if self:is_reclaimable_observer(session, entry.detail, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.detail, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_extra(entry.detail, nil)
       end
     end
     if entry.preview and not live[entry.preview] and window_of(view, entry.preview) == window then
-      if self:is_reclaimable_observer(session, entry.preview, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.preview, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_extra(entry.preview, entry.previewLayer)
       end
     end
     if entry.settingsPane and not live[entry.settingsPane] and window_of(view, entry.settingsPane) == window then
-      if self:is_reclaimable_observer(session, entry.settingsPane, { tracked = true, allow_stale_login = allow_stale_login }) then
+      if self:is_reclaimable_observer(session, entry.settingsPane, { tracked = true, allow_stale_login = allow_stale_login, allow_stale_panel = true }) then
         add_extra(entry.settingsPane, entry.settingsLayer)
       end
     end
@@ -795,14 +937,14 @@ function Controller:collect_stale_observers(state, view, window)
           local label = labels[id]
           if label == "Workspace" then
             if not live[id] and not reserved[id]
-                and self:is_reclaimable_observer(session, id, { tracked = false }) then
+                and self:is_reclaimable_observer(session, id, { tracked = false, allow_stale_panel = true }) then
               add_panel(id)
             else
               break
             end
           elseif label == "Subagent" then
             if not live[id] and not reserved[id]
-                and self:is_reclaimable_observer(session, id, { tracked = false }) then
+                and self:is_reclaimable_observer(session, id, { tracked = false, allow_stale_panel = true }) then
               add_extra(id, nil)
             else
               break
@@ -825,7 +967,7 @@ function Controller:collect_stale_observers(state, view, window)
         local id = layer_blocks[1]
         local label = labels[id]
         if floating_observer_labels[label] and not seen[id] and not live[id] and not reserved[id]
-            and self:is_reclaimable_observer(session, id, { tracked = false }) then
+            and self:is_reclaimable_observer(session, id, { tracked = false, allow_stale_panel = true }) then
           add_extra(id, layer.layer_id)
         end
       end
@@ -872,7 +1014,7 @@ function Controller:sweep_orphaned_managed()
             if layer_field then entry[layer_field] = nil end
             return true
           end
-          if self:is_reclaimable_observer(session, id, { tracked = true }) then
+          if self:is_reclaimable_observer(session, id, { tracked = true, allow_stale_panel = true }) then
             if self:close_layer_in_session(session, layer_field and entry[layer_field] or nil, id) then
               entry[block_field] = nil
               if layer_field then entry[layer_field] = nil end
@@ -954,6 +1096,8 @@ function Controller:adopt(state, saved)
       return true
     end
     state.panel, state.window = saved.panel, owner.window_id
+    state.panel_kind = saved.panelKind
+    state.window_active = view.active_window_id == owner.window_id
     state.hidden = false
     if saved.detail and window_of(view, saved.detail) == owner then
       state.detail = saved.detail
@@ -1018,8 +1162,18 @@ function Controller:layout_changed(session, now)
         self:call("session.resize_pane", { session_id = session, direction = "vertical",
           before_block_id = state.source.anchor, after_block_id = bottom, ratio = terminal_ratio })
       end
-      if panel and self:refresh_companions(state, view) then
-        self:publish(state)
+      if panel then
+        local is_active = view.active_window_id == state.window
+        if state.window_active ~= is_active then
+          local had_prev = state.window_active ~= nil
+          state.window_active = is_active
+          if had_prev then
+            self:emit(state, "focus", { active = is_active })
+          end
+        end
+        if self:refresh_companions(state, view) then
+          self:publish(state)
+        end
       end
     end
   end
@@ -1118,6 +1272,7 @@ function Controller:show(state, keep_window)
   end
   if state.unclosed then state.unclosed.panel = nil end
   state.hidden = false
+  state.window_active = view.active_window_id == state.window
   self:disown(state, state.panel)
   self:apply_width(state)
   self:observe(state)
@@ -1377,7 +1532,32 @@ function Controller:request(event)
       if state.hidden or not state.panel or state.preview_kind ~= "task" then
         error("No task preview is open", 0)
       end
-      self:emit(state, "project", { request = request })
+      if state.preview_script_pane and request.id == state.preview_script_pane then
+        self:stop_script_pane(state, request.id)
+      else
+        self:emit(state, "project", { request = request })
+      end
+    elseif view == "preview" and kind == "restart-task" then
+      if state.hidden or not state.panel or state.preview_kind ~= "task" then
+        error("No task preview is open", 0)
+      end
+      if state.preview_script_pane and request.id == state.preview_script_pane then
+        local pane = state.script_panes and state.script_panes[request.id]
+        if pane then
+          self:close_block(state, pane.blockId)
+          state.script_panes[request.id] = nil
+        end
+        self:close_preview(state, false)
+        self:emit(state, "project", { request = { type = "run-script-terminal", id = request.id } })
+      else
+        self:emit(state, "project", { request = { type = "restart-task", id = request.id, taskToken = state.task_token } })
+      end
+    elseif view == "preview" and kind == "focus-script-pane" then
+      if state.hidden or not state.panel or state.preview_kind ~= "task" then
+        error("No task preview is open", 0)
+      end
+      self:close_preview(state, false)
+      self:focus_script_pane(state, request.id)
     elseif view == "preview" and (kind == "refresh-pr" or kind == "open-pr-url" or kind == "draft-pr" or kind == "select-pr") then
       if state.hidden or not state.panel or state.preview_kind ~= "pr" then
         error("No pull request preview is open", 0)
@@ -1406,6 +1586,7 @@ function Controller:request(event)
     elseif kind == "open-pr" then self:open_pr(state, request.id)
     elseif kind == "open-settings" then self:open_settings(state)
     elseif kind == "focus-companion" then self:focus_companion(state, request.id)
+    elseif kind == "open-script-pane" then self:open_script_pane(state, request.id)
     elseif kind == "focus-script-pane" then self:focus_script_pane(state, request.id)
     elseif kind == "draft-scripts" then self:draft_scripts(state)
     elseif kind == "curate-scripts" then
@@ -1418,11 +1599,24 @@ function Controller:request(event)
     elseif kind == "diff" or kind == "show-commit" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
         kind == "stop-task" or kind == "open-editor" or kind == "set-editor" or kind == "open-url" or
         kind == "refresh-pr" then
-      if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+      local allow_hidden = request.allowHidden == true
+        and (kind == "commit" or kind == "open-editor" or kind == "run-script")
+        and type(state.project) == "table" and next(state.project) ~= nil
+      if (state.hidden or not state.panel) and not allow_hidden then error("The workspace panel is closed", 0) end
       self:emit(state, "project", { request = request })
     else error("Unknown workspace action", 0) end
   end)
   if not ok then self:notice(state, err, true) end
+end
+
+function Controller:sidebar_block_action(session_id, block_id, action)
+  if type(action) ~= "table" or type(action.type) ~= "string" then return end
+  for _, state in pairs(self.roots) do
+    if state.source and state.source.session == session_id and state.panel == block_id then
+      self:request({ root = state.root, view = "panel", request = action })
+      return
+    end
+  end
 end
 
 function Controller:gone(root)

@@ -122,6 +122,8 @@ pub(super) struct Diff {
     add_surface: Option<Color>,
     remove_surface: Option<Color>,
     origin: (u16, u16),
+    pending_copy: Option<String>,
+    notice: String,
 }
 
 impl Diff {
@@ -129,7 +131,30 @@ impl Diff {
         Self { patch: Patch::default(), title: "Changes".into(), error: String::new(), loaded: false,
             partial: false, added: 0, removed: 0, selected: 0, rail_start: 0, rail_height: 0, rail_width: 0,
             body_top: 0, held: None, top: 0, page: 1, cached_width: None, rows: Vec::new(), hunks: Vec::new(),
-            add_surface: None, remove_surface: None, origin: (0, 0) }
+            add_surface: None, remove_surface: None, origin: (0, 0), pending_copy: None, notice: String::new() }
+    }
+
+    pub(super) fn take_copy(&mut self) -> Option<String> {
+        self.pending_copy.take()
+    }
+
+    fn selected_diff_text(&self) -> Option<String> {
+        if let Some(file) = self.patch.files.get(self.selected) {
+            let mut out = vec![format!("{} {}", file.status, file.path)];
+            if let Some(previous) = file.previous.as_ref().filter(|p| **p != file.path) {
+                out.push(format!("From {previous}"));
+            }
+            for line in &file.lines {
+                match line.kind {
+                    Kind::Hunk | Kind::Meta => out.push(line.text.clone()),
+                    Kind::Add => out.push(format!("+{}", line.text)),
+                    Kind::Remove => out.push(format!("-{}", line.text)),
+                    Kind::Context => out.push(format!(" {}", line.text)),
+                }
+            }
+            return Some(out.join("\n"));
+        }
+        (!self.error.is_empty()).then(|| self.error.clone())
     }
 
     pub(super) fn receive(&mut self, snapshot: Value) {
@@ -268,12 +293,16 @@ impl Diff {
             if let Some(row) = self.rows.get(start + index) { self.draw_row(frame, row, x, y, pane); }
         }
         if footer {
-            let wide = width >= 56;
-            let mut hints = vec![if wide { "↑↓ Scroll" } else { "↑↓" }];
-            if !self.hunks.is_empty() { hints.push(if wide { "n/N Hunk" } else { "n/N" }); }
-            if self.patch.files.len() > 1 { hints.push(if wide { "[ ] File" } else { "[ ]" }); }
-            hints.push(if wide { "Esc Close" } else { "Esc" });
-            self.draw_row(frame, &Row::plain(fit(&format!(" {}", hints.join("   ")), width).into_owned(), Role::Muted), area.x, area.y + area.height - 1, width);
+            if !self.notice.is_empty() {
+                self.draw_row(frame, &Row::plain(fit(&format!(" {}", self.notice), width).into_owned(), Role::Good), area.x, area.y + area.height - 1, width);
+            } else {
+                let wide = width >= 56;
+                let mut hints = vec![if wide { "↑↓ Scroll" } else { "↑↓" }];
+                if !self.hunks.is_empty() { hints.push(if wide { "n/N Hunk" } else { "n/N" }); }
+                if self.patch.files.len() > 1 { hints.push(if wide { "[ ] File" } else { "[ ]" }); }
+                hints.push(if wide { "Esc Close" } else { "Esc" });
+                self.draw_row(frame, &Row::plain(fit(&format!(" {}", hints.join("   ")), width).into_owned(), Role::Muted), area.x, area.y + area.height - 1, width);
+            }
         }
     }
 
@@ -286,6 +315,14 @@ impl Diff {
                 }
                 if control { return None; }
                 self.held = None;
+                if key.code == KeyCode::Char('y') {
+                    if let Some(text) = self.selected_diff_text() {
+                        self.pending_copy = Some(text);
+                        self.notice = "✓ Copied file diff to clipboard".into();
+                    }
+                    return None;
+                }
+                self.notice.clear();
                 match key.code {
                     KeyCode::Home | KeyCode::Char('g') => self.top = 0,
                     KeyCode::End | KeyCode::Char('G') => self.top = self.maximum(),
@@ -301,6 +338,7 @@ impl Diff {
                 }
             }
             Event::Mouse(mouse) => {
+                self.notice.clear();
                 let x = usize::from(mouse.column.saturating_sub(self.origin.0));
                 let y = usize::from(mouse.row.saturating_sub(self.origin.1));
                 let row = y.checked_sub(self.body_top);

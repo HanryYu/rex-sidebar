@@ -1,3 +1,4 @@
+mod clipboard;
 mod detail;
 mod diff;
 mod diff_content;
@@ -38,7 +39,7 @@ use wait_timeout::ChildExt;
 const USAGE: &str = "Usage: rex-workspace-panel panel|diff|task|pr|settings /snapshot/root [request|observer /command …]";
 const SNAPSHOT_LIMIT: u64 = 1024 * 1024;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
-const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(5);
+const SNAPSHOT_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy)]
 enum Mode { Request, Observer }
@@ -90,6 +91,15 @@ impl View {
             Self::Diff(view) => view.event(event),
             Self::Task(view) => view.event(event),
             Self::Pr(view) => view.event(event),
+        }
+    }
+
+    fn take_copy(&mut self) -> Option<String> {
+        match self {
+            Self::Panel(view) => view.take_copy(),
+            Self::Diff(view) => view.take_copy(),
+            Self::Task(view) => view.take_copy(),
+            Self::Pr(view) => view.take_copy(),
         }
     }
 
@@ -269,7 +279,9 @@ fn watch_sources(path: &Path, events: Sender, queued: Arc<AtomicBool>) -> notify
     let path = path.to_owned();
     let mut watcher = notify::recommended_watcher(move |result: notify::Result<FileEvent>| {
         let relevant = result.as_ref().map_or(true, |event| {
-            event.paths.is_empty() || event.paths.iter().any(|p| p == &path || p == &watched)
+            event.paths.is_empty() || event.paths.iter().any(|p| {
+                p == &path || p == &watched || p.file_name() == path.file_name()
+            })
         });
         if relevant && !queued.swap(true, Ordering::Relaxed) { let _ = events.send(Message::Snapshot); }
     })?;
@@ -358,7 +370,11 @@ fn run(kind: Kind, root: &Path, mode: Option<Mode>, helper_args: Vec<OsString>) 
                 updated
             }
             Message::Input(event) if !closing => {
-                if let Some(action) = view.event(event) {
+                let action = view.event(event);
+                if let Some(copied) = view.take_copy() {
+                    let _ = clipboard::write_osc52(&mut io::stdout(), &copied);
+                }
+                if let Some(action) = action {
                     let exit = matches!(action["type"].as_str(), Some("hide" | "close-preview" | "close-settings"));
                     if let Some(actions) = &actions {
                         if action["type"].as_str() == Some("hide") && matches!(mode, Some(Mode::Observer)) { break; }

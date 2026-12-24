@@ -1,4 +1,4 @@
-use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{style::{Color, Modifier, Style}, Frame};
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
@@ -67,6 +67,11 @@ pub struct Detail {
     // None follows the tail. An explicit offset remains anchored when logs arrive.
     offset: Option<usize>,
     confirm_stop: bool,
+    confirm_kill: bool,
+    pending_copy: Option<String>,
+    copy_notice: Option<String>,
+    held_copy: bool,
+    origin: (u16, u16),
 }
 
 impl Detail {
@@ -82,6 +87,196 @@ impl Detail {
             page: 1,
             offset: None,
             confirm_stop: false,
+            confirm_kill: false,
+            pending_copy: None,
+            copy_notice: None,
+            held_copy: false,
+            origin: (0, 0),
+        }
+    }
+
+    pub fn take_copy(&mut self) -> Option<String> {
+        self.pending_copy.take()
+    }
+
+    fn copy_button_bounds(&self, width: usize) -> Option<(usize, usize)> {
+        (!self.task.is_null() && width >= 28).then(|| (width - 8, width))
+    }
+
+    fn build_copy_payload(&self, latest_only: bool) -> Option<(String, &'static str)> {
+        if self.task.is_null() {
+            return None;
+        }
+        if self.is_subagent() {
+            if latest_only {
+                if let Some(events) = self.task["events"].as_array() {
+                    for event in events.iter().rev() {
+                        let kind = event["kind"].as_str().unwrap_or("");
+                        if matches!(kind, "report" | "reply") {
+                            let text = field(event, "text", false);
+                            let body = text.trim_start();
+                            let body = body.strip_prefix("▸ ").or_else(|| body.strip_prefix('▸')).unwrap_or(body).trim();
+                            if !body.is_empty() {
+                                return Some((body.to_owned(), "✓ Copied latest reply to clipboard"));
+                            }
+                        }
+                    }
+                }
+            }
+            let mut out = String::new();
+            out.push_str(&self.title);
+            let summary = self.subagent_summary_line();
+            if !summary.is_empty() {
+                out.push('\n');
+                out.push_str(&summary);
+            }
+            for (label, key) in [
+                ("Agent", "subagentId"),
+                ("Type", "typeName"),
+                ("Directory", "cwd"),
+                ("Elapsed", "elapsed"),
+                ("Transcript", "logFile"),
+            ] {
+                let val = field(&self.task, key, true);
+                if !val.is_empty() {
+                    out.push_str(&format!("\n{label}: {val}"));
+                }
+            }
+            let prompt = field(&self.task, "command", false);
+            if !prompt.is_empty() {
+                out.push_str("\n\n## Prompt\n");
+                out.push_str(&prompt);
+            }
+            if let Some(steps) = self.task["steps"].as_array().filter(|s| !s.is_empty()) {
+                out.push_str("\n\n## Steps");
+                for step in steps {
+                    let title = field(step, "title", true);
+                    if title.is_empty() { continue; }
+                    let icon = match step["status"].as_str() {
+                        Some("done") => "✓",
+                        Some("in_progress") => "●",
+                        Some("failed") => "✗",
+                        Some("skipped") => "−",
+                        _ => "○",
+                    };
+                    out.push_str(&format!("\n  {icon} {title}"));
+                }
+            }
+            out.push_str("\n\n## Conversation");
+            if let Some(events) = self.task["events"].as_array().filter(|items| !items.is_empty()) {
+                for event in events {
+                    let text = field(event, "text", false);
+                    if text.is_empty() { continue; }
+                    let time = field(event, "time", true);
+                    let kind = event["kind"].as_str().unwrap_or("");
+                    match kind {
+                        "message" => {
+                            let target = field(event, "target", true);
+                            let sender_label = if target.is_empty() { "Parent" } else { target.as_str() };
+                            let mut body = text.trim_start();
+                            let explicit_prefix = format!("← {sender_label}:");
+                            if let Some(rest) = body.strip_prefix(&explicit_prefix) {
+                                body = rest.trim_start();
+                            } else if let Some(rest) = body.strip_prefix("← Parent:") {
+                                body = rest.trim_start();
+                            } else if let Some(rest) = body.strip_prefix("← ") {
+                                body = rest.trim_start();
+                            } else if let Some(rest) = body.strip_prefix("←") {
+                                body = rest.trim_start();
+                            } else if let Some(rest) = body.strip_prefix("▸ ") {
+                                body = rest.trim_start();
+                            }
+                            out.push_str("\n\n");
+                            out.push_str(&Self::format_turn_header(&time, &format!("← {sender_label}")));
+                            if !body.is_empty() {
+                                out.push('\n');
+                                out.push_str(body);
+                            }
+                        }
+                        "reply" | "report" => {
+                            let body = text.trim_start();
+                            let body = body.strip_prefix("▸ ").or_else(|| body.strip_prefix('▸')).unwrap_or(body).trim_start();
+                            let label = if kind == "report" {
+                                let target = field(event, "target", true);
+                                let dest = if target.is_empty() { "Parent" } else { target.as_str() };
+                                format!("▸ Subagent → {dest}")
+                            } else {
+                                "▸ Subagent".to_owned()
+                            };
+                            out.push_str("\n\n");
+                            out.push_str(&Self::format_turn_header(&time, &label));
+                            if !body.is_empty() {
+                                out.push('\n');
+                                out.push_str(body);
+                            }
+                        }
+                        "thinking" => {
+                            let body = text.trim_start();
+                            let body = body.strip_prefix("💭 ").or_else(|| body.strip_prefix('💭')).unwrap_or(body).trim_start();
+                            if !body.is_empty() {
+                                out.push_str("\n\n");
+                                out.push_str(&Self::format_turn_header(&time, &format!("💭 {body}")));
+                            }
+                        }
+                        _ => {
+                            out.push('\n');
+                            out.push_str(&Self::format_turn_header(&time, &text));
+                        }
+                    }
+                }
+            } else {
+                let log = field(&self.task, "text", false);
+                if !log.is_empty() {
+                    out.push('\n');
+                    out.push_str(&log);
+                }
+            }
+            if truthy(&self.task["error"]) {
+                out.push_str("\n\n## Error\n");
+                out.push_str(&field(&self.task, "error", false));
+            }
+            return Some((out, "✓ Copied conversation to clipboard"));
+        }
+
+        let err = if truthy(&self.task["error"]) { field(&self.task, "error", false) } else { String::new() };
+        let log = field(&self.task, "text", false);
+        if latest_only {
+            let text = if !err.is_empty() { err } else { log };
+            return (!text.is_empty()).then_some((text, "✓ Copied output to clipboard"));
+        }
+        let mut out = Vec::new();
+        let has_details = truthy(&self.task["pid"]) || !field(&self.task, "label", true).is_empty();
+        if has_details {
+            out.push(self.title.clone());
+            for (label, key) in [
+                ("Kind", "kind"),
+                ("Command", "command"),
+                ("Directory", "cwd"),
+                ("Elapsed", "elapsed"),
+                ("Log", "logFile"),
+            ] {
+                let val = field(&self.task, key, true);
+                if !val.is_empty() {
+                    out.push(format!("{label}: {val}"));
+                }
+            }
+        }
+        if !log.is_empty() {
+            if !out.is_empty() { out.push(String::new()); }
+            out.push(log);
+        }
+        if !err.is_empty() {
+            if !out.is_empty() { out.push(String::new()); }
+            out.push(err);
+        }
+        let joined = out.join("\n");
+        (!joined.is_empty()).then_some((joined, "✓ Copied output to clipboard"))
+    }
+
+    fn trigger_copy(&mut self, latest_only: bool) {
+        if let Some((text, notice)) = self.build_copy_payload(latest_only) {
+            self.pending_copy = Some(text);
+            self.copy_notice = Some(notice.to_owned());
         }
     }
 
@@ -92,6 +287,16 @@ impl Detail {
     fn can_stop(&self) -> bool {
         self.task["stoppable"] == Value::Bool(true)
             && self.task["state"].as_str() == Some("running")
+            && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
+    }
+
+    fn can_restart(&self) -> bool {
+        self.task["restartable"] == Value::Bool(true)
+            && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
+    }
+
+    fn can_focus_pane(&self) -> bool {
+        self.task["focusable"] == Value::Bool(true)
             && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
     }
 
@@ -144,6 +349,7 @@ impl Detail {
         self.task = task;
         if !self.can_stop() {
             self.confirm_stop = false;
+            self.confirm_kill = false;
         }
         self.dirty = true;
     }
@@ -502,6 +708,7 @@ impl Detail {
 
     pub fn draw(&mut self, frame: &mut Frame<'_>) {
         let area = frame.area();
+        self.origin = (area.x, area.y);
         let width = usize::from(area.width.saturating_sub(1));
         let height = usize::from(area.height);
         self.rebuild(width, height);
@@ -511,7 +718,18 @@ impl Detail {
         if area.height == 0 || width == 0 { return; }
         let buffer = frame.buffer_mut();
         let heading = Role::Text.style().add_modifier(Modifier::BOLD);
-        buffer.set_stringn(area.x, area.y, fit(&self.title, width).as_ref(), width, heading);
+        if let Some((btn_start, btn_end)) = self.copy_button_bounds(width) {
+            let title_budget = btn_start.saturating_sub(2);
+            buffer.set_stringn(area.x, area.y, fit(&self.title, title_budget).as_ref(), title_budget, heading);
+            let btn_style = if self.held_copy {
+                Role::Heading.style().add_modifier(Modifier::REVERSED)
+            } else {
+                Role::Accent.style()
+            };
+            buffer.set_stringn(area.x + btn_start as u16, area.y, "[y Copy]", btn_end - btn_start, btn_style);
+        } else {
+            buffer.set_stringn(area.x, area.y, fit(&self.title, width).as_ref(), width, heading);
+        }
         for (index, line) in self.header_lines.iter().take(header_count).enumerate() {
             buffer.set_stringn(area.x, area.y + 1 + index as u16, &line.text, width, line.role.style());
         }
@@ -521,12 +739,22 @@ impl Detail {
             buffer.set_stringn(area.x, body_y + index as u16, &line.text, width, line.role.style());
         }
         if area.height >= 2 {
-            let (hint, role) = if self.confirm_stop && self.can_stop() {
+            let (hint, role) = if let Some(ref msg) = self.copy_notice {
+                (msg.as_str(), Role::Good)
+            } else if self.confirm_stop && self.can_stop() {
                 ("Press x again to stop task · Esc Cancel", Role::Error)
+            } else if self.confirm_kill && self.can_stop() {
+                ("Press X again to force kill (SIGKILL) · Esc Cancel", Role::Error)
+            } else if self.can_focus_pane() && self.can_stop() {
+                ("↑↓ Scroll · f Focus · x Stop · X Kill · r Restart · Esc Close", Role::Muted)
+            } else if self.can_stop() && self.can_restart() {
+                ("↑↓ Scroll · y Copy · x Stop · X Kill · r Restart · Esc Close", Role::Muted)
             } else if self.can_stop() {
-                ("↑↓ Scroll · End Follow · x Stop · Esc Close", Role::Muted)
+                ("↑↓ Scroll · y Copy · x Stop · X Kill · End Follow · Esc Close", Role::Muted)
+            } else if self.can_restart() {
+                ("↑↓ Scroll · y Copy · r Restart · End Follow · Esc Close", Role::Muted)
             } else if self.is_subagent() {
-                ("↑↓ Scroll · p Prompt · End Follow · Esc Close", Role::Muted)
+                ("↑↓ Scroll · p Prompt · y Copy · Y Reply · End Follow · Esc Close", Role::Muted)
             } else {
                 ("↑↓ Scroll · Home Details · End Follow · Esc Close", Role::Muted)
             };
@@ -538,8 +766,9 @@ impl Detail {
     pub fn event(&mut self, event: Event) -> Option<Value> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Esc && self.confirm_stop {
+                if key.code == KeyCode::Esc && (self.confirm_stop || self.confirm_kill) {
                     self.confirm_stop = false;
+                    self.confirm_kill = false;
                     return None;
                 }
                 if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') ||
@@ -547,6 +776,7 @@ impl Detail {
                     return Some(json!({"type": "close-preview"}));
                 }
                 if key.code == KeyCode::Char('x') && key.modifiers.is_empty() && self.can_stop() {
+                    self.confirm_kill = false;
                     if self.confirm_stop {
                         self.confirm_stop = false;
                         if let Some(id) = self.task["id"].as_str() {
@@ -555,9 +785,67 @@ impl Detail {
                     } else {
                         self.confirm_stop = true;
                     }
+                    self.copy_notice = None;
                     return None;
                 }
+                if key.code == KeyCode::Char('X')
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+                    && self.can_stop()
+                {
+                    self.confirm_stop = false;
+                    if self.confirm_kill {
+                        self.confirm_kill = false;
+                        if let Some(id) = self.task["id"].as_str() {
+                            return Some(json!({"type": "stop-task", "id": id, "force": true}));
+                        }
+                    } else {
+                        self.confirm_kill = true;
+                    }
+                    self.copy_notice = None;
+                    return None;
+                }
+                if key.code == KeyCode::Char('r') && key.modifiers.is_empty() && self.can_restart() {
+                    self.confirm_stop = false;
+                    self.confirm_kill = false;
+                    self.copy_notice = None;
+                    if let Some(id) = self.task["id"].as_str() {
+                        return Some(json!({"type": "restart-task", "id": id}));
+                    }
+                }
+                if key.code == KeyCode::Char('f') && key.modifiers.is_empty() && self.can_focus_pane() {
+                    self.confirm_stop = false;
+                    self.confirm_kill = false;
+                    self.copy_notice = None;
+                    if let Some(id) = self.task["id"].as_str() {
+                        return Some(json!({"type": "focus-script-pane", "id": id}));
+                    }
+                }
+                if !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+                {
+                    match key.code {
+                        KeyCode::Char('y') => {
+                            self.confirm_stop = false;
+                            self.confirm_kill = false;
+                            self.held_copy = false;
+                            self.trigger_copy(false);
+                            return None;
+                        }
+                        KeyCode::Char('Y') => {
+                            self.confirm_stop = false;
+                            self.confirm_kill = false;
+                            self.held_copy = false;
+                            self.trigger_copy(true);
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
                 self.confirm_stop = false;
+                self.confirm_kill = false;
+                self.copy_notice = None;
+                self.held_copy = false;
                 match key.code {
                     KeyCode::Char('p') if key.modifiers.is_empty() && self.is_subagent() => {
                         self.offset = if self.offset == Some(0) { None } else { Some(0) };
@@ -571,11 +859,38 @@ impl Detail {
                     _ => {}
                 }
             }
-            Event::Mouse(mouse) => match mouse.kind {
-                MouseEventKind::ScrollUp => self.move_by(-3),
-                MouseEventKind::ScrollDown => self.move_by(3),
-                _ => {}
-            },
+            Event::Mouse(mouse) => {
+                let local_x = mouse.column.checked_sub(self.origin.0).map(usize::from);
+                let local_y = mouse.row.checked_sub(self.origin.1).map(usize::from);
+                let in_copy_btn = local_y == Some(0)
+                    && local_x.zip(self.copy_button_bounds(self.width))
+                        .is_some_and(|(col, (start, end))| col >= start && col < end);
+                match mouse.kind {
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        self.held_copy = in_copy_btn;
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        if self.held_copy && in_copy_btn {
+                            self.trigger_copy(false);
+                        }
+                        self.held_copy = false;
+                    }
+                    MouseEventKind::Drag(_) => {
+                        self.held_copy = false;
+                    }
+                    MouseEventKind::ScrollUp => {
+                        self.copy_notice = None;
+                        self.held_copy = false;
+                        self.move_by(-3);
+                    }
+                    MouseEventKind::ScrollDown => {
+                        self.copy_notice = None;
+                        self.held_copy = false;
+                        self.move_by(3);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
         None
