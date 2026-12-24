@@ -1160,7 +1160,18 @@ do
   check(r_w.action == "set-width" and r_w.width == 30, "native width picker parses percentage and dispatches set-width")
   check(json_decode(exec_calls[#exec_calls].opts.stdin).width == 30, "set-width request sends integer width")
 
-  -- 5. Command Palette quick actions: Run Script (interactive & bg), Open in App, Commit Staged
+  -- 5. Native settings: history length writes set-history-limit
+  exec_queue = {{ok = true, stdout = prefs_json}, {ok = true, stdout = inspect_json}, {ok = true, stdout = "{}"}}
+  pick_queue = {"historyLimit", function(opts)
+    check(opts.items[2].id == "30" and opts.items[2].detail == "current", "history length defaults to 30")
+    return "60"
+  end}
+  local r_hist = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})
+  local hist_request = json_decode(exec_calls[#exec_calls].opts.stdin)
+  check(r_hist.action == "set-history-limit" and hist_request.type == "set-history-limit" and hist_request.id == "60",
+    "native settings writes the history length")
+
+  -- 6. Command Palette quick actions: Run Script (interactive & bg), Open in App, Commit Staged
   exec_queue = {{ok = true, stdout = inspect_json}, {ok = true, stdout = "{}"}}
   pick_queue = {"dev"}
   local r_sc = ui_actions.rex_sidebar_run_script.run({session_id = "s1", block_id = "b1"})
@@ -1176,7 +1187,7 @@ do
   local r_cm = ui_actions.rex_sidebar_commit.run({session_id = "s1", block_id = "b1"})
   check(r_cm.action == "commit" and r_cm.message == "feat: native ui", "Commit Staged trims input and dispatches commit")
 
-  -- 6. Remote forwarding for all new quick actions
+  -- 7. Remote forwarding for all new quick actions
   for _, name in ipairs({"rex_sidebar_run_script", "rex_sidebar_open_app", "rex_sidebar_commit"}) do
     local prev = #rpc_calls
     ui_actions[name].run({server = "JobrightMac", session_id = "rs", block_id = "rb"})
@@ -1185,7 +1196,7 @@ do
       "remote " .. name .. " forwards via client.action")
   end
 
-  -- 7. Fallback to classic TUI settings when rex.ui is unavailable (Rex 1.0 compatibility)
+  -- 8. Fallback to classic TUI settings when rex.ui is unavailable (Rex 1.0 compatibility)
   rex.ui = nil
   local prev_rpc = #rpc_calls
   local r_tui = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})

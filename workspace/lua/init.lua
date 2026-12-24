@@ -180,6 +180,7 @@ return function(options)
         terminal = {title = "Terminal", subtitle = "Split project terminal pane"},
         changes = {title = "Git Changes", subtitle = "Changed file count and diff preview"},
         commit = {title = "Commit Staged", subtitle = "Commit staged Git changes"},
+        history = {title = "History", subtitle = "Recent commits and their patches"},
         pr = {title = "Pull Requests", subtitle = "GitHub PR status, checks, and comments"},
         subagents = {title = "Subagents", subtitle = "Active and recent subagent runs"},
         scripts = {title = "Project Scripts", subtitle = "Curated project commands"},
@@ -207,8 +208,9 @@ return function(options)
         local editors = type(data.editors) == "table" and data.editors or {}
         local editor_labels = type(data.editorLabels) == "table" and data.editorLabels or {}
         local agents = type(data.agents) == "table" and data.agents or {"claude", "codex", "opencode", "pi", "omp", "agy"}
-        local entries = type(data.entries) == "table" and data.entries or {"editor", "terminal", "changes", "commit", "pr", "subagents", "scripts", "servers", "tasks"}
+        local entries = type(data.entries) == "table" and data.entries or {"editor", "terminal", "changes", "commit", "history", "pr", "subagents", "scripts", "servers", "tasks"}
         local current_editor = prefs.editor or "auto"
+        local history_limit = prefs.historyLimit or "30"
         local auto_set = to_set(prefs.autoShow)
         local entry_set = to_set(prefs.entries)
         local auto_count, entry_count = 0, 0
@@ -233,6 +235,11 @@ return function(options)
                 id = "entries",
                 title = "Visible sections",
                 subtitle = string.format("%d of %d visible", entry_count, #entries),
+            },
+            {
+                id = "historyLimit",
+                title = "History length",
+                subtitle = history_limit .. " commits",
             },
         }
         if info and info.found then
@@ -332,6 +339,22 @@ return function(options)
                 timeout = 5,
             })
             return {action = "set-entries", ids = chosen}
+        elseif section == "historyLimit" then
+            local items = {}
+            for _, limit in ipairs({"15", "30", "60", "100"}) do
+                items[#items + 1] = {
+                    id = limit,
+                    title = limit .. " commits",
+                    detail = history_limit == limit and "current" or nil,
+                }
+            end
+            local chosen = rex.ui.pick({title = "History length", items = items})
+            if not chosen then return {cancelled = true} end
+            exec_json(command("prefs", "--module", module, "--state-dir", state_dir, "--set"), {
+                stdin = rex.json.encode({type = "set-history-limit", id = chosen}),
+                timeout = 5,
+            })
+            return {action = "set-history-limit", id = chosen}
         elseif section == "width" then
             local current_width = info and tonumber(info.width) or 20
             local items = {}
