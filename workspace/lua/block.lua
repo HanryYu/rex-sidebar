@@ -30,10 +30,54 @@ local function clean(value, single_line)
   return s
 end
 
+local function text_width(s)
+  if type(rex.text) == "table" and type(rex.text.width) == "function" then
+    return rex.text.width(s)
+  end
+  return #s
+end
+
+local function text_wrap(s, max_width)
+  if type(rex.text) == "table" and type(rex.text.wrap) == "function" then
+    return rex.text.wrap(s, max_width)
+  end
+  local out = {}
+  local w = math.max(1, max_width)
+  for i = 1, #s, w do
+    out[#out + 1] = s:sub(i, i + w - 1)
+  end
+  return #out > 0 and out or { "" }
+end
+
 local function clip(s, max_width)
   if max_width <= 0 then return "" end
-  if rex.text.width(s) <= max_width then return s end
-  return rex.text.truncate(s, max_width, "…")
+  if text_width(s) <= max_width then return s end
+  if type(rex.text) == "table" and type(rex.text.truncate) == "function" then
+    return rex.text.truncate(s, max_width, "…")
+  end
+  if max_width == 1 then return "…" end
+  return s:sub(1, max_width - 1) .. "…"
+end
+
+local function stat_stamp(path)
+  if type(rex.fs) == "table" and type(rex.fs.stat) == "function" then
+    local ok, info = pcall(rex.fs.stat, path)
+    if not ok or type(info) ~= "table" then return nil, false end
+    return tostring(info.mtime or "") .. ":" .. tostring(info.size or ""), true
+  end
+  return nil, false
+end
+
+local function read_file(path)
+  if type(rex.fs) == "table" and type(rex.fs.read) == "function" then
+    local ok, data = pcall(rex.fs.read, path)
+    if ok and type(data) == "string" then return data end
+  end
+  local f = io.open(path, "rb")
+  if not f then return nil end
+  local data = f:read("*a")
+  f:close()
+  return data
 end
 
 local function project_prs(project)
@@ -371,7 +415,7 @@ local function build_rows(snap, collapsed, width)
   local project_error = clean(project.error, true)
   if project_error ~= "" then
     plain("", "text", "gap:error")
-    local wrapped = rex.text.wrap("! " .. project_error, math.max(10, width - 2))
+    local wrapped = text_wrap("! " .. project_error, math.max(10, width - 2))
     for i, line in ipairs(wrapped) do
       plain("  " .. line, "error", "error:" .. tostring(i))
     end
@@ -419,15 +463,15 @@ local function load_snapshot(self, force)
   local root = self.options and self.options.root
   if type(root) ~= "string" or root == "" then return false end
   local path = root .. "/view.json"
-  local info = rex.fs.stat(path)
-  if not info then return false end
-  local stamp = tostring(info.mtime or "") .. ":" .. tostring(info.size or "")
-  if not force and self.cache.stamp == stamp then return false end
-  local raw = rex.fs.read(path)
+  local stamp, has_stat = stat_stamp(path)
+  if has_stat and not force and self.cache.stamp == stamp then return false end
+  local raw = read_file(path)
   if type(raw) ~= "string" or raw == "" then return false end
+  if not has_stat and not force and self.cache.raw == raw then return false end
   local ok, data = pcall(rex.json.decode, raw)
   if not ok or type(data) ~= "table" then return false end
   self.cache.stamp = stamp
+  self.cache.raw = raw
   self.cache.snap = data
   if data.closed == true then
     self:close()
@@ -544,9 +588,17 @@ local function copy_best(self)
     end
   end
   if text and text ~= "" then
-    self:copy(text)
-    self.cache.notice = is_err and "Copied error to clipboard" or "Copied to clipboard"
-    self.cache.notice_error = false
+    local copied = false
+    if type(self.copy) == "function" then
+      copied = pcall(self.copy, self, text)
+    end
+    if copied then
+      self.cache.notice = is_err and "Copied error to clipboard" or "Copied to clipboard"
+      self.cache.notice_error = false
+    else
+      self.cache.notice = "Clipboard unavailable"
+      self.cache.notice_error = true
+    end
     self:redraw()
   end
 end
@@ -676,8 +728,12 @@ rex.block_type({
         self.cache.dirty = true
         self:redraw()
       elseif row.action.type == "commit" then
-        self.cache.commit_field = rex.tui.field({ placeholder = "Commit message…" })
-        self:redraw()
+        if type(rex.tui) == "table" and type(rex.tui.field) == "function" then
+          self.cache.commit_field = rex.tui.field({ placeholder = "Commit message…" })
+          self:redraw()
+        else
+          emit_action(self, row.action)
+        end
       else
         emit_action(self, row.action)
       end
@@ -714,11 +770,11 @@ rex.block_type({
       local style = focused and STYLES.selected or (STYLES[row.role] or STYLES.text)
       local detail = row.detail
       if detail and detail ~= "" and w >= 12 then
-        local dw = rex.text.width(detail)
+        local dw = text_width(detail)
         if dw + 4 < w then
           local budget = w - dw - 2
           local left = clip(label, budget)
-          local pad_len = math.max(1, w - rex.text.width(left) - dw)
+          local pad_len = math.max(1, w - text_width(left) - dw)
           if focused then
             frame:print(1, i, style(left .. string.rep(" ", pad_len) .. detail))
           else
@@ -731,7 +787,7 @@ rex.block_type({
       else
         local out = clip(label, w)
         if focused then
-          local pad_len = math.max(0, w - rex.text.width(out))
+          local pad_len = math.max(0, w - text_width(out))
           frame:print(1, i, style(out .. string.rep(" ", pad_len)))
         else
           frame:print(1, i, style(out))
@@ -748,10 +804,10 @@ rex.block_type({
         footer = w >= 28 and "↑↓ Move  ↵ Open  y Copy  q Hide" or "↑↓ ↵ y q"
       end
       local settings_hint = w >= 24 and ", Settings" or ""
-      if settings_hint ~= "" and w > rex.text.width(settings_hint) + 4 then
-        local left_budget = w - rex.text.width(settings_hint) - 1
+      if settings_hint ~= "" and w > text_width(settings_hint) + 4 then
+        local left_budget = w - text_width(settings_hint) - 1
         local left = clip(footer, left_budget)
-        local pad_len = math.max(1, w - rex.text.width(left) - rex.text.width(settings_hint))
+        local pad_len = math.max(1, w - text_width(left) - text_width(settings_hint))
         frame:print(1, fy, fstyle(left), string.rep(" ", pad_len), STYLES.muted(settings_hint))
       else
         frame:print(1, fy, fstyle(clip(footer, w)))

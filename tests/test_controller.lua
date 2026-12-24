@@ -987,7 +987,7 @@ do
   end
   local orig_block_call = lua_f.api.block.call
   lua_f.api.block.call = function(creator, method, args)
-    if creator == "com.hanryyu.rexsidebar.panel" and method == "refresh" then
+    if creator == "com.hanryyu.rexsidebar" and method == "refresh" then
       refreshed = refreshed + 1
       return { ok = true }
     end
@@ -1005,6 +1005,164 @@ do
     "sidebar_block_action forwards Lua custom block events into Controller:request")
   lua_f.c:event {type = "project", root = "/private/root", project = { cwd = "/project", git = true }}
   check(refreshed >= 1, "view.json publish pushes instant refresh to Lua custom block")
+
+  -- allowHidden permits Command Palette commit/open-editor/run-script when sidebar is hidden.
+  lua_f.c:hide(st)
+  local before_hidden_msgs = #lua_f.messages
+  lua_f.c:request {root = "/private/root", view = "panel", request = {type = "commit", message = "feat: ok", allowHidden = true}}
+  check(lua_f.messages[#lua_f.messages].type == "project"
+      and lua_f.messages[#lua_f.messages].request.type == "commit"
+      and lua_f.messages[#lua_f.messages].request.message == "feat: ok",
+    "Command Palette commit works even when sidebar is hidden if project state exists")
+  lua_f.c:request {root = "/private/root", view = "panel", request = {type = "commit", message = "no flag"}}
+  check(lua_f.messages[#lua_f.messages].type ~= "project" or lua_f.messages[#lua_f.messages].request.message ~= "no flag",
+    "non-palette panel actions remain gated when sidebar is hidden")
+end
+
+-- Native Rex Custom UI (rex.ui.pick / rex.ui.input) settings and quick actions in init.lua.
+do
+  local saved_rex = rex
+  local ui_actions, exec_calls, rpc_calls, pick_queue, input_queue = {}, {}, {}, {}, {}
+  local exec_queue = {}
+  local function contains_arg(list, needle)
+    for _, v in ipairs(list or {}) do if v == needle then return true end end
+    return false
+  end
+  local json_encode = saved_rex.json.encode
+  local json_decode = saved_rex.json.decode
+  local json_array = saved_rex.json.array
+  rex = {
+    action = function(spec) ui_actions[spec.name] = spec end,
+    call = function(method, args)
+      rpc_calls[#rpc_calls + 1] = {method = method, args = args}
+      if method == "session.describe_block" then return {block = {window_id = "w1"}} end
+      if method == "session.new_layer" then return {layer_id = "l1", block_ids = {"b1"}} end
+      if method == "client.action" then return {result = {action = args.action}} end
+      return {}
+    end,
+    layout = {block = function(spec) return {block = spec} end},
+    json = {encode = json_encode, decode = json_decode, array = json_array},
+    log = function() end,
+    ui = {
+      pick = function(opts)
+        local next_item = table.remove(pick_queue, 1)
+        if type(next_item) == "function" then return next_item(opts) end
+        if type(next_item) == "table" and next_item.__multi then return next_item.value, next_item.why end
+        return next_item
+      end,
+      input = function(opts)
+        local next_item = table.remove(input_queue, 1)
+        if type(next_item) == "function" then return next_item(opts) end
+        return next_item
+      end,
+    },
+    exec = setmetatable({
+      start = function() return {running = function() return true end} end,
+    }, {
+      __call = function(_, cmd, opts)
+        exec_calls[#exec_calls + 1] = {command = cmd, opts = opts}
+        local resp = table.remove(exec_queue, 1) or {ok = true, stdout = "{}"}
+        return resp
+      end,
+    }),
+  }
+
+  local bootstrap = dofile(base .. "/workspace/lua/init.lua")
+  bootstrap({module = "/installed/workspace", python = "/usr/bin/python3", state_dir = "/installed/state", scan_dir = "/installed/sources"})
+
+  -- 1. Native settings: change default editor via rex.ui.pick
+  local prefs_json = json_encode({
+    preferences = {v = 3, editor = "auto", autoShow = {"claude", "agy"}, entries = {"editor", "pr"}},
+    editors = {{id = "cursor", label = "Cursor", category = "editor", available = true}},
+    editorLabels = {auto = "Automatic", cursor = "Cursor"},
+    agents = {"claude", "codex", "opencode", "pi", "omp", "agy"},
+    entries = {"editor", "terminal", "changes", "commit", "pr", "subagents", "scripts", "servers", "tasks"},
+  })
+  local inspect_json = json_encode({
+    found = true, git = true, staged = 2, width = 22, panelOpen = true,
+    editor = {id = "cursor", label = "Cursor", available = true},
+    editors = {
+      {id = "cursor", label = "Cursor", category = "editor", available = true},
+      {id = "finder", label = "Finder", category = "files", available = true},
+    },
+    scripts = {
+      {id = "test", label = "Run Tests", command = "pytest", interactive = false},
+      {id = "dev", label = "Dev Server", command = "npm run dev", interactive = true},
+    },
+  })
+  exec_queue = {
+    {ok = true, stdout = prefs_json},
+    {ok = true, stdout = inspect_json},
+    {ok = true, stdout = json_encode({preferences = {editor = "cursor"}})},
+  }
+  pick_queue = {"editor", "cursor"}
+  local r_ed = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})
+  check(r_ed.action == "set-editor" and r_ed.id == "cursor", "native settings picker updates default editor")
+  local last_exec = exec_calls[#exec_calls]
+  check(contains_arg(last_exec.command, "prefs") and contains_arg(last_exec.command, "--set")
+      and json_decode(last_exec.opts.stdin).id == "cursor",
+    "native settings writes set-editor via worker prefs --set")
+
+  -- 2. Native settings: multi-select autoShow (including empty array)
+  exec_queue = {
+    {ok = true, stdout = prefs_json},
+    {ok = true, stdout = inspect_json},
+    {ok = true, stdout = json_encode({preferences = {autoShow = {}}})},
+  }
+  pick_queue = {"autoShow", {__multi = true, value = {}}}
+  local r_auto = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})
+  check(r_auto.action == "set-auto", "native settings supports multi-select autoShow")
+  check(exec_calls[#exec_calls].opts.stdin:find('"ids":%[%]') ~= nil,
+    "empty multi-select encodes ids as JSON array []")
+
+  -- 3. Native settings: Escape cancels cleanly without opening TUI
+  local before_rpc_ui = #rpc_calls
+  exec_queue = {{ok = true, stdout = prefs_json}, {ok = true, stdout = inspect_json}}
+  pick_queue = {{__multi = true, value = nil, why = "cancelled"}}
+  local r_cancel = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})
+  check(r_cancel.cancelled == true and #rpc_calls == before_rpc_ui, "cancelled native picker exits without opening TUI")
+
+  -- 4. Native settings: width picker sends set-width request
+  exec_queue = {{ok = true, stdout = prefs_json}, {ok = true, stdout = inspect_json}, {ok = true, stdout = "{}"}}
+  pick_queue = {"width", "30%"}
+  local r_w = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})
+  check(r_w.action == "set-width" and r_w.width == 30, "native width picker parses percentage and dispatches set-width")
+  check(json_decode(exec_calls[#exec_calls].opts.stdin).width == 30, "set-width request sends integer width")
+
+  -- 5. Command Palette quick actions: Run Script (interactive & bg), Open in App, Commit Staged
+  exec_queue = {{ok = true, stdout = inspect_json}, {ok = true, stdout = "{}"}}
+  pick_queue = {"dev"}
+  local r_sc = ui_actions.rex_sidebar_run_script.run({session_id = "s1", block_id = "b1"})
+  check(r_sc.action == "run-script-terminal" and r_sc.id == "dev", "interactive script dispatches run-script-terminal")
+
+  exec_queue = {{ok = true, stdout = inspect_json}, {ok = true, stdout = "{}"}}
+  pick_queue = {"finder"}
+  local r_app = ui_actions.rex_sidebar_open_app.run({session_id = "s1", block_id = "b1"})
+  check(r_app.action == "open-editor" and r_app.id == "finder", "Open in App dispatches open-editor with selected id")
+
+  exec_queue = {{ok = true, stdout = inspect_json}, {ok = true, stdout = "{}"}}
+  input_queue = {"  feat: native ui  "}
+  local r_cm = ui_actions.rex_sidebar_commit.run({session_id = "s1", block_id = "b1"})
+  check(r_cm.action == "commit" and r_cm.message == "feat: native ui", "Commit Staged trims input and dispatches commit")
+
+  -- 6. Remote forwarding for all new quick actions
+  for _, name in ipairs({"rex_sidebar_run_script", "rex_sidebar_open_app", "rex_sidebar_commit"}) do
+    local prev = #rpc_calls
+    ui_actions[name].run({server = "JobrightMac", session_id = "rs", block_id = "rb"})
+    check(#rpc_calls == prev + 1 and rpc_calls[#rpc_calls].method == "client.action"
+        and rpc_calls[#rpc_calls].args.action == name,
+      "remote " .. name .. " forwards via client.action")
+  end
+
+  -- 7. Fallback to classic TUI settings when rex.ui is unavailable (Rex 1.0 compatibility)
+  rex.ui = nil
+  local prev_rpc = #rpc_calls
+  local r_tui = ui_actions.rex_sidebar_settings.run({session_id = "s1", block_id = "b1"})
+  check(r_tui.layer_id == "l1" and #rpc_calls == prev_rpc + 2
+      and rpc_calls[#rpc_calls].method == "session.new_layer",
+    "missing rex.ui falls back seamlessly to classic floating TUI settings")
+
+  rex = saved_rex
 end
 
 print("Lua controller behavior checks passed")

@@ -1590,6 +1590,80 @@ class PullRequestWorkerTests(Fixture):
         }, now=510.0))
         self.assertEqual(hook_state.get("fsWakeAt"), 510.0)
 
+    def test_prefs_and_inspect_cli_helpers(self):
+        import io as pyio
+        from contextlib import redirect_stdout
+
+        state_dir = self.watcher.state
+        buf = pyio.StringIO()
+        with redirect_stdout(buf):
+            code = worker.main(["prefs", "--module", str(HERE), "--state-dir", str(state_dir)])
+        self.assertEqual(code, 0)
+        initial = json.loads(buf.getvalue())
+        self.assertEqual(initial["preferences"]["editor"], "auto")
+        self.assertEqual(initial["agents"], list(worker.AGENTS))
+        self.assertEqual(initial["entries"], list(worker.ENTRIES))
+        self.assertIsInstance(initial["editors"], list)
+
+        # Batch-set autoShow (including empty list) and entries via prefs --set
+        for payload, expected_key, expected_val in (
+            ({"type": "set-editor", "id": "cursor"}, "editor", "cursor"),
+            ({"type": "set-auto", "ids": ["agy", "claude"]}, "autoShow", ["claude", "agy"]),
+            ({"type": "set-auto", "ids": []}, "autoShow", []),
+            ({"type": "set-entries", "ids": ["pr", "editor"]}, "entries", ["editor", "pr"]),
+        ):
+            out = pyio.StringIO()
+            fake_stdin = mock.Mock()
+            fake_stdin.buffer = pyio.BytesIO(json.dumps(payload).encode("utf-8"))
+            with mock.patch.object(worker.sys, "stdin", fake_stdin), redirect_stdout(out):
+                rc = worker.main(["prefs", "--module", str(HERE), "--state-dir", str(state_dir), "--set"])
+            self.assertEqual(rc, 0)
+            updated = json.loads(out.getvalue())["preferences"]
+            self.assertEqual(updated[expected_key], expected_val)
+
+        # inspect returns found=false for unmatched pane
+        out_missing = pyio.StringIO()
+        with redirect_stdout(out_missing):
+            rc = worker.main([
+                "inspect", "--module", str(HERE), "--state-dir", str(state_dir),
+                "--scan-dir", str(self.scan), "--session", "other", "--anchor", "block:none",
+            ])
+        self.assertEqual(rc, 0)
+        self.assertFalse(json.loads(out_missing.getvalue())["found"])
+
+        # inspect resolves active workspace via anchor OR managed panel block
+        source = self.source[1]
+        private_write(self.root / "workspace.json", {
+            "v": 2, "controller": "lua", "ompPid": source["pid"],
+            "session": source["session"], "anchor": source["anchor"],
+            "sessionId": source["sessionId"], "panel": "block:panel-9",
+            "hidden": False, "widthOverride": 28,
+        })
+        private_write(self.root / "view.json", {
+            "v": 1,
+            "project": {
+                "cwd": str(self.repo), "branch": "feat/ui", "git": True,
+                "changes": {"files": 2, "staged": 1},
+                "editor": {"id": "cursor", "label": "Cursor", "available": True},
+                "editors": [{"id": "cursor", "label": "Cursor", "category": "editor", "available": True}],
+                "scripts": [{"id": "dev", "label": "Dev", "command": "npm run dev", "interactive": True}],
+            },
+            "scriptPanes": [],
+        })
+        out_found = pyio.StringIO()
+        with redirect_stdout(out_found):
+            rc = worker.main([
+                "inspect", "--module", str(HERE), "--state-dir", str(state_dir),
+                "--scan-dir", str(self.scan), "--session", source["session"], "--anchor", "block:panel-9",
+            ])
+        self.assertEqual(rc, 0)
+        inspected = json.loads(out_found.getvalue())
+        self.assertTrue(inspected["found"])
+        self.assertTrue(inspected["panelOpen"])
+        self.assertEqual(inspected["width"], 28)
+        self.assertEqual(inspected["staged"], 1)
+        self.assertEqual(inspected["scripts"][0]["id"], "dev")
+
 
 if __name__ == "__main__":
     unittest.main()

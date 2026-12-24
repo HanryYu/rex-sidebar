@@ -487,6 +487,11 @@ def update_preference(state, kind, item):
             field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
             chosen = set(previous[field]) ^ {item}
             current = dict(previous, **{field: [key for key in choices if key in chosen]})
+        elif ((kind == "set-auto" and isinstance(item, list) and all(isinstance(x, str) and x in AGENTS for x in item))
+              or (kind == "set-entries" and isinstance(item, list) and all(isinstance(x, str) and x in ENTRIES for x in item))):
+            field, choices = ("autoShow", AGENTS) if kind == "set-auto" else ("entries", ENTRIES)
+            chosen = set(item)
+            current = dict(previous, **{field: [key for key in choices if key in chosen]})
         else:
             raise ValueError("Unknown sidebar settings option")
         if current != previous:
@@ -494,6 +499,137 @@ def update_preference(state, kind, item):
         return current
     finally:
         os.close(lock)
+
+
+def prefs_command(module, state_dir, update=False):
+    state = state_directory(module, override=state_dir)
+    if update:
+        raw = sys.stdin.buffer.read(FRAME_LIMIT + 1)
+        if len(raw) > FRAME_LIMIT:
+            raise ValueError("preferences payload exceeds 1MiB")
+        value = json.loads(raw)
+        if not isinstance(value, dict) or not isinstance(value.get("type"), str):
+            raise ValueError("Invalid sidebar preferences action")
+        kind = value["type"]
+        if kind in ("set-auto", "set-entries"):
+            if set(value) != {"type", "ids"} or not isinstance(value.get("ids"), list):
+                raise ValueError("Invalid sidebar preferences list payload")
+            updated = update_preference(state, kind, value["ids"])
+        else:
+            if set(value) != {"type", "id"}:
+                raise ValueError("Invalid sidebar preferences action")
+            updated = update_preference(state, kind, value["id"])
+        print(json.dumps({"preferences": updated}, ensure_ascii=False))
+        return 0
+    lock = lock_file(state, "preferences.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        current = read_preferences(state, ensure_file=True)
+    finally:
+        os.close(lock)
+    payload = {
+        "preferences": current,
+        "editors": ProjectState.available_editors(os.environ),
+        "editorLabels": EDITOR_LABELS,
+        "agents": list(AGENTS),
+        "entries": list(ENTRIES),
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
+
+def inspect_workspace(module, state_dir, scan_dir, session, anchor):
+    state = state_directory(module, override=state_dir)
+    scan = Path(scan_dir or os.environ.get("REX_WORKSPACE_SCAN_DIR") or Path(module).resolve().parent / "sources").resolve()
+    lock = lock_file(state, "preferences.lock")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        preferences = read_preferences(state, ensure_file=True)
+    finally:
+        os.close(lock)
+    available_editors = ProjectState.available_editors(os.environ)
+    candidates = []
+    try:
+        adopted = read_adopted_roots(state)
+    except (OSError, ValueError, UnicodeError, RecursionError):
+        adopted = set()
+    roots = list(adopted)
+    try:
+        roots.extend(scan.iterdir())
+    except OSError:
+        pass
+    seen = set()
+    for path in roots:
+        if not ROOT_PATTERN.fullmatch(path.name):
+            continue
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            if path in adopted:
+                root, source = validate_adopted_source(path)
+            else:
+                root, source = validate_source(path)
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            continue
+        if source.get("session") != session:
+            continue
+        blocks = [source["anchor"]]
+        layout = None
+        try:
+            candidate_layout = read_json(root / "workspace.json")
+            if (candidate_layout.get("v") == 2 and candidate_layout.get("controller") == "lua"
+                    and candidate_layout.get("ompPid") == source["pid"]
+                    and candidate_layout.get("session") == session
+                    and candidate_layout.get("anchor") == source["anchor"]
+                    and candidate_layout.get("sessionId") == source["sessionId"]):
+                layout = candidate_layout
+                blocks.extend(layout.get(name) for name in ("panel", "detail", "preview", "terminal"))
+        except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+            pass
+        if anchor in blocks:
+            candidates.append((root, source, layout))
+    if len(candidates) != 1:
+        print(json.dumps({
+            "found": False,
+            "multiple": len(candidates) > 1,
+            "editors": available_editors,
+            "preferences": preferences,
+        }, ensure_ascii=False))
+        return 0
+    root, source, layout = candidates[0]
+    view = {}
+    try:
+        view = read_json(root / "view.json")
+    except (OSError, ValueError, TypeError, UnicodeError, RecursionError):
+        view = {}
+    project = view.get("project") if isinstance(view.get("project"), dict) else {}
+    changes = project.get("changes") if isinstance(project.get("changes"), dict) else {}
+    editors = project.get("editors") if isinstance(project.get("editors"), list) and project.get("editors") else available_editors
+    display_width = source.get("display", {}).get("width") if isinstance(source.get("display"), dict) else None
+    width = (layout.get("widthOverride") if isinstance(layout, dict) else None) or (
+        layout.get("sidebarPercent") if isinstance(layout, dict) else None
+    ) or display_width or 20
+    panel_open = bool(isinstance(layout, dict) and layout.get("panel") and not layout.get("hidden"))
+    payload = {
+        "found": True,
+        "root": str(root),
+        "cwd": project.get("cwd") or source.get("main", {}).get("cwd") or "",
+        "branch": project.get("branch") or "",
+        "git": project.get("git") is True,
+        "staged": int(changes.get("staged") or 0),
+        "files": int(changes.get("files") or 0),
+        "width": int(width),
+        "panelOpen": panel_open,
+        "editor": project.get("editor") if isinstance(project.get("editor"), dict) else None,
+        "editors": editors,
+        "scripts": project.get("scripts") if isinstance(project.get("scripts"), list) else [],
+        "scriptPanes": view.get("scriptPanes") if isinstance(view.get("scriptPanes"), list) else [],
+        "preferences": preferences,
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
 
 
 def settings(module, state, update=False):
@@ -1806,6 +1942,16 @@ def main(argv=None):
     command.add_argument("--module", default=str(Path(__file__).resolve().parent))
     command.add_argument("--state-dir")
     command.add_argument("--update", action="store_true", help=argparse.SUPPRESS)
+    command = commands.add_parser("prefs", help="Read or update Rex Sidebar preferences as JSON")
+    command.add_argument("--module", default=str(Path(__file__).resolve().parent))
+    command.add_argument("--state-dir")
+    command.add_argument("--set", dest="set_prefs", action="store_true")
+    command = commands.add_parser("inspect", help="Inspect current workspace snapshot for a session/block as JSON")
+    command.add_argument("--module", default=str(Path(__file__).resolve().parent))
+    command.add_argument("--state-dir")
+    command.add_argument("--scan-dir")
+    command.add_argument("--session", required=True)
+    command.add_argument("--anchor", required=True)
     command = commands.add_parser("scripts", help="Inspect candidates or replace curated commands without executing them")
     command.add_argument("--cwd", help="Project checkout (required except for guide)")
     script_commands = command.add_subparsers(dest="script_action", required=True)
@@ -1826,6 +1972,10 @@ def main(argv=None):
             return adopt(args.module, args.state_dir, args.scan_dir, args.roots)
         if args.command == "settings":
             return settings(args.module, args.state_dir, args.update)
+        if args.command == "prefs":
+            return prefs_command(args.module, args.state_dir, args.set_prefs)
+        if args.command == "inspect":
+            return inspect_workspace(args.module, args.state_dir, args.scan_dir, args.session, args.anchor)
         if args.command == "scripts":
             if args.script_action == "guide":
                 print("""Configure scripts for the current Rex sidebar:

@@ -2,6 +2,7 @@
 local Controller = {}
 Controller.__index = Controller
 local terminal = "com.superlogical.terminal"
+local lua_panel_creator = "com.hanryyu.rexsidebar"
 local lua_panel_block = "com.hanryyu.rexsidebar.panel"
 local terminal_ratio = 5 / 6
 local restore_sweep_delay = 6
@@ -288,7 +289,7 @@ function Controller:write(state, name, data)
   state.serialized[name] = encoded
   self:emit(state, "publish", { name = name, data = data })
   if name == "view.json" and state.panel and state.panel_kind == "lua" and self.api.block and self.api.block.call then
-    pcall(self.api.block.call, lua_panel_block, "refresh", {
+    pcall(self.api.block.call, lua_panel_creator, "refresh", {
       session_id = state.source.session, block_id = state.panel })
   end
 end
@@ -537,7 +538,7 @@ function Controller:publish(state)
   self:write(state, "workspace.json", { v = 2, controller = "lua", pid = self.worker_pid,
     renderer = "ratatui",
     ompPid = source.pid, session = source.session, anchor = source.anchor,
-    sessionId = source.sessionId, panel = state.panel, detail = state.detail,
+    sessionId = source.sessionId, panel = state.panel, panelKind = state.panel_kind, detail = state.detail,
     taskId = source.taskId,
     preview = state.preview, previewLayer = state.preview_layer, window = state.window,
     previewKind = state.preview_kind,
@@ -762,7 +763,7 @@ function Controller:is_reclaimable_observer(session, block_id, opts)
     session_id = session, block_id = block_id })
   if not ok or type(process) ~= "table" then
     if opts.allow_stale_panel then
-      local lua_ok, lua_state = pcall(self.api.block.call, lua_panel_block, "state", {
+      local lua_ok, lua_state = pcall(self.api.block.call, lua_panel_creator, "state", {
         session_id = session, block_id = block_id })
       if lua_ok and type(lua_state) == "table" then return true end
     end
@@ -1015,6 +1016,7 @@ function Controller:adopt(state, saved)
       return true
     end
     state.panel, state.window = saved.panel, owner.window_id
+    state.panel_kind = saved.panelKind
     state.window_active = view.active_window_id == owner.window_id
     state.hidden = false
     if saved.detail and window_of(view, saved.detail) == owner then
@@ -1489,7 +1491,10 @@ function Controller:request(event)
     elseif kind == "diff" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
         kind == "stop-task" or kind == "open-editor" or kind == "set-editor" or kind == "open-url" or
         kind == "refresh-pr" then
-      if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+      local allow_hidden = request.allowHidden == true
+        and (kind == "commit" or kind == "open-editor" or kind == "run-script")
+        and type(state.project) == "table" and next(state.project) ~= nil
+      if (state.hidden or not state.panel) and not allow_hidden then error("The workspace panel is closed", 0) end
       self:emit(state, "project", { request = request })
     else error("Unknown workspace action", 0) end
   end)

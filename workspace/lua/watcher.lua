@@ -69,7 +69,7 @@ end)
 rex.on("block_event", function(ctx, ev)
   if not controller or stopping or type(ev) ~= "table" then return end
   if ev.creator_name ~= "com.hanryyu.rexsidebar.panel" and ev.creator_name ~= "com.hanryyu.rexsidebar" then return end
-  local kind = ev.event or ev.type
+  local kind = ev.name or ev.event or ev.type
   if kind ~= "sidebar_action" then return end
   local raw = type(ev.payload) == "table" and ev.payload.payload or nil
   if type(raw) ~= "string" or raw == "" then return end
