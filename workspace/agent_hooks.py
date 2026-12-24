@@ -313,6 +313,9 @@ def _extract_response_text(payload):
     return ""
 
 
+STALE_COMMAND_SECONDS = 300
+
+
 def _prune_tasks(state, now):
     tasks = state.get("tasks")
     if not isinstance(tasks, dict):
@@ -321,6 +324,13 @@ def _prune_tasks(state, now):
         key for key, item in tasks.items()
         if not isinstance(item, dict)
         or (item.get("state") != "running" and now - float(item.get("finishedAt") or item.get("startedAt") or 0) > FINISHED_RETENTION_SECONDS)
+        or (
+            item.get("state") == "running"
+            and item.get("kind") == "command"
+            and not item.get("background")
+            and not item.get("isDaemon")
+            and now - float(item.get("startedAt") or 0) > STALE_COMMAND_SECONDS
+        )
     ]
     for key in stale:
         tasks.pop(key, None)
@@ -737,6 +747,20 @@ def apply_event(state, provider, event, payload, now=None):
                 key = tool_id or f"cmd-{int(now * 1000)}"
                 desc = _first_str(tool_input, "description", "toolSummary")
                 is_bg = bool(tool_input.get("run_in_background") or tool_input.get("background"))
+                if not is_bg:
+                    # Retire older synchronous commands whose PostToolUse was missed.
+                    for old_key, old_item in tasks.items():
+                        if (
+                            old_key != key
+                            and isinstance(old_item, dict)
+                            and old_item.get("kind") == "command"
+                            and old_item.get("state") == "running"
+                            and not old_item.get("background")
+                            and not old_item.get("isDaemon")
+                            and now - float(old_item.get("startedAt") or 0) > 5.0
+                        ):
+                            old_item["state"] = "done"
+                            old_item["finishedAt"] = now
                 tasks[key] = {
                     "id": f"{provider}-" + agy_tasks._digest(key)[:16],
                     "toolCallId": tool_id,

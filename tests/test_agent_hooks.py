@@ -536,6 +536,47 @@ class MultiAgentHooksTests(unittest.TestCase):
             self.assertTrue(any("Found missing follow-up branch." in r for r in replies))
             self.assertTrue(any("wait_agent now resolves rollout" in r for r in replies))
 
+    def test_codex_phantom_commands_and_mcp_helpers_do_not_clog_running(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "SessionStart", {
+                "session_id": "codex-phantom-1", "cwd": str(self.root),
+            })
+            # Simulate missed PostToolUse for older synchronous commands.
+            state_path, _ = agent_hooks.state_file_for(str(self.state_dir), "codex", self.block_id)
+            state = agent_hooks.agy_tasks._read_json(state_path)
+            now = agent_hooks.time.time()
+            agent_hooks.apply_event(state, "codex", "PreToolUse", {
+                "session_id": "codex-phantom-1", "tool_name": "exec_command", "tool_use_id": "exec-old",
+                "tool_input": {"command": "tail -5 /tmp/foo.log; date", "cwd": str(self.root)},
+            }, now=now - 20.0)
+            agent_hooks.apply_event(state, "codex", "PreToolUse", {
+                "session_id": "codex-phantom-1", "tool_name": "exec_command", "tool_use_id": "exec-new",
+                "tool_input": {"command": "cat /tmp/bar.log", "cwd": str(self.root)},
+            }, now=now - 3.0)
+            agent_hooks.agy_tasks._write_json(state_path, state)
+            # Older synchronous command was auto-retired when newer command arrived.
+            self.assertEqual(state["tasks"]["exec-old"]["state"], "done")
+            self.assertEqual(state["tasks"]["exec-new"]["state"], "running")
+
+            # Live ps only contains Codex itself + MCP/helper processes; none should match or show up.
+            uid = os.getuid()
+            ps_out = (
+                f"100 1 {uid} 01:00:00 Thu Dec 24 10:00:00 2026 codex resume codex-phantom-1\n"
+                f"201 100 {uid} 01:00:00 Thu Dec 24 10:00:00 2026 /Users/u/.codex/packages/standalone/bin/codex-code-mode-host --listen grpc+stdio://\n"
+                f"202 100 {uid} 01:00:00 Thu Dec 24 10:00:00 2026 /Applications/ChatGPT.app/Contents/Resources/cua_node/bin/node_repl\n"
+                f"203 100 {uid} 01:00:00 Thu Dec 24 10:00:00 2026 node ./mcp/server.bundle.mjs\n"
+                f"204 100 {uid} 01:00:00 Thu Dec 24 10:00:00 2026 /Users/u/.local/share/skydive-mcp/.venv/bin/python -IB /Users/u/.local/share/skydive-mcp/src/machome.py\n"
+            ).encode("utf-8")
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-codex-phantom"),
+                provider="codex", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, ps_out, b"")):
+                tasks, _, errors = proj._agent_observations()
+            self.assertEqual(errors, [])
+            self.assertEqual(tasks, [])
+
 
 if __name__ == "__main__":
     unittest.main()

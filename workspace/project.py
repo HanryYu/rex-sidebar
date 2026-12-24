@@ -1653,9 +1653,13 @@ class ProjectState:
         base = os.path.basename(command).lower()
         if not base or base.startswith("(") or base in cls.AGENT_EXECUTABLES:
             return True
+        if base in ("codex-code-mode-host", "node_repl", "codex-mcp", "mcp-server"):
+            return True
         lower_args = args.lower()
         if any(marker in lower_args for marker in (
-                "/.gemini/config/plugins/", "/.codex/plugins/", "/.claude/plugins/",
+                "/.gemini/config/plugins/", "/.codex/plugins/", "/.codex/packages/", "/.claude/plugins/",
+                "/cua_node/", "/mcp.mjs", "/mcp.js", "/mcp.ts", "/mcp/server", "-mcp/", "_mcp/",
+                "--listen grpc+stdio://",
                 "xcodebuildmcp", "chrome-devtools-mcp", "review-mcp", "@modelcontextprotocol",
                 "rex-workspace/scripts/server.py")):
             return True
@@ -1895,17 +1899,35 @@ class ProjectState:
                 direct.append((child_pid, target_pid))
         return processes, direct
 
-    @staticmethod
-    def _match_hook_process(command_text, processes, candidates, claimed):
-        tokens = [tok for tok in re.findall(r"[A-Za-z0-9._/-]{3,}", command_text or "") if tok not in ("/bin/sh", "/bin/zsh", "/bin/bash")]
+    _MATCH_STOP_TOKENS = frozenset((
+        "bin", "usr", "opt", "var", "tmp", "private", "users", "home", "local", "share",
+        "src", "dist", "app", "lib", "etc", "dev", "null", "env",
+        "sh", "zsh", "bash", "node", "nodejs", "bun", "python", "python3",
+        "cat", "sed", "awk", "tail", "head", "grep", "rg", "ls", "find", "echo", "date", "git",
+        "mjs", "cjs", "json", "jsonl", "log", "txt", "true", "false",
+    ))
+
+    @classmethod
+    def _match_hook_process(cls, command_text, processes, candidates, claimed):
+        raw_cmd = (command_text or "").strip()
+        if not raw_cmd:
+            return None
+        tokens = [
+            tok for tok in re.findall(r"[A-Za-z0-9._/-]{3,}", raw_cmd)
+            if tok not in ("/bin/sh", "/bin/zsh", "/bin/bash")
+            and tok.lower().strip("./-") not in cls._MATCH_STOP_TOKENS
+        ]
+        if not tokens:
+            return None
         best_pid, best_score = None, 0
         for top_pid, display_pid in candidates:
             if display_pid in claimed:
                 continue
             combined = processes[top_pid]["args"] + " " + processes[display_pid]["args"]
-            if command_text and command_text.strip() and command_text.strip() in combined:
+            if raw_cmd in combined:
                 return display_pid
-            score = sum(1 for tok in tokens if tok in combined)
+            combined_words = set(re.findall(r"[A-Za-z0-9._/-]{3,}", combined))
+            score = sum(1 for tok in tokens if tok in combined_words)
             if score > best_score:
                 best_pid, best_score = display_pid, score
         if best_pid is not None and best_score >= max(1, min(2, len(tokens))):
@@ -2036,6 +2058,12 @@ class ProjectState:
                         elapsed = _text(info["etime"])
                         stoppable = True
                         mapping[task_id] = {"pid": matched_pid, "start": info["start"], "label": label}
+                if kind == "command" and pid is None and not raw.get("background"):
+                    # Drop phantom non-background command tasks that missed PostToolUse and have no live OS process.
+                    if self.provider != "agy":
+                        continue
+                    if not raw.get("logFile") and age > 30.0:
+                        continue
                 if kind == "schedule":
                     detail = "cron" if raw.get("cron") else "timer"
                 elif kind == "workflow":
