@@ -1171,7 +1171,7 @@ class ProjectState:
             }
 
     def open_task(self, id):
-        """Authorize a live selected script, then retain this exact invocation."""
+        """Authorize a selected script run, retaining this exact invocation."""
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
@@ -1182,17 +1182,72 @@ class ProjectState:
             if id not in current:
                 raise ProjectError("命令已变化，请刷新后重试" + (": " + "; ".join(errors) if errors else ""))
             run = self._script_runs.get(id)
-            if not run or run["child"].poll() is not None:
-                raise ProjectError("脚本已停止，请刷新")
+            if not run:
+                raise ProjectError("脚本暂无运行记录")
             return dict(run, id=id)
 
+    def stop_script_task(self, id, force=False):
+        """Stop a running background project script (SIGTERM or SIGKILL)."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            run = self._script_runs.get(id)
+        if not run:
+            raise ProjectError("脚本未在运行")
+        child = run["child"]
+        if child.poll() is not None:
+            raise ProjectError("脚本已停止")
+        sig = signal.SIGKILL if force else signal.SIGTERM
+        try:
+            os.killpg(child.pid, sig)
+        except ProcessLookupError as error:
+            raise ProjectError("脚本已停止") from error
+        except OSError:
+            try:
+                child.kill() if force else child.terminate()
+            except ProcessLookupError as error:
+                raise ProjectError("脚本已停止") from error
+            except OSError as error:
+                raise ProjectError("无法停止脚本: " + _text(error)) from error
+        _invalidate_process_caches()
+        verb = "已强制终止" if force else "已发送停止信号"
+        return "%s %s · PID %d" % (verb, _text(run["label"]), child.pid)
+
+    def restart_script_task(self, id):
+        """Stop a running background script if needed, then start a fresh run."""
+        with self._lock:
+            if self._closed:
+                raise ProjectError("项目观察已关闭")
+            run = self._script_runs.get(id)
+        if run and run["child"].poll() is None:
+            child = run["child"]
+            try:
+                self.stop_script_task(id, force=False)
+            except ProjectError:
+                pass
+            try:
+                child.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                try:
+                    self.stop_script_task(id, force=True)
+                except ProjectError:
+                    pass
+                try:
+                    child.wait(timeout=0.5)
+                except subprocess.TimeoutExpired:
+                    pass
+        self.run_script(id)
+        return self.open_task(id)
+
     def task_snapshot(self, task):
-        """Read only a bounded file tail; never scrape a terminal or signal a job."""
+        """Read only a bounded file tail; never scrape a terminal."""
         child = task["child"]
         code = child.poll()
         snapshot = {key: _text(task[key]) for key in ("id", "label", "command", "cwd", "logFile")}
-        snapshot.update(pid=child.pid, state="running" if code is None else "done" if code == 0 else "failed",
-                        exitCode=code, text="", offset=0, truncated=False)
+        snapshot.update(kind="script", pid=child.pid,
+                        state="running" if code is None else "done" if code == 0 else "failed",
+                        exitCode=code, stoppable=(code is None), restartable=True,
+                        text="", offset=0, truncated=False)
         fd = os.open(task["logFile"], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as stream:
             info = os.fstat(stream.fileno())
@@ -2344,8 +2399,16 @@ class ProjectState:
             "truncated": truncated,
         }
 
-    def stop_agent_task(self, id):
-        """Send SIGTERM only after re-verifying exact UID, start time, and session ancestry."""
+    def stop_task(self, id, force=False):
+        """Stop either a background project script or a stoppable agent task."""
+        with self._lock:
+            is_script = isinstance(id, str) and id in self._script_runs
+        if is_script:
+            return self.stop_script_task(id, force=force)
+        return self.stop_agent_task(id, force=force)
+
+    def stop_agent_task(self, id, force=False):
+        """Send SIGTERM/SIGKILL only after re-verifying exact UID, start time, and session ancestry."""
         with self._lock:
             if self._closed:
                 raise ProjectError("项目观察已关闭")
@@ -2362,13 +2425,15 @@ class ProjectState:
         descendants = self._descendants(processes, {self.omp_pid}) - {self.omp_pid}
         if pid not in descendants:
             raise ProjectError("该进程不属于当前 Agent 会话")
+        sig = signal.SIGKILL if force else signal.SIGTERM
         try:
-            os.kill(pid, signal.SIGTERM)
+            os.kill(pid, sig)
         except ProcessLookupError as error:
             raise ProjectError("任务已停止") from error
         except OSError as error:
             raise ProjectError("无法停止任务: " + _text(error)) from error
-        return "已发送停止信号 %s · PID %d" % (_text(label), pid)
+        verb = "已强制终止" if force else "已发送停止信号"
+        return "%s %s · PID %d" % (verb, _text(label), pid)
 
     def _servers(self):
         rows, supervisor_error = self._supervisor_rows()

@@ -1017,6 +1017,28 @@ do
   lua_f.c:request {root = "/private/root", view = "panel", request = {type = "commit", message = "no flag"}}
   check(lua_f.messages[#lua_f.messages].type ~= "project" or lua_f.messages[#lua_f.messages].request.message ~= "no flag",
     "non-palette panel actions remain gated when sidebar is hidden")
+
+  -- Running script pane opens unified task detail popup and supports stop/restart/focus from preview.
+  local sp_f = fixture(false)
+  sp_f.update()
+  sp_f.c:event {type = "response", root = "/private/root", event = {
+    type = "script-terminal",
+    spec = {id = "dev", label = "Dev", command = "npm run dev", cwd = "/project", argv = {"/bin/sh", "-c", "sleep 10"}},
+  }}
+  local sp_st = sp_f.state()
+  check(sp_st.script_panes and sp_st.script_panes.dev ~= nil, "interactive script pane tracked")
+  sp_f.c:request {root = "/private/root", view = "panel", request = {type = "open-script-pane", id = "dev"}}
+  check(sp_st.preview ~= nil and sp_st.preview_kind == "task" and sp_st.preview_script_pane == "dev",
+    "open-script-pane opens unified task detail overlay")
+  local sp_task = last_publish(sp_f.messages, "task.json")
+  check(sp_task and sp_task.task and sp_task.task.kind == "script-pane"
+      and sp_task.task.stoppable == true and sp_task.task.restartable == true and sp_task.task.focusable == true,
+    "script-pane detail snapshot exposes stop/restart/focus capabilities")
+  sp_f.c:request {root = "/private/root", view = "preview", request = {type = "stop-task", id = "dev"}}
+  check(sp_st.script_panes.dev == nil, "stop-task from preview closes and removes script pane")
+  local sp_stopped = last_publish(sp_f.messages, "task.json")
+  check(sp_stopped and sp_stopped.task and sp_stopped.task.state == "stopped" and sp_stopped.task.stoppable == false,
+    "stopped script-pane updates detail overlay to stopped")
 end
 
 -- Native Rex Custom UI (rex.ui.pick / rex.ui.input) settings and quick actions in init.lua.

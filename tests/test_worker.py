@@ -1664,6 +1664,43 @@ class PullRequestWorkerTests(Fixture):
         self.assertEqual(inspected["staged"], 1)
         self.assertEqual(inspected["scripts"][0]["id"], "dev")
 
+    def test_background_script_detail_exposes_stop_and_restart(self):
+        slot = self.observe()
+        slot.project.set_scripts([
+            {"name": "Sleep", "command": "python3 -c 'import time; print(\"ready\", flush=True); time.sleep(30)'", "cwd": "."},
+        ], 0)
+        slot.snapshot = slot.project.refresh("auto")
+        script_id = slot.snapshot["scripts"][0]["id"]
+        slot.project.run_script(script_id)
+        try:
+            run = slot.project.open_task(script_id)
+            snap = slot.project.task_snapshot(run)
+            self.assertEqual(snap["kind"], "script")
+            self.assertTrue(snap["stoppable"])
+            self.assertTrue(snap["restartable"])
+            self.assertEqual(snap["state"], "running")
+
+            # Restart replaces the running PID with a fresh running process.
+            old_pid = snap["pid"]
+            restarted = slot.project.restart_script_task(script_id)
+            snap2 = slot.project.task_snapshot(restarted)
+            self.assertNotEqual(snap2["pid"], old_pid)
+            self.assertEqual(snap2["state"], "running")
+
+            # Stop terminates the script cleanly, and open_task still opens its detail view after exit.
+            msg = slot.project.stop_task(script_id, force=False)
+            self.assertIn("已发送停止信号", msg)
+            restarted["child"].wait(timeout=3)
+            after_stop = slot.project.task_snapshot(slot.project.open_task(script_id))
+            self.assertFalse(after_stop["stoppable"])
+            self.assertTrue(after_stop["restartable"])
+            self.assertNotEqual(after_stop["state"], "running")
+        finally:
+            try:
+                slot.project.stop_script_task(script_id, force=True)
+            except Exception:
+                pass
+
 
 if __name__ == "__main__":
     unittest.main()

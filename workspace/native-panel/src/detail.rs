@@ -67,6 +67,7 @@ pub struct Detail {
     // None follows the tail. An explicit offset remains anchored when logs arrive.
     offset: Option<usize>,
     confirm_stop: bool,
+    confirm_kill: bool,
     pending_copy: Option<String>,
     copy_notice: Option<String>,
     held_copy: bool,
@@ -86,6 +87,7 @@ impl Detail {
             page: 1,
             offset: None,
             confirm_stop: false,
+            confirm_kill: false,
             pending_copy: None,
             copy_notice: None,
             held_copy: false,
@@ -288,6 +290,16 @@ impl Detail {
             && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
     }
 
+    fn can_restart(&self) -> bool {
+        self.task["restartable"] == Value::Bool(true)
+            && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
+    }
+
+    fn can_focus_pane(&self) -> bool {
+        self.task["focusable"] == Value::Bool(true)
+            && self.task["id"].as_str().is_some_and(|id| !id.is_empty())
+    }
+
     pub fn receive(&mut self, mut snapshot: Value) {
         let task = snapshot.get_mut("task").map(Value::take)
             .filter(Value::is_object).unwrap_or(Value::Null);
@@ -337,6 +349,7 @@ impl Detail {
         self.task = task;
         if !self.can_stop() {
             self.confirm_stop = false;
+            self.confirm_kill = false;
         }
         self.dirty = true;
     }
@@ -730,8 +743,16 @@ impl Detail {
                 (msg.as_str(), Role::Good)
             } else if self.confirm_stop && self.can_stop() {
                 ("Press x again to stop task · Esc Cancel", Role::Error)
+            } else if self.confirm_kill && self.can_stop() {
+                ("Press X again to force kill (SIGKILL) · Esc Cancel", Role::Error)
+            } else if self.can_focus_pane() && self.can_stop() {
+                ("↑↓ Scroll · f Focus · x Stop · X Kill · r Restart · Esc Close", Role::Muted)
+            } else if self.can_stop() && self.can_restart() {
+                ("↑↓ Scroll · y Copy · x Stop · X Kill · r Restart · Esc Close", Role::Muted)
             } else if self.can_stop() {
-                ("↑↓ Scroll · y Copy · End Follow · x Stop · Esc Close", Role::Muted)
+                ("↑↓ Scroll · y Copy · x Stop · X Kill · End Follow · Esc Close", Role::Muted)
+            } else if self.can_restart() {
+                ("↑↓ Scroll · y Copy · r Restart · End Follow · Esc Close", Role::Muted)
             } else if self.is_subagent() {
                 ("↑↓ Scroll · p Prompt · y Copy · Y Reply · End Follow · Esc Close", Role::Muted)
             } else {
@@ -745,8 +766,9 @@ impl Detail {
     pub fn event(&mut self, event: Event) -> Option<Value> {
         match event {
             Event::Key(key) if key.kind != KeyEventKind::Release => {
-                if key.code == KeyCode::Esc && self.confirm_stop {
+                if key.code == KeyCode::Esc && (self.confirm_stop || self.confirm_kill) {
                     self.confirm_stop = false;
+                    self.confirm_kill = false;
                     return None;
                 }
                 if key.code == KeyCode::Esc || key.code == KeyCode::Char('q') ||
@@ -754,6 +776,7 @@ impl Detail {
                     return Some(json!({"type": "close-preview"}));
                 }
                 if key.code == KeyCode::Char('x') && key.modifiers.is_empty() && self.can_stop() {
+                    self.confirm_kill = false;
                     if self.confirm_stop {
                         self.confirm_stop = false;
                         if let Some(id) = self.task["id"].as_str() {
@@ -765,18 +788,53 @@ impl Detail {
                     self.copy_notice = None;
                     return None;
                 }
+                if key.code == KeyCode::Char('X')
+                    && !key.modifiers.contains(KeyModifiers::CONTROL)
+                    && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
+                    && self.can_stop()
+                {
+                    self.confirm_stop = false;
+                    if self.confirm_kill {
+                        self.confirm_kill = false;
+                        if let Some(id) = self.task["id"].as_str() {
+                            return Some(json!({"type": "stop-task", "id": id, "force": true}));
+                        }
+                    } else {
+                        self.confirm_kill = true;
+                    }
+                    self.copy_notice = None;
+                    return None;
+                }
+                if key.code == KeyCode::Char('r') && key.modifiers.is_empty() && self.can_restart() {
+                    self.confirm_stop = false;
+                    self.confirm_kill = false;
+                    self.copy_notice = None;
+                    if let Some(id) = self.task["id"].as_str() {
+                        return Some(json!({"type": "restart-task", "id": id}));
+                    }
+                }
+                if key.code == KeyCode::Char('f') && key.modifiers.is_empty() && self.can_focus_pane() {
+                    self.confirm_stop = false;
+                    self.confirm_kill = false;
+                    self.copy_notice = None;
+                    if let Some(id) = self.task["id"].as_str() {
+                        return Some(json!({"type": "focus-script-pane", "id": id}));
+                    }
+                }
                 if !key.modifiers.contains(KeyModifiers::CONTROL)
                     && !key.modifiers.intersects(KeyModifiers::ALT | KeyModifiers::SUPER | KeyModifiers::HYPER | KeyModifiers::META)
                 {
                     match key.code {
                         KeyCode::Char('y') => {
                             self.confirm_stop = false;
+                            self.confirm_kill = false;
                             self.held_copy = false;
                             self.trigger_copy(false);
                             return None;
                         }
                         KeyCode::Char('Y') => {
                             self.confirm_stop = false;
+                            self.confirm_kill = false;
                             self.held_copy = false;
                             self.trigger_copy(true);
                             return None;
@@ -785,6 +843,7 @@ impl Detail {
                     }
                 }
                 self.confirm_stop = false;
+                self.confirm_kill = false;
                 self.copy_notice = None;
                 self.held_copy = false;
                 match key.code {

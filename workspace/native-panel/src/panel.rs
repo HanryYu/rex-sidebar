@@ -970,7 +970,7 @@ impl Panel {
             for pane in script_panes {
                 let id = pane["id"].as_str().unwrap();
                 let spans = vec![("● ".to_owned(), Role::Good), (field(pane, "label", id, 256), Role::Text)];
-                let item = rows.add(concat_spans(&spans), Role::Text, format!("script-pane:{id}"), Some(Action::id("focus-script-pane", id)), Some("pane".to_owned()));
+                let item = rows.add(concat_spans(&spans), Role::Text, format!("script-pane:{id}"), Some(Action::id("open-script-pane", id)), Some("pane".to_owned()));
                 item.spans = spans;
             }
             for task in agent_tasks {

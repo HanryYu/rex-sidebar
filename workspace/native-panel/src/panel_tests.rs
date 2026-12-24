@@ -308,11 +308,11 @@ fn companions_views_and_interactive_script_panes_dispatch_exact_actions() {
     assert_eq!(f.key(KeyCode::Enter), Some(json!({"type":"run-script-terminal","id":"menu"})));
     assert_eq!(f.click("Run Menu"), None);
     assert_eq!(f.key(KeyCode::Char('b')), Some(json!({"type":"run-script","id":"menu"})));
-    // Running script pane appears in Running and focuses on click.
+    // Running script pane appears in Running and opens unified detail popup on click.
     f.snapshot["scriptPanes"] = json!([{"id": "menu", "blockId": "block:pane-1", "label": "Menu"}]);
     f.refresh();
     assert!(!f.screen().contains("Run Menu"));
-    assert_eq!(f.click("Menu"), Some(json!({"type":"focus-script-pane","id":"menu"})));
+    assert_eq!(f.click("Menu"), Some(json!({"type":"open-script-pane","id":"menu"})));
 }
 
 #[test]

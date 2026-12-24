@@ -440,7 +440,7 @@ local function build_rows(snap, collapsed, width)
         id = "script-pane:" .. sp.id,
         detail = "pane",
         detail_role = "muted",
-        action = { type = "focus-script-pane", id = sp.id },
+        action = { type = "open-script-pane", id = sp.id },
       })
     end
     for _, t in ipairs(agent_tasks) do

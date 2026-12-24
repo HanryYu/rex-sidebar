@@ -335,6 +335,22 @@ fn agy_task_without_pid_renders_details_and_stoppable_task_confirms_before_stopp
     assert!(fixture.screen().contains("x Stop"));
     assert_eq!(fixture.key(KeyCode::Char('x')), None);
     assert_eq!(fixture.key(KeyCode::Char('x')), Some(json!({"type": "stop-task", "id": "agy-cmd"})));
+
+    // Shift+X confirms force kill (SIGKILL), r restarts, f focuses script pane.
+    fixture.receive(json!({"task": {
+        "id": "dev", "label": "Dev Server", "kind": "script-pane", "pid": 5151, "state": "running",
+        "command": "npm run dev", "cwd": "/project", "stoppable": true, "restartable": true, "focusable": true,
+        "text": "Interactive terminal pane"
+    }}));
+    let screen = fixture.screen();
+    assert!(screen.contains("f Focus") && screen.contains("x Stop") && screen.contains("X Kill") && screen.contains("r Restart"));
+    assert_eq!(fixture.key(KeyCode::Char('X')), None);
+    assert!(fixture.screen().contains("Press X again to force kill"));
+    assert_eq!(fixture.key(KeyCode::Esc), None);
+    assert_eq!(fixture.key(KeyCode::Char('X')), None);
+    assert_eq!(fixture.key(KeyCode::Char('X')), Some(json!({"type": "stop-task", "id": "dev", "force": true})));
+    assert_eq!(fixture.key(KeyCode::Char('r')), Some(json!({"type": "restart-task", "id": "dev"})));
+    assert_eq!(fixture.key(KeyCode::Char('f')), Some(json!({"type": "focus-script-pane", "id": "dev"})));
 }
 
 #[test]

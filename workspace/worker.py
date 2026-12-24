@@ -779,7 +779,13 @@ class ProjectSlot:
         if kind == "run-script-terminal":
             return project.script_launch_spec(request.get("id"))
         if kind == "stop-task":
-            return project.stop_agent_task(request.get("id"))
+            return project.stop_task(request.get("id"), force=bool(request.get("force")))
+        if kind == "restart-task":
+            run = project.restart_script_task(request.get("id"))
+            snapshot = project.task_snapshot(run)
+            token = request.get("taskToken") or (self.task["token"] if self.task else 1)
+            self.task = {"token": token, "run": run, "snapshot": snapshot, "agent": False}
+            return {"taskToken": self.task["token"], "task": snapshot}
         if kind == "open-task":
             run = project.open_task(request.get("id"))
             snapshot = project.task_snapshot(run)
@@ -1466,13 +1472,13 @@ class Watcher:
                     slot.pr_force = True
                 return
             if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
-                              "close-task", "stop-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
+                              "close-task", "stop-task", "restart-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
                 raise ValueError("unknown project action")
-            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task"):
+            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task", "restart-task"):
                 if action == "open-url":
                     rows = slot.snapshot.get("servers", [])
                 elif action == "stop-task":
-                    rows = slot.snapshot.get("agentTasks", [])
+                    rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("scripts", [])]
                 elif action == "open-agent-task":
                     rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("subagents", [])]
                 else:
@@ -1505,7 +1511,7 @@ class Watcher:
                             self.emit({"type": "project", "root": key, "project": result})
                             slot.watch_paths = slot.project.watch_paths()
                             self.sync_events()
-                    elif kind in ("open-task", "open-agent-task", "task-tail"):
+                    elif kind in ("open-task", "open-agent-task", "restart-task", "task-tail"):
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": dict(result, type="task")})
                     elif kind == "run-script-terminal":

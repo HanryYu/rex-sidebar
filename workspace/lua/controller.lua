@@ -514,9 +514,89 @@ function Controller:open_script_terminal(state, spec)
     },
   })
   local block_id = created.block_ids[1]
-  state.script_panes[spec.id] = { id = spec.id, blockId = block_id, label = label }
+  state.script_panes[spec.id] = {
+    id = spec.id,
+    blockId = block_id,
+    label = label,
+    command = type(spec.command) == "string" and spec.command or "",
+    cwd = spec.cwd,
+  }
   self:disown(state, block_id)
   self:notice(state, "Running " .. label .. " in pane")
+  self:publish(state)
+end
+
+function Controller:script_pane_snapshot(state, pane, stopped)
+  local running = false
+  local pid, exit_code = nil, nil
+  if not stopped and pane.blockId then
+    local ok, process = pcall(self.api.block.call, terminal, "process", {
+      session_id = state.source.session, block_id = pane.blockId })
+    if ok and type(process) == "table" then
+      local proc = process.foreground or process.child
+      if type(proc) == "table" and type(proc.pid) == "number" then pid = proc.pid end
+      if type(process.last_exit) == "table" then
+        exit_code = process.last_exit.exit_code
+        running = false
+      else
+        running = true
+      end
+    end
+  end
+  local task_state = stopped and "stopped" or (running and "running" or (exit_code == 0 and "done" or "failed"))
+  local lines = {
+    "Interactive terminal pane (" .. tostring(pane.blockId or "closed") .. ")",
+    "",
+    running and "Status: running in interactive Rex pane." or (stopped and "Status: stopped and pane closed." or "Status: process exited."),
+    "Shortcuts: f Focus pane · x Stop · X Force kill · r Restart · Esc Close",
+  }
+  return {
+    id = pane.id,
+    label = pane.label,
+    kind = "script-pane",
+    command = pane.command or "",
+    cwd = pane.cwd or "",
+    pid = pid,
+    state = task_state,
+    exitCode = exit_code,
+    stoppable = running,
+    restartable = true,
+    focusable = not stopped,
+    text = table.concat(lines, "\n"),
+  }
+end
+
+function Controller:open_script_pane(state, id)
+  if state.hidden or not state.panel then error("The workspace panel is closed", 0) end
+  if type(id) ~= "string" or id == "" then error("Invalid script pane ID", 0) end
+  local view, window = self:valid_anchor(state)
+  if window_of(view, state.panel) ~= window or state.window ~= window.window_id then
+    error("The workspace panel is no longer in its source window", 0)
+  end
+  local pane = state.script_panes and state.script_panes[id]
+  if not pane or window_of(view, pane.blockId) ~= window then
+    if state.script_panes then state.script_panes[id] = nil end
+    self:publish(state)
+    error("The script pane is closed", 0)
+  end
+  self:close_preview(state, false)
+  state.task_seq = (state.task_seq or 0) + 1
+  state.task_token = state.task_seq
+  state.preview_script_pane = id
+  local snapshot = self:script_pane_snapshot(state, pane, false)
+  self:preview(state, { type = "task", taskToken = state.task_token, task = snapshot })
+end
+
+function Controller:stop_script_pane(state, id)
+  local pane = state.script_panes and state.script_panes[id]
+  if not pane then error("The script pane is already closed", 0) end
+  self:close_block(state, pane.blockId)
+  state.script_panes[id] = nil
+  local snapshot = self:script_pane_snapshot(state, pane, true)
+  if state.preview and state.preview_kind == "task" and state.preview_script_pane == id then
+    self:write(state, "task.json", { v = 1, task = snapshot })
+  end
+  self:notice(state, "Stopped " .. tostring(pane.label or id))
   self:publish(state)
 end
 
@@ -687,7 +767,7 @@ end
 
 function Controller:close_preview(state, restore_focus)
   local id, layer = state.preview, state.preview_layer
-  state.preview, state.preview_layer, state.preview_kind = nil, nil, nil
+  state.preview, state.preview_layer, state.preview_kind, state.preview_script_pane = nil, nil, nil, nil
   self:stop_task(state)
   self:stop_pr(state)
   local active = false
@@ -1450,7 +1530,32 @@ function Controller:request(event)
       if state.hidden or not state.panel or state.preview_kind ~= "task" then
         error("No task preview is open", 0)
       end
-      self:emit(state, "project", { request = request })
+      if state.preview_script_pane and request.id == state.preview_script_pane then
+        self:stop_script_pane(state, request.id)
+      else
+        self:emit(state, "project", { request = request })
+      end
+    elseif view == "preview" and kind == "restart-task" then
+      if state.hidden or not state.panel or state.preview_kind ~= "task" then
+        error("No task preview is open", 0)
+      end
+      if state.preview_script_pane and request.id == state.preview_script_pane then
+        local pane = state.script_panes and state.script_panes[request.id]
+        if pane then
+          self:close_block(state, pane.blockId)
+          state.script_panes[request.id] = nil
+        end
+        self:close_preview(state, false)
+        self:emit(state, "project", { request = { type = "run-script-terminal", id = request.id } })
+      else
+        self:emit(state, "project", { request = { type = "restart-task", id = request.id, taskToken = state.task_token } })
+      end
+    elseif view == "preview" and kind == "focus-script-pane" then
+      if state.hidden or not state.panel or state.preview_kind ~= "task" then
+        error("No task preview is open", 0)
+      end
+      self:close_preview(state, false)
+      self:focus_script_pane(state, request.id)
     elseif view == "preview" and (kind == "refresh-pr" or kind == "open-pr-url" or kind == "draft-pr" or kind == "select-pr") then
       if state.hidden or not state.panel or state.preview_kind ~= "pr" then
         error("No pull request preview is open", 0)
@@ -1479,6 +1584,7 @@ function Controller:request(event)
     elseif kind == "open-pr" then self:open_pr(state, request.id)
     elseif kind == "open-settings" then self:open_settings(state)
     elseif kind == "focus-companion" then self:focus_companion(state, request.id)
+    elseif kind == "open-script-pane" then self:open_script_pane(state, request.id)
     elseif kind == "focus-script-pane" then self:focus_script_pane(state, request.id)
     elseif kind == "draft-scripts" then self:draft_scripts(state)
     elseif kind == "curate-scripts" then
