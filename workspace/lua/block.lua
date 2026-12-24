@@ -459,7 +459,7 @@ local function build_rows(snap, collapsed, width)
   return rows
 end
 
-local function load_snapshot(self, force)
+local function load_snapshot(self, force, is_create)
   local root = self.options and self.options.root
   if type(root) ~= "string" or root == "" then return false end
   local path = root .. "/view.json"
@@ -472,11 +472,19 @@ local function load_snapshot(self, force)
   if not ok or type(data) ~= "table" then return false end
   self.cache.stamp = stamp
   self.cache.raw = raw
-  self.cache.snap = data
   if data.closed == true then
-    self:close()
-    return true
+    -- Never self-close during create() or before observing an open snapshot:
+    -- when reopening a previously hidden sidebar, view.json on disk still
+    -- carries closed=true until controller:publish() flushes closed=false.
+    if not is_create and self.cache.ever_open == true then
+      self.cache.snap = data
+      self:close()
+      return true
+    end
+    return false
   end
+  self.cache.ever_open = true
+  self.cache.snap = data
   local project = type(data.project) == "table" and data.project or {}
   local main = type(data.main) == "table" and data.main or {}
   local cwd = clean(project.cwd or main.cwd or "", true)
@@ -650,9 +658,10 @@ rex.block_type({
     self.cache.dirty = true
     self.cache.notice = ""
     self.cache.notice_error = false
-    load_snapshot(self, true)
+    self.cache.ever_open = false
+    load_snapshot(self, true, true)
     self:every(0.5, function()
-      if load_snapshot(self, false) then
+      if load_snapshot(self, false, false) then
         self:redraw()
       end
     end)
