@@ -428,8 +428,11 @@ pub struct Panel {
     input_kind: Option<InputKind>,
     pending_script: Option<PendingScript>,
     collapsed: HashSet<String>,
+    applied_default_expanded: Option<Vec<String>>,
     open_menu: bool,
     available_editors: Vec<(String, String)>,
+    native_ui_supported: bool,
+    native_ui_reason: String,
     keyboard: bool,
     focus: Option<Action>,
     press: Option<Press>,
@@ -444,7 +447,7 @@ impl Panel {
             snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
-            pending_script: None, collapsed: HashSet::from(["history".to_owned()]), open_menu: false, available_editors: Vec::new(), keyboard: false, focus: None,
+            pending_script: None, collapsed: HashSet::from(["history".to_owned()]), applied_default_expanded: None, open_menu: false, available_editors: Vec::new(), native_ui_supported: true, native_ui_reason: String::new(), keyboard: false, focus: None,
             press: None, curation_pending: false, curation_before: None, pending_copy: None }
     }
 
@@ -516,7 +519,15 @@ impl Panel {
                 .filter_map(|item| Some((item["id"].as_str()?.to_owned(), item["label"].as_str()?.to_owned())))
                 .collect())
             .unwrap_or_default();
-        Self { settings: true, keyboard: true, available_editors, ..Self::new() }
+        let native_ui_supported = std::env::var("REX_SIDEBAR_NATIVE_UI_SUPPORTED")
+            .ok()
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
+        let native_ui_reason = std::env::var("REX_SIDEBAR_NATIVE_UI_REASON")
+            .ok()
+            .map(|v| clean(&v, true))
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(|| "Requires Rex 1.1+".to_owned());
+        Self { settings: true, keyboard: true, available_editors, native_ui_supported, native_ui_reason, ..Self::new() }
     }
 
     #[cfg(test)]
@@ -542,6 +553,24 @@ impl Panel {
             self.remote_notice = Some(notice);
             self.remote_error = Some(error);
         }
+        if let Some(arr) = property(&snapshot, "project")["defaultExpanded"].as_array() {
+            let mut next: Vec<String> = arr.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+            next.sort();
+            if self.applied_default_expanded.as_ref() != Some(&next) {
+                let expanded_set: HashSet<&str> = next.iter().map(String::as_str).collect();
+                for (pref_key, group_key) in [
+                    ("pr", "prs"), ("history", "history"), ("agents", "agents"),
+                    ("scripts", "scripts"), ("servers", "servers"), ("views", "views"),
+                ] {
+                    if expanded_set.contains(pref_key) {
+                        self.collapsed.remove(group_key);
+                    } else {
+                        self.collapsed.insert(group_key.to_owned());
+                    }
+                }
+                self.applied_default_expanded = Some(next);
+            }
+        }
         self.snapshot = snapshot;
         self.dirty = true;
         // Keep a held click only while its identity remains at the same screen row.
@@ -556,28 +585,50 @@ impl Panel {
         }
     }
 
-    fn editor_label(id: &str) -> &'static str {
-        match id {
+    fn editor_label(id: &str) -> String {
+        let known = match id {
             "auto" => "Automatic",
             "cursor" => "Cursor",
             "code" => "VS Code",
             "code-insiders" => "VS Code Insiders",
             "antigravity" => "Antigravity",
+            "grok-build" => "Grok Build",
             "zed" => "Zed",
             "windsurf" => "Windsurf",
+            "trae" => "Trae",
+            "kiro" => "Kiro",
             "xcode" => "Xcode",
             "sublime" => "Sublime Text",
+            "nova" => "Nova",
+            "fleet" => "Fleet",
+            "coteditor" => "CotEditor",
             "webstorm" => "WebStorm",
             "idea" => "IntelliJ IDEA",
             "pycharm" => "PyCharm",
+            "goland" => "GoLand",
+            "rustrover" => "RustRover",
+            "clion" => "CLion",
+            "rider" => "Rider",
             "android-studio" => "Android Studio",
             "finder" => "Finder",
-            "ghostty" => "Ghostty",
             "iterm" => "iTerm",
             "warp" => "Warp",
             "terminal-app" => "Terminal.app",
             _ => "",
+        };
+        if !known.is_empty() {
+            return known.to_owned();
         }
+        if let Some(rest) = id.strip_prefix("app:") {
+            let trimmed = rest.trim();
+            return clean(trimmed.strip_suffix(".app").unwrap_or(trimmed), true);
+        }
+        if let Some(rest) = id.strip_prefix("cmd:") {
+            let trimmed = rest.trim();
+            let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            return clean(base, true);
+        }
+        String::new()
     }
 
     fn settings_rows(&self) -> Vec<Item> {
@@ -598,7 +649,7 @@ impl Panel {
         if let Some(current) = self.snapshot["editor"].as_str().filter(|id| !id.is_empty()) {
             if !editor_choices.iter().any(|(existing, _)| existing == current) {
                 let known = Self::editor_label(current);
-                let label = if known.is_empty() { clean(current, true) } else { known.to_owned() };
+                let label = if known.is_empty() { clean(current, true) } else { known };
                 editor_choices.push((current.to_owned(), label));
             }
         }
@@ -612,28 +663,87 @@ impl Panel {
             ("scripts", "Scripts"), ("servers", "Servers"), ("tasks", "Running tasks"),
         ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         for (section, heading, action, choices) in [
-            ("autoShow", "Show automatically", "toggle-auto", auto_choices.as_slice()),
-            ("editor", "Default editor", "set-editor", editor_choices.as_slice()),
-            ("entries", "Sidebar entries", "toggle-entry", entry_choices.as_slice()),
+            ("autoShow", "1  Show automatically", "toggle-auto", auto_choices.as_slice()),
+            ("editor", "2  Default editor", "set-editor", editor_choices.as_slice()),
+            ("entries", "3  Sidebar entries", "toggle-entry", entry_choices.as_slice()),
         ] {
             rows.plain("", Role::Text, format!("gap:{section}"));
-            rows.plain(heading, Role::Heading, section);
             let value = &self.snapshot[section];
+            let summary = if section == "editor" {
+                let current_id = value.as_str().unwrap_or("auto");
+                choices.iter().find(|(id, _)| id == current_id)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| clean(current_id, true))
+            } else {
+                let count = choices.iter().filter(|(id, _)| value.as_array().is_some_and(|vals| vals.iter().any(|v| v == id.as_str()))).count();
+                format!("{count}/{}", choices.len())
+            };
+            let hdr = rows.add(heading, Role::Heading, section, None, Some(summary));
+            hdr.detail_role = Role::Accent;
             for (id, label) in choices {
                 let checked = value.as_array().map_or_else(|| value == id.as_str(), |values| values.iter().any(|v| v == id.as_str()));
                 let marker = if section == "editor" { if checked { "●" } else { "○" } }
                     else if checked { "☑" } else { "☐" };
-                rows.add(format!("{marker} {label}"), Role::Text, format!("{section}:{id}"),
+                let role = if checked { Role::Accent } else { Role::Text };
+                rows.add(format!("{marker} {label}"), role, format!("{section}:{id}"),
                     Some(Action::id(action, id)), None);
             }
         }
         rows.plain("", Role::Text, "gap:historyLimit");
-        rows.plain("History length", Role::Heading, "historyLimit");
         let selected = self.snapshot.get("historyLimit").and_then(Value::as_str).unwrap_or("30");
+        let hdr = rows.add("4  History length", Role::Heading, "historyLimit", None, Some(format!("{selected} commits")));
+        hdr.detail_role = Role::Accent;
         for id in ["15", "30", "60", "100"] {
-            let marker = if selected == id { "●" } else { "○" };
-            rows.add(format!("{marker} {id} commits"), Role::Text, format!("historyLimit:{id}"),
+            let checked = selected == id;
+            let marker = if checked { "●" } else { "○" };
+            rows.add(format!("{marker} {id} commits"), if checked { Role::Accent } else { Role::Text }, format!("historyLimit:{id}"),
                 Some(Action::id("set-history-limit", id)), None);
+        }
+        rows.plain("", Role::Text, "gap:uiMode");
+        let raw_ui_mode = self.snapshot.get("uiMode").and_then(Value::as_str).unwrap_or("native");
+        let ui_mode = if self.native_ui_supported { raw_ui_mode } else { "tui" };
+        let ui_summary = if ui_mode == "tui" { "Custom TUI" } else { "Rex native UI" };
+        let hdr = rows.add("5  Sidebar UI mode", Role::Heading, "uiMode", None, Some(ui_summary.to_owned()));
+        hdr.detail_role = Role::Accent;
+        if self.native_ui_supported {
+            let checked = ui_mode == "native";
+            let marker = if checked { "●" } else { "○" };
+            rows.add(format!("{marker} Rex native UI (recommended, no click)"), if checked { Role::Accent } else { Role::Text }, "uiMode:native",
+                Some(Action::id("set-ui-mode", "native")), None);
+        } else {
+            let item = rows.add("  ○ Rex native UI (unsupported)", Role::Muted, "uiMode:native", None, Some("Rex 1.1+".to_owned()));
+            item.detail_role = Role::Muted;
+            rows.plain(format!("    {}", self.native_ui_reason), Role::Muted, "uiMode:native:reason");
+        }
+        let tui_checked = ui_mode == "tui";
+        let tui_marker = if tui_checked { "●" } else { "○" };
+        rows.add(format!("{tui_marker} Custom TUI (mouse click)"), if tui_checked { Role::Accent } else { Role::Text }, "uiMode:tui",
+            Some(Action::id("set-ui-mode", "tui")), None);
+        rows.plain("", Role::Text, "gap:defaultExpanded");
+        let expanded_val = &self.snapshot["defaultExpanded"];
+        let default_expanded_fallback = ["pr", "agents", "scripts", "servers", "views"];
+        let exp_choices = [
+            ("pr", "Pull requests"),
+            ("history", "History"),
+            ("agents", "Subagents"),
+            ("scripts", "Scripts"),
+            ("servers", "Servers"),
+            ("views", "Views"),
+        ];
+        let exp_count = exp_choices.iter().filter(|(id, _)| expanded_val.as_array().map_or_else(
+            || default_expanded_fallback.contains(id),
+            |values| values.iter().any(|v| v == *id),
+        )).count();
+        let hdr = rows.add("6  Default expanded", Role::Heading, "defaultExpanded", None, Some(format!("{exp_count}/{}", exp_choices.len())));
+        hdr.detail_role = Role::Accent;
+        for (id, label) in exp_choices {
+            let checked = expanded_val.as_array().map_or_else(
+                || default_expanded_fallback.contains(&id),
+                |values| values.iter().any(|v| v == id),
+            );
+            let marker = if checked { "☑" } else { "☐" };
+            rows.add(format!("{marker} {label}"), if checked { Role::Accent } else { Role::Text }, format!("defaultExpanded:{id}"),
+                Some(Action::id("toggle-expanded", id)), None);
         }
         rows.0
     }
@@ -1192,7 +1302,7 @@ impl Panel {
     fn footer(&self) -> String {
         if !self.notice.is_empty() { return self.notice.clone(); }
         if self.input_kind.is_some() { return String::new(); }
-        if self.settings { return "↑↓ Move   ↵ Change   Esc Close".into(); }
+        if self.settings { return "↑↓ Move · ↵ Toggle · 1-6 Jump · Esc Close".into(); }
         if self.focus.as_ref().is_some_and(|a| a.kind == "open-editor-choice") {
             let room = self.footer_settings_slot().map_or(self.width, |(_, start, _)| start.saturating_sub(1));
             return if room >= 31 { "↵ Open  d Set default  Esc Close" }
@@ -1421,6 +1531,22 @@ impl Panel {
         self.keyboard = true;
         match event.code {
             KeyCode::Char('q') => return self.close_action(),
+            KeyCode::Char(c @ '1'..='6') if self.settings => {
+                let target_id = match c {
+                    '1' => "autoShow",
+                    '2' => "editor",
+                    '3' => "entries",
+                    '4' => "historyLimit",
+                    '5' => "uiMode",
+                    _ => "defaultExpanded",
+                };
+                if let Some(hdr_idx) = self.rows.iter().position(|r| r.identity == target_id) {
+                    if let Some((item_idx, row)) = self.rows.iter().enumerate().skip(hdr_idx + 1).find(|(_, r)| r.action.is_some()) {
+                        self.focus.clone_from(&row.action);
+                        self.offset = hdr_idx.min(item_idx);
+                    }
+                }
+            }
             KeyCode::Char(',') if !self.settings => return Some(Action::new("open-settings").json()),
             KeyCode::Char('o') if !self.settings && self.has_open_picker() => {
                 self.open_menu = !self.open_menu;

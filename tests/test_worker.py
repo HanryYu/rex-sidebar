@@ -121,8 +121,11 @@ class PreferencesTests(Fixture):
         previous = {"v": 1, "autoShow": ["agy", "pi"], "editor": "zed", "entries": ["changes"]}
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
-        self.assertEqual(upgraded, {"v": 5, "autoShow": ["claude", "opencode", "pi", "agy"],
-                                   "editor": "zed", "entries": ["changes", "history", "pr"], "historyLimit": "30"})
+        self.assertEqual(upgraded, {
+            "v": 6, "autoShow": ["claude", "opencode", "pi", "agy"],
+            "editor": "zed", "entries": ["changes", "history", "pr"], "historyLimit": "30",
+            "defaultExpanded": list(worker.DEFAULT_EXPANDED), "uiMode": "native",
+        })
         self.assertEqual(worker.read_json(path), upgraded)
         muted = dict(upgraded, autoShow=["opencode", "pi", "agy"])
         private_write(path, muted)
@@ -134,11 +137,13 @@ class PreferencesTests(Fixture):
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
         self.assertEqual(upgraded, {
-            "v": 5,
+            "v": 6,
             "autoShow": ["claude"],
             "editor": "cursor",
             "entries": ["editor", "changes", "history", "pr", "tasks"],
             "historyLimit": "30",
+            "defaultExpanded": list(worker.DEFAULT_EXPANDED),
+            "uiMode": "native",
         })
         self.assertEqual(worker.read_json(path), upgraded)
         disabled_pr = dict(upgraded, entries=["editor", "changes", "tasks"])
@@ -147,17 +152,36 @@ class PreferencesTests(Fixture):
 
     def test_v4_gains_history_limit_30_and_the_choice_can_change(self):
         path = self.watcher.state / worker.PREFERENCES_NAME
-        previous = {"v": 4, "autoShow": ["claude"], "editor": "auto", "entries": ["history"]}
+        previous = {"v": 4, "autoShow": ["claude"], "editor": "ghostty", "entries": ["history"]}
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
-        self.assertEqual(upgraded["v"], 5)
+        self.assertEqual(upgraded["v"], 6)
+        self.assertEqual(upgraded["editor"], "app:Ghostty")
         self.assertEqual(upgraded["historyLimit"], "30")
+        self.assertEqual(upgraded["uiMode"], "native")
+        self.assertEqual(upgraded["defaultExpanded"], list(worker.DEFAULT_EXPANDED))
         self.assertEqual(upgraded["entries"], ["history"])
         updated = worker.update_preference(self.watcher.state, "set-history-limit", "60")
         self.assertEqual(updated["historyLimit"], "60")
         self.assertEqual(worker.read_json(path)["historyLimit"], "60")
         with self.assertRaises(ValueError):
             worker.update_preference(self.watcher.state, "set-history-limit", "45")
+
+        # UI mode, defaultExpanded, and custom app/cmd editors
+        updated = worker.update_preference(self.watcher.state, "set-ui-mode", "tui")
+        self.assertEqual(updated["uiMode"], "tui")
+        updated = worker.update_preference(self.watcher.state, "set-expanded", ["history", "pr"])
+        self.assertEqual(updated["defaultExpanded"], ["pr", "history"])
+        updated = worker.update_preference(self.watcher.state, "toggle-expanded", "history")
+        self.assertEqual(updated["defaultExpanded"], ["pr"])
+        updated = worker.update_preference(self.watcher.state, "set-editor", "app:Grok Build")
+        self.assertEqual(updated["editor"], "app:Grok Build")
+        updated = worker.update_preference(self.watcher.state, "set-editor", "cmd:nvim-qt")
+        self.assertEqual(updated["editor"], "cmd:nvim-qt")
+        with self.assertRaises(ValueError):
+            worker.update_preference(self.watcher.state, "set-editor", "cmd:rm -rf /")
+        with self.assertRaises(ValueError):
+            worker.update_preference(self.watcher.state, "set-ui-mode", "unknown")
 
 
 class SecurityTests(Fixture):

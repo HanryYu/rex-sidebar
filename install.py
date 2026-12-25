@@ -15,9 +15,15 @@ import stat
 import subprocess
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 import uuid
 
 ROOT = Path(__file__).resolve().parent
+PREBUILT_RELEASE_BASE = os.environ.get(
+    "REX_SIDEBAR_RELEASE_URL",
+    "https://github.com/HanryYu/rex-sidebar/releases/latest/download",
+).rstrip("/")
 OWNER = "rex-sidebar"
 TASKS_HOOK = "rex-sidebar-tasks"
 MARKER = ".rex-sidebar-install.json"
@@ -205,6 +211,45 @@ def executable(value, name, required=True):
     return str(path)
 
 
+def _prebuilt_asset_name():
+    if sys.platform != "darwin":
+        return None
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        return "rex-workspace-panel-darwin-arm64"
+    if machine in ("x86_64", "amd64"):
+        return "rex-workspace-panel-darwin-x86_64"
+    return None
+
+
+def download_prebuilt_panel(destination):
+    asset = _prebuilt_asset_name()
+    if not asset:
+        return False
+    sums_url = f"{PREBUILT_RELEASE_BASE}/SHA256SUMS.txt"
+    asset_url = f"{PREBUILT_RELEASE_BASE}/{asset}"
+    try:
+        with urllib.request.urlopen(sums_url, timeout=15) as resp:
+            sums_text = resp.read().decode("utf-8", "replace")
+        expected = None
+        for line in sums_text.splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[-1].lstrip("*") == asset:
+                expected = parts[0].lower()
+                break
+        if not expected or len(expected) != 64:
+            return False
+        with urllib.request.urlopen(asset_url, timeout=60) as resp:
+            binary = resp.read()
+        if hashlib.sha256(binary).hexdigest().lower() != expected:
+            return False
+        destination.write_bytes(binary)
+        destination.chmod(0o700)
+        return True
+    except (OSError, urllib.error.URLError, ValueError):
+        return False
+
+
 def build_panel(destination):
     source = ROOT / "workspace/native-panel"
     if not (source / "Cargo.lock").is_file():
@@ -213,8 +258,13 @@ def build_panel(destination):
     if not cargo:
         fallback = Path.home() / ".cargo/bin/cargo"
         cargo = str(fallback) if fallback.is_file() else None
+    prefer_prebuilt = os.environ.get("REX_SIDEBAR_PREBUILT") == "1"
+    if (prefer_prebuilt or not cargo) and download_prebuilt_panel(destination):
+        return
     if not cargo:
-        raise InstallError("Cargo is required to build the native panel")
+        raise InstallError(
+            "Cargo is required to build the native panel (prebuilt download unavailable)"
+        )
     with tempfile.TemporaryDirectory(prefix="rex-sidebar-build-") as directory:
         target = Path(directory)
         run([cargo, "build", "--release", "--locked", "--manifest-path", source / "Cargo.toml",

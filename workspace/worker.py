@@ -53,8 +53,29 @@ ENTRIES = ("editor", "terminal", "changes", "commit", "history", "pr", "subagent
 ADDED_ENTRIES_IN_PREFERENCES_V3 = ("pr",)
 ADDED_ENTRIES_IN_PREFERENCES_V4 = ("history",)
 HISTORY_LIMITS = ("15", "30", "60", "100")
-DEFAULT_PREFERENCES = {"v": 5, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES),
-                       "historyLimit": "30"}
+EXPANDABLE_GROUPS = ("pr", "history", "agents", "scripts", "servers", "views")
+DEFAULT_EXPANDED = ("pr", "agents", "scripts", "servers", "views")
+UI_MODES = ("native", "tui")
+DEFAULT_UI_MODE = "native"
+DEFAULT_PREFERENCES = {
+    "v": 6,
+    "autoShow": list(AGENTS),
+    "editor": "auto",
+    "entries": list(ENTRIES),
+    "historyLimit": "30",
+    "defaultExpanded": list(DEFAULT_EXPANDED),
+    "uiMode": DEFAULT_UI_MODE,
+}
+
+
+def is_valid_editor_preference(value):
+    return isinstance(value, str) and (value in EDITORS or ProjectState.is_valid_custom_editor(value))
+
+
+def editor_label_for(value):
+    if value in EDITOR_LABELS:
+        return EDITOR_LABELS[value]
+    return ProjectState.custom_editor_label(value) or str(value)
 
 
 def digest(value):
@@ -457,35 +478,55 @@ def read_preferences(state, *, ensure_file=False):
     try:
         value = read_json(state / PREFERENCES_NAME)
     except FileNotFoundError:
-        value = DEFAULT_PREFERENCES
+        value = dict(DEFAULT_PREFERENCES)
         changed = True
     else:
         version = value.get("v")
         expected = set(DEFAULT_PREFERENCES)
         if version in (1, 2, 3, 4):
-            expected = expected - {"historyLimit"}
-        if (set(value) != expected or type(version) is not int or version not in (1, 2, 3, 4, 5)
-                or value["editor"] not in EDITORS
-                or (version == 5 and value["historyLimit"] not in HISTORY_LIMITS)
+            expected = expected - {"historyLimit", "defaultExpanded", "uiMode"}
+        elif version == 5:
+            expected = expected - {"defaultExpanded", "uiMode"}
+        raw_editor = value.get("editor")
+        migrated_editor = "app:Ghostty" if raw_editor == "ghostty" else raw_editor
+        if (set(value) != expected or type(version) is not int or version not in (1, 2, 3, 4, 5, 6)
+                or not is_valid_editor_preference(migrated_editor)
+                or (version in (5, 6) and value["historyLimit"] not in HISTORY_LIMITS)
+                or (version == 6 and (
+                    value["uiMode"] not in UI_MODES
+                    or not isinstance(value["defaultExpanded"], list)
+                    or any(item not in EXPANDABLE_GROUPS for item in value["defaultExpanded"])
+                ))
                 or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
                        for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
             raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
-        changed = version in (1, 2, 3, 4)
+        changed = version in (1, 2, 3, 4, 5) or migrated_editor != raw_editor
         limit = DEFAULT_PREFERENCES["historyLimit"]
+        expanded = list(DEFAULT_EXPANDED)
+        ui_mode = DEFAULT_UI_MODE
         if version == 1:
             # Enable newly supported agents and entries without resetting any existing choice.
             enabled_agents = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
-            value = dict(value, v=5, historyLimit=limit,
+            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode,
                          autoShow=[agent for agent in AGENTS if agent in enabled_agents],
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 2:
-            value = dict(value, v=5, historyLimit=limit,
+            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode,
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 3:
-            value = dict(value, v=5, historyLimit=limit,
+            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode,
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 4:
-            value = dict(value, v=5, historyLimit=limit)
+            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode)
+        elif version == 5:
+            value = dict(value, v=6, editor=migrated_editor,
+                         defaultExpanded=expanded, uiMode=ui_mode)
+        elif migrated_editor != raw_editor:
+            value = dict(value, editor=migrated_editor)
     # The interactive editor also reads this file directly. Persist under its lock.
     if ensure_file and changed:
         atomic_json(state, PREFERENCES_NAME, value)
@@ -497,18 +538,32 @@ def update_preference(state, kind, item):
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         previous = read_preferences(state, ensure_file=True)
-        if kind == "set-editor" and item in EDITORS:
+        if kind == "set-editor" and is_valid_editor_preference(item):
             current = dict(previous, editor=item)
         elif kind == "set-history-limit" and item in HISTORY_LIMITS:
             current = dict(previous, historyLimit=item)
+        elif kind == "set-ui-mode" and item in UI_MODES:
+            current = dict(previous, uiMode=item)
         elif ((kind == "toggle-auto" and item in AGENTS)
-              or (kind == "toggle-entry" and item in ENTRIES)):
-            field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
+              or (kind == "toggle-entry" and item in ENTRIES)
+              or (kind == "toggle-expanded" and item in EXPANDABLE_GROUPS)):
+            if kind == "toggle-auto":
+                field, choices = "autoShow", AGENTS
+            elif kind == "toggle-entry":
+                field, choices = "entries", ENTRIES
+            else:
+                field, choices = "defaultExpanded", EXPANDABLE_GROUPS
             chosen = set(previous[field]) ^ {item}
             current = dict(previous, **{field: [key for key in choices if key in chosen]})
         elif ((kind == "set-auto" and isinstance(item, list) and all(isinstance(x, str) and x in AGENTS for x in item))
-              or (kind == "set-entries" and isinstance(item, list) and all(isinstance(x, str) and x in ENTRIES for x in item))):
-            field, choices = ("autoShow", AGENTS) if kind == "set-auto" else ("entries", ENTRIES)
+              or (kind == "set-entries" and isinstance(item, list) and all(isinstance(x, str) and x in ENTRIES for x in item))
+              or (kind == "set-expanded" and isinstance(item, list) and all(isinstance(x, str) and x in EXPANDABLE_GROUPS for x in item))):
+            if kind == "set-auto":
+                field, choices = "autoShow", AGENTS
+            elif kind == "set-entries":
+                field, choices = "entries", ENTRIES
+            else:
+                field, choices = "defaultExpanded", EXPANDABLE_GROUPS
             chosen = set(item)
             current = dict(previous, **{field: [key for key in choices if key in chosen]})
         else:
@@ -518,6 +573,28 @@ def update_preference(state, kind, item):
         return current
     finally:
         os.close(lock)
+
+
+def detect_native_ui_support(rex_binary=None):
+    """Return (supported: bool, reason: str) for Rex 1.1 pure Lua custom block support."""
+    binary = rex_binary or os.environ.get("REX_WORKSPACE_REX") or "rex"
+    try:
+        result = subprocess.run(
+            [binary, "--autostart=false", "block", "types"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=2.5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False, "Requires Rex 1.1+ (could not query rex block types)"
+    if result.returncode != 0:
+        return False, "Requires Rex 1.1+ (rex block types unavailable)"
+    output = result.stdout.decode("utf-8", "replace")
+    if "com.hanryyu.rexsidebar.panel" in output:
+        return True, ""
+    return False, "Requires Rex 1.1+ with rex_sidebar_block plugin loaded"
 
 
 def prefs_command(module, state_dir, update=False):
@@ -530,7 +607,7 @@ def prefs_command(module, state_dir, update=False):
         if not isinstance(value, dict) or not isinstance(value.get("type"), str):
             raise ValueError("Invalid sidebar preferences action")
         kind = value["type"]
-        if kind in ("set-auto", "set-entries"):
+        if kind in ("set-auto", "set-entries", "set-expanded"):
             if set(value) != {"type", "ids"} or not isinstance(value.get("ids"), list):
                 raise ValueError("Invalid sidebar preferences list payload")
             updated = update_preference(state, kind, value["ids"])
@@ -546,12 +623,21 @@ def prefs_command(module, state_dir, update=False):
         current = read_preferences(state, ensure_file=True)
     finally:
         os.close(lock)
+    labels = dict(EDITOR_LABELS)
+    if current.get("editor") not in labels:
+        labels[current["editor"]] = editor_label_for(current["editor"])
+    native_supported, native_reason = detect_native_ui_support()
     payload = {
         "preferences": current,
         "editors": ProjectState.available_editors(os.environ),
-        "editorLabels": EDITOR_LABELS,
+        "installedApps": ProjectState.installed_macos_apps(),
+        "editorLabels": labels,
         "agents": list(AGENTS),
         "entries": list(ENTRIES),
+        "expandableGroups": list(EXPANDABLE_GROUPS),
+        "uiModes": list(UI_MODES),
+        "nativeUiSupported": native_supported,
+        "nativeUiReason": native_reason,
     }
     print(json.dumps(payload, ensure_ascii=False))
     return 0
@@ -668,6 +754,10 @@ def settings(module, state, update=False):
     renderer = str(Path(module).resolve() / "tui-entry")
     environment = dict(os.environ)
     environment["REX_SIDEBAR_EDITORS"] = json.dumps(ProjectState.available_editors(environment), ensure_ascii=False)
+    native_supported, native_reason = detect_native_ui_support(environment.get("REX_WORKSPACE_REX"))
+    environment["REX_SIDEBAR_NATIVE_UI_SUPPORTED"] = "1" if native_supported else "0"
+    if native_reason:
+        environment["REX_SIDEBAR_NATIVE_UI_REASON"] = native_reason
     os.execve(renderer, [renderer, "settings", str(state), "request", sys.executable, "-B",
                          str(Path(__file__).resolve()), "settings", "--module", module, "--state-dir", str(state), "--update"],
               environment)
@@ -788,6 +878,7 @@ class ProjectSlot:
             prefs = self.preferences
             snapshot = project.refresh(prefs["editor"], int(prefs["historyLimit"]))
             snapshot["entries"] = prefs["entries"]
+            snapshot["defaultExpanded"] = list(prefs.get("defaultExpanded", DEFAULT_EXPANDED))
             return snapshot
         if kind == "diff":
             return project.diff()
@@ -842,7 +933,7 @@ class ProjectSlot:
                 allowed.add(editor["id"])
             requested = request.get("id")
             if requested is not None:
-                if requested not in allowed:
+                if requested not in allowed and not ProjectState.is_valid_custom_editor(requested):
                     raise ProjectError("The default editor changed. Select it again.")
                 preference = requested
             else:
@@ -1032,7 +1123,10 @@ class Watcher:
             return
         pr_enabled = "pr" not in self.preferences["entries"] and "pr" in value["entries"]
         pr_disabled = "pr" in self.preferences["entries"] and "pr" not in value["entries"]
+        ui_mode_changed = self.preferences.get("uiMode") != value.get("uiMode")
         self.preferences = value
+        if ui_mode_changed:
+            self.emit({"type": "preferences", "uiMode": value.get("uiMode", DEFAULT_UI_MODE)})
         now = time.monotonic()
         for entry in self.roots.values():
             if slot := entry["project"]:
@@ -1392,7 +1486,7 @@ class Watcher:
             action = request.get("type")
             if action == "set-editor":
                 target_id = request.get("id")
-                if not isinstance(target_id, str) or target_id not in EDITORS:
+                if not is_valid_editor_preference(target_id):
                     raise ValueError("unknown editor preference")
                 updated = update_preference(self.state, "set-editor", target_id)
                 self.preferences = updated
@@ -1401,7 +1495,7 @@ class Watcher:
                         other["project"].preferences = updated
                         other["project"].refresh_soon()
                 self.emit({"type": "response", "root": root, "event": {
-                    "type": "notice", "text": "默认打开方式: " + EDITOR_LABELS.get(target_id, target_id)}})
+                    "type": "notice", "text": "默认打开方式: " + editor_label_for(target_id)}})
                 return
             if action == "open-pr":
                 if type(request.get("prToken")) is not int or request["prToken"] < 1:
@@ -1788,11 +1882,13 @@ class Watcher:
             if self.events.queue is not None:
                 self.sync_events()
                 self.selector.register(self.events, selectors.EVENT_READ, ("files", None))
+            self.refresh_preferences()
             try:
                 managed = read_managed_panes(self.state)
             except (OSError, ValueError, UnicodeError, RecursionError):
                 managed = []
-            self.emit({"type": "ready", "pid": os.getpid(), "managed": managed})
+            self.emit({"type": "ready", "pid": os.getpid(), "managed": managed,
+                       "uiMode": self.preferences.get("uiMode", DEFAULT_UI_MODE)})
             next_scan = 0
             while not self.stopping:
                 now = time.monotonic()

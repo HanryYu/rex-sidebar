@@ -1015,6 +1015,12 @@ do
   lua_f.c:event {type = "project", root = "/private/root", project = { cwd = "/project", git = true }}
   check(refreshed >= 1, "view.json publish pushes instant refresh to Lua custom block")
 
+  -- Switching uiMode between native and tui live-swaps the open sidebar panel.
+  lua_f.c:event {type = "preferences", uiMode = "tui"}
+  check(st.panel_kind == "terminal", "switching uiMode to tui replaces open Lua block with Ratatui terminal panel")
+  lua_f.c:event {type = "preferences", uiMode = "native"}
+  check(st.panel_kind == "lua", "switching uiMode back to native restores Lua custom block")
+
   -- allowHidden permits Command Palette commit/open-editor/run-script when sidebar is hidden.
   lua_f.c:hide(st)
   local before_hidden_msgs = #lua_f.messages

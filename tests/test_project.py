@@ -734,8 +734,9 @@ class ProjectTests(unittest.TestCase):
         fake_files = {
             "/usr/bin/open",
             "/Applications/Antigravity.app/Contents/MacOS/Antigravity",
+            "/Applications/Grok Build.app/Contents/Info.plist",
             "/Applications/Xcode.app/Contents/MacOS/Xcode",
-            "/Applications/Ghostty.app/Contents/MacOS/ghostty",
+            "/Applications/MyCustomIDE.app/Contents/Info.plist",
             "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal",
         }
         (self.repo / "App.xcodeproj").mkdir()
@@ -749,26 +750,30 @@ class ProjectTests(unittest.TestCase):
                 mock.patch.object(project.os, "access", return_value=True), \
                 mock.patch.object(self.state, "_run") as run:
             self.assertEqual(self.state.editor_info(), {"id": "antigravity", "label": "Antigravity", "available": True})
+            self.assertEqual(self.state.editor_info("grok-build"), {"id": "grok-build", "label": "Grok Build", "available": True})
+            self.assertEqual(self.state.editor_info("app:MyCustomIDE"), {"id": "app:MyCustomIDE", "label": "MyCustomIDE", "available": True})
             available = self.state.editors_info()
             self.assertEqual(
                 [(item["id"], item["category"]) for item in available],
                 [
                     ("antigravity", "editor"),
+                    ("grok-build", "editor"),
                     ("xcode", "editor"),
                     ("finder", "files"),
-                    ("ghostty", "terminal"),
                     ("terminal-app", "terminal"),
                 ],
             )
             self.state.open_editor("finder")
             self.state.open_editor("xcode")
-            self.state.open_editor("antigravity")
+            self.state.open_editor("grok-build")
+            self.state.open_editor("app:MyCustomIDE")
             self.assertEqual(
                 [call.args[0] for call in run.call_args_list],
                 [
                     ["/usr/bin/open", str(self.repo)],
                     ["/usr/bin/open", "-a", "/Applications/Xcode.app", str(self.repo / "App.xcworkspace")],
-                    ["/usr/bin/open", "-a", "/Applications/Antigravity.app", str(self.repo)],
+                    ["/usr/bin/open", "-a", "/Applications/Grok Build.app", str(self.repo)],
+                    ["/usr/bin/open", "-a", "/Applications/MyCustomIDE.app", str(self.repo)],
                 ],
             )
 

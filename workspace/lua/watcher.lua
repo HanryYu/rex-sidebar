@@ -34,6 +34,7 @@ local function event(data)
     if not controller then
       controller = Controller.new(rex, send, module, value.pid, {
         python = rex.args.python, state_dir = rex.args.state_dir, rex = rex.args.rex_binary,
+        ui_mode = value.uiMode,
       })
       if type(value.managed) == "table" then
         controller:load_managed(value.managed)

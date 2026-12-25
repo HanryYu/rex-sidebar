@@ -1,0 +1,61 @@
+name: Release Prebuilt Native Panel
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-14
+            arch: arm64
+          - os: macos-13
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build rex-workspace-panel (${{ matrix.arch }})
+        run: |
+          cargo build --release --locked --manifest-path workspace/native-panel/Cargo.toml
+          cp workspace/native-panel/target/release/rex-workspace-panel "rex-workspace-panel-darwin-${{ matrix.arch }}"
+          chmod +x "rex-workspace-panel-darwin-${{ matrix.arch }}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rex-workspace-panel-darwin-${{ matrix.arch }}
+          path: rex-workspace-panel-darwin-${{ matrix.arch }}
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd dist
+          sha256sum rex-workspace-panel-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/rex-workspace-panel-*
+            dist/SHA256SUMS.txt

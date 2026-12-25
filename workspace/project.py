@@ -1290,20 +1290,110 @@ class ProjectState:
         ("code", "VS Code", "editor", "code", ("Visual Studio Code.app",), ("Electron",)),
         ("code-insiders", "VS Code Insiders", "editor", "code-insiders", ("Visual Studio Code - Insiders.app",), ("Electron",)),
         ("antigravity", "Antigravity", "editor", "antigravity", ("Antigravity.app",), ("Antigravity",)),
+        ("grok-build", "Grok Build", "editor", None, ("Grok Build.app",), ("Grok Build", "Electron")),
         ("zed", "Zed", "editor", "zed", ("Zed.app",), ("zed",)),
         ("windsurf", "Windsurf", "editor", "windsurf", ("Windsurf.app",), ("Electron", "Windsurf")),
+        ("trae", "Trae", "editor", "trae", ("Trae.app",), ("Electron", "Trae")),
+        ("kiro", "Kiro", "editor", "kiro", ("Kiro.app",), ("Electron", "Kiro")),
         ("xcode", "Xcode", "editor", None, ("Xcode.app",), ("Xcode",)),
         ("sublime", "Sublime Text", "editor", "subl", ("Sublime Text.app",), ("sublime_text",)),
+        ("nova", "Nova", "editor", "nova", ("Nova.app",), ("Nova",)),
+        ("fleet", "Fleet", "editor", "fleet", ("Fleet.app",), ("Fleet",)),
+        ("coteditor", "CotEditor", "editor", "cot", ("CotEditor.app",), ("CotEditor",)),
         ("webstorm", "WebStorm", "editor", "webstorm", ("WebStorm.app",), ("webstorm",)),
         ("idea", "IntelliJ IDEA", "editor", "idea", ("IntelliJ IDEA.app", "IntelliJ IDEA CE.app"), ("idea",)),
         ("pycharm", "PyCharm", "editor", "pycharm", ("PyCharm.app", "PyCharm CE.app"), ("pycharm",)),
+        ("goland", "GoLand", "editor", "goland", ("GoLand.app",), ("goland",)),
+        ("rustrover", "RustRover", "editor", "rustrover", ("RustRover.app",), ("rustrover",)),
+        ("clion", "CLion", "editor", "clion", ("CLion.app",), ("clion",)),
+        ("rider", "Rider", "editor", "rider", ("Rider.app",), ("rider",)),
         ("android-studio", "Android Studio", "editor", "studio", ("Android Studio.app",), ("studio",)),
         ("finder", "Finder", "files", None, (), ()),
-        ("ghostty", "Ghostty", "terminal", None, ("Ghostty.app",), ("ghostty",)),
         ("iterm", "iTerm", "terminal", None, ("iTerm.app",), ("iTerm2",)),
         ("warp", "Warp", "terminal", None, ("Warp.app",), ("stable", "Warp")),
         ("terminal-app", "Terminal.app", "terminal", None, ("Terminal.app",), ("Terminal",)),
     )
+
+    @classmethod
+    def _app_dirs(cls):
+        return (
+            Path("/Applications"),
+            Path.home() / "Applications",
+            Path.home() / "Applications" / "JetBrains Toolbox",
+            Path("/System/Applications"),
+            Path("/System/Applications/Utilities"),
+        )
+
+    @staticmethod
+    def _bundle_present(app, binaries=()):
+        if any((app / "Contents" / "MacOS" / binary).is_file() for binary in binaries):
+            return True
+        return (app / "Contents" / "Info.plist").is_file()
+
+    @classmethod
+    def is_valid_custom_editor(cls, value):
+        if not isinstance(value, str):
+            return False
+        if value.startswith("app:"):
+            name = value[4:].strip()
+            if not name or len(name) > 120 or "/" in name or "\\" in name or ".." in name:
+                return False
+            return not any(ord(ch) < 32 or ord(ch) == 127 for ch in name)
+        if value.startswith("cmd:"):
+            cmd = value[4:].strip()
+            if not cmd or len(cmd) > 256:
+                return False
+            if any(ch in cmd for ch in ("\0", "\n", "\r", ";", "&", "|", "$", "`", ">", "<", "*", "?", " ", "\t")):
+                return False
+            return not any(ord(ch) < 32 or ord(ch) == 127 for ch in cmd)
+        return False
+
+    @classmethod
+    def custom_editor_label(cls, value):
+        if not isinstance(value, str):
+            return ""
+        if value.startswith("app:"):
+            name = value[4:].strip()
+            return name[:-4] if name.lower().endswith(".app") else name
+        if value.startswith("cmd:"):
+            cmd = value[4:].strip()
+            return os.path.basename(cmd) or cmd
+        return ""
+
+    @classmethod
+    def installed_macos_apps(cls):
+        """List installed .app bundles from user and system Applications folders."""
+        has_open = Path("/usr/bin/open").is_file() and os.access("/usr/bin/open", os.X_OK)
+        if not has_open:
+            return []
+        known_bundles = set()
+        for _, _, _, _, bundles, _ in cls.EDITOR_SPECS:
+            for bundle in bundles:
+                known_bundles.add(bundle.lower())
+        seen = set()
+        apps = []
+        for directory in (Path("/Applications"), Path.home() / "Applications", Path.home() / "Applications" / "JetBrains Toolbox"):
+            if not directory.is_dir():
+                continue
+            try:
+                entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for entry in entries:
+                name = entry.name
+                if not name.endswith(".app") or name.startswith("."):
+                    continue
+                if name.lower() in known_bundles or name.lower() in seen:
+                    continue
+                if not cls._bundle_present(entry):
+                    continue
+                label = name[:-4]
+                app_id = "app:" + label
+                if not cls.is_valid_custom_editor(app_id):
+                    continue
+                seen.add(name.lower())
+                apps.append({"id": app_id, "label": label, "category": "app", "available": True})
+        return apps
 
     def _xcode_target(self):
         base = Path(self.cwd)
@@ -1325,13 +1415,7 @@ class ProjectState:
         """Detect installed editors, Finder, and external terminals on this host."""
         path_env = (env if env is not None else os.environ).get("PATH", "")
         has_open = Path("/usr/bin/open").is_file() and os.access("/usr/bin/open", os.X_OK)
-        app_dirs = (
-            Path("/Applications"),
-            Path.home() / "Applications",
-            Path.home() / "Applications" / "JetBrains Toolbox",
-            Path("/System/Applications"),
-            Path("/System/Applications/Utilities"),
-        )
+        app_dirs = cls._app_dirs()
         available = []
         for key, label, category, executable, bundles, binaries in cls.EDITOR_SPECS:
             found = False
@@ -1343,7 +1427,7 @@ class ProjectState:
                 for directory in app_dirs:
                     for bundle in bundles:
                         app = directory / bundle
-                        if any((app / "Contents" / "MacOS" / binary).is_file() for binary in binaries):
+                        if cls._bundle_present(app, binaries):
                             found = True
                             break
                     if found:
@@ -1351,6 +1435,31 @@ class ProjectState:
             if found:
                 available.append({"id": key, "label": label, "category": category, "available": True})
         return available
+
+    def _resolve_custom_editor(self, preferred):
+        if not self.is_valid_custom_editor(preferred):
+            return None
+        label = self.custom_editor_label(preferred)
+        if preferred.startswith("app:"):
+            has_open = Path("/usr/bin/open").is_file() and os.access("/usr/bin/open", os.X_OK)
+            if not has_open:
+                return preferred, label, "app", None
+            raw_name = preferred[4:].strip()
+            bundle_name = raw_name if raw_name.lower().endswith(".app") else raw_name + ".app"
+            for directory in self._app_dirs():
+                candidate = directory / bundle_name
+                if self._bundle_present(candidate):
+                    return preferred, label, "app", ["/usr/bin/open", "-a", str(candidate), self.cwd]
+            return preferred, label, "app", None
+        cmd = preferred[4:].strip()
+        if os.path.isabs(cmd):
+            if Path(cmd).is_file() and os.access(cmd, os.X_OK):
+                return preferred, label, "custom", [cmd, self.cwd]
+            return preferred, label, "custom", None
+        resolved = shutil.which(cmd, path=self._env.get("PATH", ""))
+        if resolved:
+            return preferred, label, "custom", [resolved, self.cwd]
+        return preferred, label, "custom", None
 
     def _resolve_editor(self, spec):
         key, label, category, executable, bundles, binaries = spec
@@ -1367,22 +1476,20 @@ class ProjectState:
             if command:
                 return key, label, category, [command, self.cwd]
         if bundles and has_open:
-            app_dirs = (
-                Path("/Applications"),
-                Path.home() / "Applications",
-                Path.home() / "Applications" / "JetBrains Toolbox",
-                Path("/System/Applications"),
-                Path("/System/Applications/Utilities"),
-            )
-            for directory in app_dirs:
+            for directory in self._app_dirs():
                 for bundle in bundles:
                     app = directory / bundle
-                    if any((app / "Contents" / "MacOS" / binary).is_file() for binary in binaries):
+                    if self._bundle_present(app, binaries):
                         target = self._xcode_target() if key == "xcode" else self.cwd
                         return key, label, category, ["/usr/bin/open", "-a", str(app), target]
         return key, label, category, None
 
     def _editor(self, preferred="auto"):
+        if self.is_valid_custom_editor(preferred):
+            resolved = self._resolve_custom_editor(preferred)
+            if resolved:
+                return resolved[0], resolved[1], resolved[3]
+            return None
         for spec in self.EDITOR_SPECS:
             key = spec[0]
             if preferred not in ("auto", key):

@@ -65,5 +65,24 @@ check(not block:screen():find("extend tracked", 1, true), "History folds")
 check(not sidebar({ "changes" }, commits):screen():find("History", 1, true), "History respects its visibility setting")
 check(not sidebar({ "history" }, {}):screen():find("History", 1, true), "History is hidden without commits")
 
+-- Configurable defaultExpanded expands History automatically when included.
+snapshot = { closed = false, main = {}, project = {
+  cwd = "/repo", git = true, entries = { "history" }, history = commits,
+  defaultExpanded = { "history", "pr" },
+} }
+local exp_block = { state = {}, cache = {}, options = { root = "/root" }, emitted = {}, copied = {} }
+function exp_block:every() end
+function exp_block:redraw() end
+function exp_block:set_title() end
+function exp_block:screen()
+  local lines, out = {}, {}
+  spec.draw(self, { width = 40, height = 20, fill = function() end,
+    print = function(_, _, y, ...) lines[y] = table.concat({...}) end })
+  for y = 1, 20 do out[y] = lines[y] or "" end
+  return table.concat(out, "\n")
+end
+spec.create(exp_block)
+check(exp_block:screen():find("extend tracked", 1, true) ~= nil, "defaultExpanded expands History on initial render")
+
 rex = saved_rex
 print("Lua sidebar block checks passed: " .. checks)

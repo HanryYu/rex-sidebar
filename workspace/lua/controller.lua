@@ -116,6 +116,7 @@ function Controller.new(api, send, module, worker_pid, options)
   return setmetatable({ api = api, send = send, module = module, worker_pid = worker_pid,
     python = options.python or "/usr/bin/python3",
     state_dir = options.state_dir or os.getenv("REX_WORKSPACE_STATE_DIR") or (module:match("^(.*)/[^/]+$") .. "/state"),
+    ui_mode = (options.ui_mode == "tui") and "tui" or "native",
     roots = {}, managed = {}, managed_encoded = nil, sweep_pending = false, sweep_after = nil,
     stopping = false, rex_binary = options.rex or os.getenv("REX_WORKSPACE_REX") or "rex" }, Controller)
 end
@@ -449,7 +450,7 @@ function Controller:open_settings(state)
   local created = self:call("session.new_layer", {
     session_id = state.source.session,
     window_id = window.window_id,
-    bounds = { 0.19, 0.08, 0.62, 0.84 },
+    bounds = { 0.30, 0.08, 0.40, 0.84 },
     focus = true,
     layout = self.api.layout.block {
       flavor = terminal .. ".shell",
@@ -665,28 +666,45 @@ end
 function Controller:supports_lua_panel()
   local mode = (os.getenv("REX_SIDEBAR_BLOCK_MODE") or "auto"):lower()
   if mode == "terminal" then return false end
-  if self.lua_panel_supported ~= nil then return self.lua_panel_supported end
+  if mode ~= "lua" and self.ui_mode == "tui" then return false end
+  if self.lua_creator_available ~= nil then return self.lua_creator_available end
   local ok, result = pcall(self.api.call, "block_creator.list", {})
   if not ok or type(result) ~= "table" then
-    self.lua_panel_supported = false
+    self.lua_creator_available = false
     return false
   end
   for _, creator in ipairs(result.creators or {}) do
     if type(creator) == "table" then
       if creator.name == lua_panel_block then
-        self.lua_panel_supported = true
+        self.lua_creator_available = true
         return true
       end
       for _, flavor in ipairs(creator.flavors or {}) do
         if type(flavor) == "table" and (flavor.flavor == lua_panel_block or flavor.name == lua_panel_block) then
-          self.lua_panel_supported = true
+          self.lua_creator_available = true
           return true
         end
       end
     end
   end
-  self.lua_panel_supported = false
+  self.lua_creator_available = false
   return false
+end
+
+function Controller:set_ui_mode(mode)
+  local normalized = (mode == "tui") and "tui" or "native"
+  if self.ui_mode == normalized then return end
+  self.ui_mode = normalized
+  local desired = self:supports_lua_panel() and "lua" or "terminal"
+  for _, state in pairs(self.roots) do
+    if state.panel and not state.hidden and state.panel_kind ~= desired then
+      local old_panel = state.panel
+      state.panel = nil
+      self:close_block(state, old_panel)
+      local ok, err = pcall(self.show, self, state, true)
+      if not ok then self:log(err) end
+    end
+  end
 end
 
 function Controller:layout(program, state, label)
@@ -1632,6 +1650,8 @@ function Controller:event(event)
   if event.type == "source" then self:source(event)
   elseif event.type == "gone" then self:gone(event.root)
   elseif event.type == "request" then self:request(event)
+  elseif event.type == "preferences" then
+    if type(event.uiMode) == "string" then self:set_ui_mode(event.uiMode) end
   elseif event.type == "project" then
     local state = self.roots[event.root]
     if state then state.project = event.project; self:publish(state) end

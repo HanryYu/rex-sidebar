@@ -103,7 +103,7 @@ local function entry_enabled(project, id)
   return false
 end
 
-local function build_rows(snap, collapsed, width)
+local function build_rows(snap, collapsed, width, open_menu, pending_script)
   local rows = {}
   local function add(row)
     rows[#rows + 1] = row
@@ -127,6 +127,28 @@ local function build_rows(snap, collapsed, width)
     return not collapsed[id]
   end
 
+  if type(pending_script) == "table" then
+    plain(clean(pending_script.label or pending_script.id or "Run script", true), "heading", "run:title")
+    if pending_script.interactive == true then
+      plain("Mode  interactive pane", "accent", "run:mode")
+    end
+    for _, field in ipairs({
+      { key = "cwd", role = "muted" },
+      { key = "source", role = "muted" },
+      { key = "command", role = "text" },
+    }) do
+      local val = clean(pending_script[field.key], true)
+      if val ~= "" then
+        plain("", "text", "run:gap:" .. field.key)
+        local wrapped = text_wrap(val, math.max(10, width - 2))
+        for i, line in ipairs(wrapped) do
+          plain(line, field.role, "run:" .. field.key .. ":" .. tostring(i))
+        end
+      end
+    end
+    return rows
+  end
+
   if type(snap) ~= "table" then
     plain("Loading workspace…", "muted", "loading")
     return rows
@@ -137,6 +159,10 @@ local function build_rows(snap, collapsed, width)
   local cwd = clean(project.cwd or main.cwd or "", true)
   local title = cwd:match("([^/]+)/?$") or (cwd ~= "" and cwd or "Workspace")
   local subtitle = clean(project.branch, true)
+  if subtitle == "" and project.git == true then
+    subtitle = clean(project.head, true)
+    if subtitle == "" then subtitle = "No commits" end
+  end
   if subtitle == "" then
     local host = clean(project.host, true)
     if host ~= "" then subtitle = host end
@@ -151,21 +177,64 @@ local function build_rows(snap, collapsed, width)
 
   if entry_enabled(project, "editor") then
     local editor = type(project.editor) == "table" and project.editor or nil
+    local editors = {}
+    if type(project.editors) == "table" then
+      for _, ed in ipairs(project.editors) do
+        if type(ed) == "table" and type(ed.id) == "string" and ed.available == true then
+          editors[#editors + 1] = ed
+        end
+      end
+    end
+    local has_picker = #editors > 1 or ((not editor or editor.available ~= true) and #editors > 0)
+    local menu_open = open_menu == true and has_picker
+    local chevron = has_picker and (menu_open and "▴" or "▾") or nil
     local label = editor and clean(editor.label, true) or ""
     if editor and editor.available == true and label ~= "" then
       add({
         text = "Open in " .. label,
         role = "accent",
         id = "editor",
+        detail = chevron,
+        detail_role = "muted",
         action = { type = "open-editor", id = editor.id },
+        has_picker = has_picker,
       })
     elseif label ~= "" then
       add({
         text = label .. " unavailable",
         role = "muted",
         id = "editor",
-        action = { type = "open-editor" },
+        detail = chevron,
+        detail_role = "muted",
+        action = has_picker and { type = "toggle-open-menu" } or { type = "open-editor" },
+        has_picker = has_picker,
       })
+    elseif has_picker then
+      add({
+        text = "Open with",
+        role = "accent",
+        id = "editor",
+        detail = chevron,
+        detail_role = "muted",
+        action = { type = "toggle-open-menu" },
+        has_picker = true,
+      })
+    end
+    if menu_open then
+      local current_id = editor and editor.id or nil
+      for _, ed in ipairs(editors) do
+        local selected = current_id == ed.id
+        local marker = selected and "● " or "  "
+        local tag = ed.category == "files" and "files" or (ed.category == "terminal" and "terminal" or (ed.category == "editor" and "IDE" or nil))
+        add({
+          text = "  " .. marker .. clean(ed.label or ed.id, true),
+          role = selected and "accent" or "text",
+          id = "open-choice:" .. ed.id,
+          detail = tag,
+          detail_role = "muted",
+          action = { type = "open-editor-choice", id = ed.id },
+        })
+      end
     end
   end
 
@@ -180,40 +249,61 @@ local function build_rows(snap, collapsed, width)
 
   local prs = project_prs(project)
   if entry_enabled(project, "pr") and #prs > 0 then
-    if group("pr", #prs > 1 and "Pull Requests" or "Pull Request", #prs > 1 and #prs or nil) then
-      for idx, pr in ipairs(prs) do
-        local state = clean(pr.state, true):lower()
-        local icon, role, state_label = "●", "good", "Open"
-        if state == "draft" then icon, role, state_label = "○", "warn", "Draft"
-        elseif state == "closed" then icon, role, state_label = "✗", "error", "Closed" end
-        local repo = clean(pr.repo, true)
-        local prefix = (#prs > 1 and repo ~= "" and repo ~= title) and repo or "PR"
-        local checks = type(pr.checks) == "table" and pr.checks or {}
-        local detail, detail_role = nil, "muted"
-        if (checks.failed or 0) > 0 then
-          detail, detail_role = "✗ " .. tostring(checks.failed) .. " failed", "error"
-        elseif (checks.pending or 0) > 0 then
-          detail, detail_role = "◐ pending", "warn"
-        elseif (checks.total or 0) > 0 then
-          detail, detail_role = "✓ " .. tostring(checks.passed or 0) .. "/" .. tostring(checks.total), "good"
-        end
-        local pr_action = (type(pr.key) == "string" and pr.key ~= "")
-          and { type = "open-pr", id = pr.key }
-          or { type = "open-pr" }
-        add({
-          text = string.format("%s %s #%d · %s", icon, prefix, pr.number, state_label),
-          role = role,
-          id = "pr:" .. tostring(pr.key or idx),
-          detail = detail,
-          detail_role = detail_role,
-          action = pr_action,
-          pr = pr,
-        })
-        local pr_title = clean(pr.title, true)
-        if pr_title ~= "" then
-          plain("  │ " .. pr_title, "text", "pr-title:" .. tostring(pr.key or idx))
-        end
+    local function add_pr(idx, pr)
+      local state = clean(pr.state, true):lower()
+      local icon, role, state_label = "●", "good", "Open"
+      if state == "draft" then icon, role, state_label = "○", "warn", "Draft"
+      elseif state == "closed" then icon, role, state_label = "✗", "error", "Closed" end
+      local repo = clean(pr.repo, true)
+      local prefix = ((#prs > 1 or (repo ~= "" and repo ~= title)) and repo ~= "") and repo or "PR"
+      local checks = type(pr.checks) == "table" and pr.checks or {}
+      local detail, detail_role = nil, "muted"
+      if (checks.failed or 0) > 0 then
+        detail, detail_role = "✗ " .. tostring(checks.failed) .. " failed", "error"
+      elseif (checks.pending or 0) > 0 then
+        detail, detail_role = "◐ pending", "warn"
+      elseif (checks.total or 0) > 0 then
+        detail, detail_role = "✓ " .. tostring(checks.passed or 0) .. "/" .. tostring(checks.total), "good"
       end
+      local pr_action = (type(pr.key) == "string" and pr.key ~= "")
+        and { type = "open-pr", id = pr.key }
+        or { type = "open-pr" }
+      add({
+        text = string.format("%s %s #%d · %s", icon, prefix, pr.number, state_label),
+        role = role,
+        id = "pr:" .. tostring(pr.key or idx),
+        detail = detail,
+        detail_role = detail_role,
+        action = pr_action,
+        pr = pr,
+      })
+      local pr_title = clean(pr.title, true)
+      if pr_title ~= "" then
+        plain("  │ " .. pr_title, "text", "pr-title:" .. tostring(pr.key or idx))
+      end
+      local status_parts = {}
+      local review = clean(pr.reviewDecision, true):upper()
+      if review == "APPROVED" then status_parts[#status_parts + 1] = "✓ Approved"
+      elseif review == "CHANGES_REQUESTED" then status_parts[#status_parts + 1] = "✗ Changes"
+      elseif review == "REVIEW_REQUIRED" then status_parts[#status_parts + 1] = "○ Review" end
+      local unresolved = tonumber(pr.unresolvedComments) or 0
+      if unresolved > 0 then status_parts[#status_parts + 1] = "💬 " .. tostring(unresolved) end
+      if pr.hasConflicts == true then status_parts[#status_parts + 1] = "⚠ conflicts" end
+      local pr_add = tonumber(pr.additions) or 0
+      local pr_del = tonumber(pr.deletions) or 0
+      if pr_add > 0 or pr_del > 0 then
+        status_parts[#status_parts + 1] = string.format("+%d -%d", pr_add, pr_del)
+      end
+      if #status_parts > 0 then
+        plain("  └ " .. table.concat(status_parts, " · "), "muted", "pr-status:" .. tostring(pr.key or idx))
+      end
+    end
+    if #prs == 1 then
+      if #rows > 0 then plain("", "text", "gap:pr") end
+      plain("Pull Request", "heading", "pr:heading")
+      add_pr(1, prs[1])
+    elseif group("pr", "Pull Requests", #prs) then
+      for idx, pr in ipairs(prs) do add_pr(idx, pr) end
     end
   end
 
@@ -223,16 +313,27 @@ local function build_rows(snap, collapsed, width)
     local added = tonumber(changes.added) or 0
     local removed = tonumber(changes.removed) or 0
     local staged = tonumber(changes.staged) or 0
+    local incomplete = changes.incomplete == true
+    local empty_tree = changes.headExists == false
     if group("git", "Git", files > 0 and files or nil) then
       if entry_enabled(project, "changes") then
-        local label = files > 0 and ("Changes · " .. tostring(files) .. (files == 1 and " file" or " files")) or "Changes"
-        local detail = (added > 0 or removed > 0) and string.format("+%d -%d", added, removed) or "clean"
+        local label
+        if incomplete then
+          label = "Changes"
+        elseif empty_tree then
+          label = "Changes · empty tree"
+        elseif files > 0 then
+          label = "Changes · " .. tostring(files) .. (files == 1 and " file" or " files")
+        else
+          label = "Changes"
+        end
+        local detail = incomplete and "incomplete" or ((added > 0 or removed > 0) and string.format("+%d -%d", added, removed) or "clean")
         add({
           text = label,
           role = "text",
           id = "changes",
           detail = detail,
-          detail_role = (added > 0 or removed > 0) and "good" or "muted",
+          detail_role = (not incomplete and (added > 0 or removed > 0)) and "good" or "muted",
           action = { type = "diff" },
         })
       end
@@ -430,6 +531,17 @@ local function build_rows(snap, collapsed, width)
     end
   end
 
+  if entry_enabled(project, "subagents") and type(snap.diagnostics) == "table" and #snap.diagnostics > 0 then
+    add({
+      text = "Unlinked agents",
+      role = "error",
+      id = "diagnostics",
+      detail = tostring(#snap.diagnostics),
+      detail_role = "muted",
+      action = { type = "diagnostics" },
+    })
+  end
+
   local project_error = clean(project.error, true)
   if project_error ~= "" then
     plain("", "text", "gap:error")
@@ -504,6 +616,24 @@ local function load_snapshot(self, force, is_create)
   self.cache.ever_open = true
   self.cache.snap = data
   local project = type(data.project) == "table" and data.project or {}
+  if type(project.defaultExpanded) == "table" then
+    local expanded_set, sig_parts = {}, {}
+    for _, name in ipairs(project.defaultExpanded) do
+      if type(name) == "string" and name ~= "" then
+        expanded_set[name] = true
+        sig_parts[#sig_parts + 1] = name
+      end
+    end
+    table.sort(sig_parts)
+    local sig = table.concat(sig_parts, ",")
+    if self.state.default_expanded_sig ~= sig then
+      for _, g in ipairs({ "pr", "history", "agents", "scripts", "servers", "views" }) do
+        self.state.collapsed[g] = (not expanded_set[g]) or nil
+      end
+      self.state.default_expanded_sig = sig
+      self.state.collapsed_defaults_v1 = true
+    end
+  end
   local main = type(data.main) == "table" and data.main or {}
   local cwd = clean(project.cwd or main.cwd or "", true)
   local name = cwd:match("([^/]+)/?$")
@@ -526,7 +656,7 @@ local function ensure_rows(self, width)
   width = math.max(12, width or self.cache.width or 30)
   if self.cache.dirty or self.cache.width ~= width or not self.cache.rows then
     self.cache.width = width
-    self.cache.rows = build_rows(self.cache.snap, self.state.collapsed, width)
+    self.cache.rows = build_rows(self.cache.snap, self.state.collapsed, width, self.cache.open_menu, self.cache.pending_script)
     self.cache.dirty = false
     local focus_id = self.state.focus_id
     local found = false
@@ -715,11 +845,64 @@ rex.block_type({
       end
     end
 
+    if self.cache.pending_script then
+      local pending = self.cache.pending_script
+      if k == "escape" or k == "esc" then
+        self.cache.pending_script = nil
+        self.cache.dirty = true
+        self:redraw()
+        return
+      elseif k == "enter" or k == "return" then
+        self.cache.pending_script = nil
+        self.cache.dirty = true
+        emit_action(self, { type = pending.interactive == true and "run-script-terminal" or "run-script", id = pending.id })
+        self:redraw()
+        return
+      elseif k == "t" then
+        self.cache.pending_script = nil
+        self.cache.dirty = true
+        emit_action(self, { type = "run-script-terminal", id = pending.id })
+        self:redraw()
+        return
+      elseif k == "b" then
+        self.cache.pending_script = nil
+        self.cache.dirty = true
+        emit_action(self, { type = "run-script", id = pending.id })
+        self:redraw()
+        return
+      end
+      return
+    end
+
     if k == "q" or k == "ctrl+c" or k == "ctrl+d" then
       emit_action(self, { type = "hide" })
       return
+    elseif k == "escape" or k == "esc" then
+      if self.cache.open_menu then
+        self.cache.open_menu = false
+        self.state.focus_id = "editor"
+        self.cache.dirty = true
+        self:redraw()
+      end
+      return
     elseif k == "," then
       emit_action(self, { type = "open-settings" })
+      return
+    elseif k == "o" then
+      self.cache.open_menu = not self.cache.open_menu
+      self.cache.dirty = true
+      if not self.cache.open_menu then self.state.focus_id = "editor" end
+      self:redraw()
+      return
+    elseif k == "d" then
+      local _, row = focus_index(self)
+      if row and row.action and row.action.type == "open-editor-choice" and row.action.id then
+        self.cache.open_menu = false
+        self.state.focus_id = "editor"
+        self.cache.dirty = true
+        emit_action(self, { type = "set-editor", id = row.action.id })
+        self:redraw()
+      end
       return
     elseif k == "j" or k == "down" or k == "tab" then
       move_focus(self, 1)
@@ -752,12 +935,35 @@ rex.block_type({
         self.state.collapsed[row.group] = (k == "left") or nil
         self.cache.dirty = true
         self:redraw()
+      elseif row and row.id == "editor" and row.has_picker then
+        self.cache.open_menu = (k == "right")
+        self.cache.dirty = true
+        self:redraw()
       end
     elseif k == "enter" or k == "return" or k == " " or k == "space" then
       local _, row = focus_index(self)
       if not row or not row.action then return end
       if row.action.type == "toggle" and row.action.id then
         self.state.collapsed[row.action.id] = not self.state.collapsed[row.action.id] or nil
+        self.cache.dirty = true
+        self:redraw()
+      elseif row.action.type == "toggle-open-menu" then
+        self.cache.open_menu = not self.cache.open_menu
+        self.cache.dirty = true
+        self:redraw()
+      elseif row.action.type == "open-editor-choice" and row.action.id then
+        self.cache.open_menu = false
+        self.state.focus_id = "editor"
+        self.cache.dirty = true
+        emit_action(self, { type = "open-editor", id = row.action.id })
+        self:redraw()
+      elseif row.action.type == "diagnostics" then
+        self.cache.notice = "Use rex-omp to include eval agents"
+        self.cache.notice_error = true
+        self:redraw()
+      elseif (row.action.type == "run-script" or row.action.type == "run-script-terminal") and row.script then
+        self.cache.pending_script = row.script
+        self.cache.offset = 0
         self.cache.dirty = true
         self:redraw()
       elseif row.action.type == "commit" then
@@ -833,10 +1039,37 @@ rex.block_type({
       local footer = self.cache.notice or ""
       local fstyle = self.cache.notice_error and STYLES.error or STYLES.muted
       if self.cache.notice_error and footer ~= "" then footer = "! " .. footer end
-      if footer == "" then
-        footer = w >= 28 and "↑↓ Move  ↵ Open  y Copy  q Hide" or "↑↓ ↵ y q"
+      if self.cache.pending_script then
+        fstyle = STYLES.accent
+        if self.cache.pending_script.interactive == true then
+          footer = w >= 28 and "↵ Pane   b Background   Esc" or "↵ Pane  b Bg  Esc"
+        else
+          footer = w >= 30 and "↵ Run   t In pane   Esc Cancel" or "↵ Run  t Pane  Esc"
+        end
+      elseif footer == "" then
+        local _, focused_row = focus_index(self)
+        if focused_row and focused_row.action then
+          local kind = focused_row.action.type
+          if kind == "open-editor-choice" then
+            footer = w >= 31 and "↵ Open  d Set default  Esc Close" or "↵ Open  d Default"
+          elseif kind == "open-editor" and focused_row.has_picker and not self.cache.open_menu then
+            footer = w >= 20 and "↵ Open  → Other apps" or "↵ Open  → Apps"
+          elseif kind == "open-pr" and focused_row.pr then
+            local pt = clean(focused_row.pr.title, true)
+            footer = pt ~= "" and pt or "↵ PR details  r Refresh"
+          elseif kind == "open-agent-task" and focused_row.subagent then
+            local act = clean(focused_row.subagent.activity, true)
+            local mdl = clean(focused_row.subagent.model, true)
+            footer = act ~= "" and act or mdl
+          elseif (kind == "run-script" or kind == "run-script-terminal") and focused_row.script then
+            footer = clean(focused_row.script.command, true)
+          end
+        end
+        if footer == "" then
+          footer = w >= 28 and "↑↓ Move  ↵ Open  y Copy  q Hide" or "↑↓ ↵ y q"
+        end
       end
-      local settings_hint = w >= 24 and ", Settings" or ""
+      local settings_hint = (not self.cache.pending_script and w >= 24) and ", Settings" or ""
       if settings_hint ~= "" and w > text_width(settings_hint) + 4 then
         local left_budget = w - text_width(settings_hint) - 1
         local left = clip(footer, left_budget)
