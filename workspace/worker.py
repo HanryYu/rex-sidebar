@@ -1137,6 +1137,7 @@ class Watcher:
             return
         pr_enabled = "pr" not in self.preferences["entries"] and "pr" in value["entries"]
         pr_disabled = "pr" in self.preferences["entries"] and "pr" not in value["entries"]
+        show_merged_enabled = not bool(self.preferences.get("showMergedPrs")) and bool(value.get("showMergedPrs"))
         ui_mode_changed = self.preferences.get("uiMode") != value.get("uiMode")
         self.preferences = value
         if ui_mode_changed:
@@ -1149,8 +1150,10 @@ class Watcher:
                     slot.pr_next_poll_at = None
                     slot.pr_wake_due_at = None
                     slot.pr_pending_wake = False
-                elif pr_enabled and slot.visible:
-                    if slot.project.consume_pr_wake():
+                elif (pr_enabled or show_merged_enabled) and slot.visible:
+                    if show_merged_enabled:
+                        self._schedule_pr_wake(slot, now)
+                    elif slot.project.consume_pr_wake():
                         self._schedule_pr_wake(slot, now)
                     else:
                         interval = slot.project.pull_request_poll_interval(detail_open=(slot.pr_token is not None))

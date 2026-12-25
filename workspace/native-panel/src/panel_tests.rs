@@ -768,6 +768,13 @@ fn pr_card_uses_semantic_colors_readable_title_full_card_click_and_colored_chang
     assert!(!f.screen().contains("#42"));
     assert!(f.screen().contains("#43 · Open"));
     assert!(f.screen().contains("New open PR"));
+
+    // Enabling showMergedPrs reveals merged PRs with purple Merged badge.
+    f.snapshot["project"]["showMergedPrs"] = json!(true);
+    f.refresh();
+    assert!(f.screen().contains("#42 · Merged"));
+    assert!(f.screen().contains("Old merged PR"));
+    assert!(f.screen().contains("#43 · Open"));
 }
 
 #[test]
