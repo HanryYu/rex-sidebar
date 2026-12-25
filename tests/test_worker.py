@@ -121,8 +121,8 @@ class PreferencesTests(Fixture):
         previous = {"v": 1, "autoShow": ["agy", "pi"], "editor": "zed", "entries": ["changes"]}
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
-        self.assertEqual(upgraded, {"v": 3, "autoShow": ["claude", "opencode", "pi", "agy"],
-                                   "editor": "zed", "entries": ["changes", "pr"]})
+        self.assertEqual(upgraded, {"v": 5, "autoShow": ["claude", "opencode", "pi", "agy"],
+                                   "editor": "zed", "entries": ["changes", "history", "pr"], "historyLimit": "30"})
         self.assertEqual(worker.read_json(path), upgraded)
         muted = dict(upgraded, autoShow=["opencode", "pi", "agy"])
         private_write(path, muted)
@@ -134,15 +134,30 @@ class PreferencesTests(Fixture):
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
         self.assertEqual(upgraded, {
-            "v": 3,
+            "v": 5,
             "autoShow": ["claude"],
             "editor": "cursor",
-            "entries": ["editor", "changes", "pr", "tasks"],
+            "entries": ["editor", "changes", "history", "pr", "tasks"],
+            "historyLimit": "30",
         })
         self.assertEqual(worker.read_json(path), upgraded)
         disabled_pr = dict(upgraded, entries=["editor", "changes", "tasks"])
         private_write(path, disabled_pr)
         self.assertEqual(worker.read_preferences(self.watcher.state), disabled_pr)
+
+    def test_v4_gains_history_limit_30_and_the_choice_can_change(self):
+        path = self.watcher.state / worker.PREFERENCES_NAME
+        previous = {"v": 4, "autoShow": ["claude"], "editor": "auto", "entries": ["history"]}
+        private_write(path, previous)
+        upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
+        self.assertEqual(upgraded["v"], 5)
+        self.assertEqual(upgraded["historyLimit"], "30")
+        self.assertEqual(upgraded["entries"], ["history"])
+        updated = worker.update_preference(self.watcher.state, "set-history-limit", "60")
+        self.assertEqual(updated["historyLimit"], "60")
+        self.assertEqual(worker.read_json(path)["historyLimit"], "60")
+        with self.assertRaises(ValueError):
+            worker.update_preference(self.watcher.state, "set-history-limit", "45")
 
 
 class SecurityTests(Fixture):
@@ -781,6 +796,15 @@ class ProjectWorkerTests(Fixture):
         self.assertIn("+working", response["text"])
         response = self.action({"type": "commit", "message": "explicit message"})
         self.assertNotIn("error", response)
+        slot.project.invalidate_git()
+        slot.refresh_at = 0
+        self.pump(lambda: slot.snapshot.get("history") and slot.snapshot["history"][0]["subject"] == "explicit message")
+        shown = self.action({"type": "show-commit", "id": slot.snapshot["history"][0]["id"]})
+        self.assertEqual(shown["type"], "diff")
+        self.assertIn("explicit message", shown["title"])
+        self.assertIn("+staged", shown["text"])
+        with self.assertRaises(ValueError):
+            self.watcher.command({"type": "project", "root": str(self.root), "request": {"type": "show-commit", "id": "a" * 40}})
         self.assertEqual(self.git("show", "HEAD:tracked"), b"staged\n")
         self.assertEqual((self.repo / "tracked").read_text(), "working\n")
         self.assertEqual(self.git("log", "-1", "--format=%s").strip(), b"explicit message")

@@ -1,6 +1,6 @@
 # Rex Sidebar
 
-Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, GitHub pull request checks and review comments, live subagent progress, a project terminal or editor, companion `terminal-browser` / `terminal-phone` views, interactive or background project scripts, and live task logs. A single Ratatui binary renders the sidebar, Changes, Pull Request reviews, subagent checklists, task logs, and settings.
+Rex Sidebar adds a right-hand workspace pane to a coding agent's [Rex](https://www.superlogical.com/rex) tab. The agent stays in its original terminal. The sidebar opens Git changes, commit history, GitHub pull request checks and review comments, live subagent progress, a project terminal or editor, companion `terminal-browser` / `terminal-phone` views, interactive or background project scripts, and live task logs. A single Ratatui binary renders the sidebar, Changes, Pull Request reviews, subagent checklists, task logs, and settings.
 
 ![Rex Sidebar overview](docs/sidebar-overview.png)
 
@@ -58,7 +58,7 @@ Open **Sidebar Settings** by clicking `, Settings` in the bottom-right footer, p
 
 - **Show automatically:** choose which agents open the sidebar on launch. All supported agents are enabled by default. Upgrades enable new agents without resetting previous choices. Existing tabs are unchanged; **Toggle Sidebar** still works when automatic showing is off.
 - **Default editor:** choose **Automatic** or any supported app installed on the Rex host (`Cursor`, `VS Code`, `VS Code Insiders`, `Antigravity`, `Zed`, `Windsurf`, `Xcode`, `Sublime Text`, JetBrains IDEs, `Android Studio`, `Finder`, `Ghostty`, `iTerm`, `Warp`, `Terminal.app`). Editors run on the project host. If your chosen editor is unavailable, the sidebar lets you switch to another installed app from the `▾` picker.
-- **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, Pull request, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
+- **Sidebar entries:** show or hide the editor, terminal, Changes, staged commit, History, Pull request, subagents, scripts, servers, and running tasks independently. Hiding an entry does not stop running commands. Entries still depend on the applicable project or agent capabilities.
 
 ## Optional agent setup
 
@@ -78,6 +78,8 @@ Click an action row, or select it with the arrow keys and press Enter. Dragging 
 **Open in … ▾** launches the current checkout in your default editor. Click the right-side `▾` chevron (or press `→` / `o`) to expand the inline picker of installed IDEs, **Finder**, and external terminals (`Xcode` automatically prefers `.xcworkspace`, `.xcodeproj`, or `Package.swift` when present). Click any item to open it immediately, or press `d` on an item to make it the default.
 
 **Changes** compares staged and unstaged changes against `HEAD`. It lists untracked paths without expanding their contents. Use `[` and `]` for files, `n` and `N` for diff hunks, and the keyboard or mouse wheel to scroll. A wide pane shows a file rail; a narrow one keeps the same navigation without the rail.
+
+**History** lists recent commits on the current branch. Sidebar Settings → **History length** chooses 15, 30, 60, or 100 commits. The default is 30. Click a subject to open that commit in the same patch view. The files are what the commit changed against its first parent. `[` and `]` move between those files. Click the **History** heading to fold the list.
 
 **Pull request** shows pull requests linked to the active conversation with their state, CI check status, review decision, unresolved review comment count, and merge conflict indicator. PR discovery is 100% hook-driven (`--all-hooks` / `--<agent>-hooks`): PRs are discovered when the agent or its subagents run `gh pr` or `git push` across one or more repositories, with zero polling when no PR is linked. Once bound, open/draft PR content (CI checks, review status, and comments) refreshes via throttled background polling with debouncing and progressive backoff, and polling timers are actively removed once all PRs are merged/closed or the sidebar is hidden (press `r` anytime on a PR row or inside the floating **Pull Request** view for an immediate manual refresh). When multiple PRs are active across repositories, they appear as repo-prefixed rows (`<repo> #<number>`) under a collapsible **Pull requests** group. Clicking a row opens the floating **Pull Request** overlay with **Overview**, **Checks**, and **Comments** tabs (including inline diff hunks for review threads). Use `1-3` or `Tab` to switch tabs, `p` / `P` to switch between PRs, `u` to filter to unresolved comments, `o` to open the PR in your browser, `r` to refresh, `f` to draft a prompt in the agent to fix failing CI checks or merge conflicts, `c`/`a` to draft a prompt addressing review comments, and `Esc` to close.
 

@@ -1415,6 +1415,8 @@ function Controller:preview(state, event)
   elseif task then
     program, kind = "task", "task"
     label = (type(event.task) == "table" and event.task.kind == "subagent") and "Subagent" or "Task"
+  elseif type(event.title) == "string" and event.title ~= "" then
+    label = event.title
   end
   if state.preview and state.preview_kind ~= kind then
     local keep_task, keep_pr = task and state.task_token or nil, pr and state.pr_token or nil
@@ -1594,7 +1596,7 @@ function Controller:request(event)
       end
       self:emit(state, "curate-scripts")
     elseif kind == "open-terminal" then self:open_terminal(state)
-    elseif kind == "diff" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
+    elseif kind == "diff" or kind == "show-commit" or kind == "commit" or kind == "run-script" or kind == "run-script-terminal" or
         kind == "stop-task" or kind == "open-editor" or kind == "set-editor" or kind == "open-url" or
         kind == "refresh-pr" then
       local allow_hidden = request.allowHidden == true

@@ -31,6 +31,10 @@ fn scalar(value: &Value) -> String {
         _ => String::new(),
     }
 }
+fn commit_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    matches!(bytes.len(), 40 | 64) && bytes.iter().all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
 fn truthy(value: &Value) -> bool {
     match value {
         Value::Null => false,
@@ -603,7 +607,7 @@ impl Panel {
         ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         let entry_choices: Vec<(String, String)> = [
             ("editor", "Open in editor"), ("terminal", "Terminal"), ("changes", "Changes"),
-            ("commit", "Commit staged"), ("pr", "Pull request"), ("subagents", "Subagents"),
+            ("commit", "Commit staged"), ("history", "History"), ("pr", "Pull request"), ("subagents", "Subagents"),
             ("scripts", "Scripts"), ("servers", "Servers"), ("tasks", "Running tasks"),
         ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         for (section, heading, action, choices) in [
@@ -621,6 +625,14 @@ impl Panel {
                 rows.add(format!("{marker} {label}"), Role::Text, format!("{section}:{id}"),
                     Some(Action::id(action, id)), None);
             }
+        }
+        rows.plain("", Role::Text, "gap:historyLimit");
+        rows.plain("History length", Role::Heading, "historyLimit");
+        let selected = self.snapshot.get("historyLimit").and_then(Value::as_str).unwrap_or("30");
+        for id in ["15", "30", "60", "100"] {
+            let marker = if selected == id { "●" } else { "○" };
+            rows.add(format!("{marker} {id} commits"), Role::Text, format!("historyLimit:{id}"),
+                Some(Action::id("set-history-limit", id)), None);
         }
         rows.0
     }
@@ -725,7 +737,11 @@ impl Panel {
         }
         let prs = project_prs(project);
         let has_pr = show("pr") && !prs.is_empty();
-        let has_local_git = git && (show("changes") || show("commit"));
+        let commits: Vec<&Value> = records(property(project, "history"))
+            .filter(|commit| commit.get("id").and_then(Value::as_str).is_some_and(commit_id))
+            .collect();
+        let show_history = show("history") && !commits.is_empty();
+        let has_local_git = git && (show("changes") || show("commit") || show_history);
         if has_pr || has_local_git {
             rows.plain(format!("  {}", "─".repeat(self.width.saturating_sub(2))), Role::Muted, "gap:git");
             if has_pr {
@@ -815,6 +831,15 @@ impl Panel {
                         detail,
                     );
                     item.detail_role = if staged_count > 0 { Role::Good } else { Role::Muted };
+                }
+                if show_history && rows.group("history", "History", Some(commits.len()), &self.collapsed) {
+                    for commit in &commits {
+                        let id = commit["id"].as_str().unwrap();
+                        let subject = field(commit, "subject", id, 160);
+                        let short = field(commit, "short", &id[..7], 16);
+                        rows.add(format!("  {subject}"), Role::Text, format!("history:{id}"),
+                            Some(Action::id("show-commit", id)), Some(short));
+                    }
                 }
             }
         }

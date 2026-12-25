@@ -49,9 +49,12 @@ AGENTS = ("claude", "codex", "opencode", "pi", "omp", "agy")
 ADDED_IN_PREFERENCES_V2 = ("claude", "opencode")
 EDITORS = ("auto", *(spec[0] for spec in ProjectState.EDITOR_SPECS))
 EDITOR_LABELS = {"auto": "Automatic", **{spec[0]: spec[1] for spec in ProjectState.EDITOR_SPECS}}
-ENTRIES = ("editor", "terminal", "changes", "commit", "pr", "subagents", "scripts", "servers", "tasks")
+ENTRIES = ("editor", "terminal", "changes", "commit", "history", "pr", "subagents", "scripts", "servers", "tasks")
 ADDED_ENTRIES_IN_PREFERENCES_V3 = ("pr",)
-DEFAULT_PREFERENCES = {"v": 3, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES)}
+ADDED_ENTRIES_IN_PREFERENCES_V4 = ("history",)
+HISTORY_LIMITS = ("15", "30", "60", "100")
+DEFAULT_PREFERENCES = {"v": 5, "autoShow": list(AGENTS), "editor": "auto", "entries": list(ENTRIES),
+                       "historyLimit": "30"}
 
 
 def digest(value):
@@ -445,6 +448,11 @@ def lock_file(state, name="watch.lock"):
     return open_private(state / name, os.O_RDWR | os.O_CREAT)
 
 
+def _selected_entries(selected, additions):
+    enabled = set(selected).union(additions)
+    return [entry for entry in ENTRIES if entry in enabled]
+
+
 def read_preferences(state, *, ensure_file=False):
     try:
         value = read_json(state / PREFERENCES_NAME)
@@ -452,23 +460,32 @@ def read_preferences(state, *, ensure_file=False):
         value = DEFAULT_PREFERENCES
         changed = True
     else:
-        if (set(value) != set(DEFAULT_PREFERENCES) or type(value["v"]) is not int or value["v"] not in (1, 2, 3)
+        version = value.get("v")
+        expected = set(DEFAULT_PREFERENCES)
+        if version in (1, 2, 3, 4):
+            expected = expected - {"historyLimit"}
+        if (set(value) != expected or type(version) is not int or version not in (1, 2, 3, 4, 5)
                 or value["editor"] not in EDITORS
+                or (version == 5 and value["historyLimit"] not in HISTORY_LIMITS)
                 or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
                        for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
             raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
-        changed = value["v"] in (1, 2)
-        if value["v"] == 1:
+        changed = version in (1, 2, 3, 4)
+        limit = DEFAULT_PREFERENCES["historyLimit"]
+        if version == 1:
             # Enable newly supported agents and entries without resetting any existing choice.
             enabled_agents = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
-            enabled_entries = set(value["entries"]).union(ADDED_ENTRIES_IN_PREFERENCES_V3)
-            value = dict(value, v=3,
+            value = dict(value, v=5, historyLimit=limit,
                          autoShow=[agent for agent in AGENTS if agent in enabled_agents],
-                         entries=[entry for entry in ENTRIES if entry in enabled_entries])
-        elif value["v"] == 2:
-            enabled_entries = set(value["entries"]).union(ADDED_ENTRIES_IN_PREFERENCES_V3)
-            value = dict(value, v=3,
-                         entries=[entry for entry in ENTRIES if entry in enabled_entries])
+                         entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
+        elif version == 2:
+            value = dict(value, v=5, historyLimit=limit,
+                         entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
+        elif version == 3:
+            value = dict(value, v=5, historyLimit=limit,
+                         entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V4))
+        elif version == 4:
+            value = dict(value, v=5, historyLimit=limit)
     # The interactive editor also reads this file directly. Persist under its lock.
     if ensure_file and changed:
         atomic_json(state, PREFERENCES_NAME, value)
@@ -482,6 +499,8 @@ def update_preference(state, kind, item):
         previous = read_preferences(state, ensure_file=True)
         if kind == "set-editor" and item in EDITORS:
             current = dict(previous, editor=item)
+        elif kind == "set-history-limit" and item in HISTORY_LIMITS:
+            current = dict(previous, historyLimit=item)
         elif ((kind == "toggle-auto" and item in AGENTS)
               or (kind == "toggle-entry" and item in ENTRIES)):
             field, choices = ("autoShow", AGENTS) if kind == "toggle-auto" else ("entries", ENTRIES)
@@ -767,11 +786,13 @@ class ProjectSlot:
         project = self.project
         if kind == "refresh":
             prefs = self.preferences
-            snapshot = project.refresh(prefs["editor"])
+            snapshot = project.refresh(prefs["editor"], int(prefs["historyLimit"]))
             snapshot["entries"] = prefs["entries"]
             return snapshot
         if kind == "diff":
             return project.diff()
+        if kind == "show-commit":
+            return project.show_commit(request.get("id"))
         if kind == "commit":
             return project.commit(request.get("message"))
         if kind == "run-script":
@@ -1471,16 +1492,18 @@ class Watcher:
                 else:
                     slot.pr_force = True
                 return
-            if action not in ("diff", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
+            if action not in ("diff", "show-commit", "commit", "run-script", "run-script-terminal", "open-task", "open-agent-task",
                               "close-task", "stop-task", "restart-task", "open-editor", "open-url", "open-pr-url", "draft-pr"):
                 raise ValueError("unknown project action")
-            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task", "restart-task"):
+            if action in ("run-script", "run-script-terminal", "open-task", "open-agent-task", "open-url", "stop-task", "restart-task", "show-commit"):
                 if action == "open-url":
                     rows = slot.snapshot.get("servers", [])
                 elif action == "stop-task":
                     rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("scripts", [])]
                 elif action == "open-agent-task":
                     rows = [*slot.snapshot.get("agentTasks", []), *slot.snapshot.get("subagents", [])]
+                elif action == "show-commit":
+                    rows = slot.snapshot.get("history") or []
                 else:
                     rows = slot.snapshot.get("scripts", [])
                 if not isinstance(request.get("id"), str) or not any(row.get("id") == request["id"] for row in rows):
@@ -1521,6 +1544,9 @@ class Watcher:
                         if result is not None:
                             self.emit({"type": "response", "root": key, "event": {
                                 "type": "draft-input", "text": result["text"], "notice": result["notice"]}})
+                    elif kind == "show-commit":
+                        self.emit({"type": "response", "root": key, "event": {
+                            "type": "diff", "title": result["title"], "text": text(result["text"], 120000)}})
                     elif kind != "close-task":
                         self.emit({"type": "response", "root": key, "event": {
                             "type": "diff" if kind == "diff" else "notice", "text": text(result, 120000 if kind == "diff" else 2000)}})

@@ -249,6 +249,20 @@ local function build_rows(snap, collapsed, width)
     end
   end
 
+  local history = type(project.history) == "table" and project.history or {}
+  if entry_enabled(project, "history") and #history > 0 and group("history", "History", #history) then
+    for _, commit in ipairs(history) do
+      add({
+        text = clean(commit.subject, true),
+        role = "text",
+        id = "history:" .. commit.id,
+        detail = commit.short,
+        detail_role = "muted",
+        action = { type = "show-commit", id = commit.id },
+      })
+    end
+  end
+
   local omp_agents = {}
   if type(snap.agents) == "table" then
     for _, a in ipairs(snap.agents) do

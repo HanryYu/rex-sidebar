@@ -499,9 +499,40 @@ fn pr_sidebar_rows_settings_toggle_and_narrow_layout() {
     s.snapshot = json!({"v":2, "autoShow":["agy"], "editor":"auto", "entries":["changes", "pr"]});
     s.refresh();
     let commit_row = s.row("Commit staged");
+    let history_row = s.row("☐ History");
     let pr_toggle_row = s.row("☑ Pull request");
-    assert_eq!(pr_toggle_row, commit_row + 1);
+    assert_eq!(history_row, commit_row + 1);
+    assert_eq!(pr_toggle_row, history_row + 1);
     assert_eq!(s.click("☑ Pull request"), Some(json!({"type":"toggle-entry","id":"pr"})));
+}
+
+#[test]
+fn history_lists_commits_and_opens_the_selected_patch() {
+    let mut f = Fixture::new(48, 40);
+    let sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    f.snapshot["project"]["history"] = json!([
+        {"id": sha, "short": "aaaaaaa", "subject": "extend tracked"},
+        {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "short": "bbbbbbb", "subject": "add a tracked file"}
+    ]);
+    f.refresh();
+    let heading = f.row("History");
+    let first = f.row("extend tracked");
+    let second = f.row("add a tracked file");
+    assert!(heading < first && first < second);
+    assert!(f.lines()[first as usize].contains("aaaaaaa"));
+    assert_eq!(f.click("extend tracked"), Some(json!({"type":"show-commit","id":sha})));
+    assert_eq!(f.click("History"), None);
+    assert!(!f.screen().contains("extend tracked"));
+}
+
+#[test]
+fn history_length_defaults_to_30_and_selects_another_size() {
+    let mut f = Fixture::new(40, 48);
+    f.panel = Panel::settings();
+    f.snapshot = json!({"v":5, "autoShow":["claude"], "editor":"auto", "entries":["history"]});
+    f.refresh();
+    assert!(f.screen().contains("● 30 commits"));
+    assert_eq!(f.click("○ 60 commits"), Some(json!({"type":"set-history-limit","id":"60"})));
 }
 
 #[test]
