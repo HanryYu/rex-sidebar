@@ -252,14 +252,18 @@ local function build_rows(snap, collapsed, width)
   local history = type(project.history) == "table" and project.history or {}
   if entry_enabled(project, "history") and #history > 0 and group("history", "History", #history) then
     for _, commit in ipairs(history) do
-      add({
-        text = clean(commit.subject, true),
-        role = "text",
-        id = "history:" .. commit.id,
-        detail = commit.short,
-        detail_role = "muted",
-        action = { type = "show-commit", id = commit.id },
-      })
+      if type(commit) == "table" and type(commit.id) == "string" and commit.id ~= "" then
+        local short = type(commit.short) == "string" and commit.short ~= "" and commit.short or commit.id:sub(1, 7)
+        add({
+          text = clean(commit.subject or short, true),
+          role = "text",
+          id = "history:" .. commit.id,
+          detail = short,
+          detail_role = "muted",
+          action = { type = "show-commit", id = commit.id },
+          commit = commit,
+        })
+      end
     end
   end
 
@@ -598,6 +602,8 @@ local function copy_best(self)
     if row then
       if row.pr and type(row.pr.url) == "string" and row.pr.url ~= "" then
         text = row.pr.url
+      elseif row.commit and type(row.commit.id) == "string" and row.commit.id ~= "" then
+        text = row.commit.id
       elseif row.script and type(row.script.command) == "string" and row.script.command ~= "" then
         text = row.script.command
       elseif row.server and type(row.server.url) == "string" and row.server.url ~= "" then
@@ -668,6 +674,10 @@ rex.block_type({
   },
   create = function(self)
     if type(self.state.collapsed) ~= "table" then self.state.collapsed = {} end
+    if self.state.collapsed_defaults_v1 ~= true then
+      self.state.collapsed.history = true
+      self.state.collapsed_defaults_v1 = true
+    end
     self.cache.offset = 0
     self.cache.dirty = true
     self.cache.notice = ""

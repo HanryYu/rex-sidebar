@@ -444,7 +444,7 @@ impl Panel {
             snapshot: Value::Null, rows: Vec::new(), dirty: true, area: Rect::new(0, 0, 80, 24),
             width: 79, height: 24, available: 23, offset: 0, notice: String::new(), notice_error: false,
             remote_notice: None, remote_error: None, input: Input::default(), input_kind: None,
-            pending_script: None, collapsed: HashSet::new(), open_menu: false, available_editors: Vec::new(), keyboard: false, focus: None,
+            pending_script: None, collapsed: HashSet::from(["history".to_owned()]), open_menu: false, available_editors: Vec::new(), keyboard: false, focus: None,
             press: None, curation_pending: false, curation_before: None, pending_copy: None }
     }
 
@@ -499,6 +499,7 @@ impl Panel {
                 let url = field(server, "url", "", 2048);
                 (!url.is_empty()).then_some(url)
             }
+            "show-commit" => action.id.as_deref().filter(|id| !id.is_empty()).map(str::to_owned),
             "diff" | "commit" => {
                 let branch = field(project, "branch", "", 256);
                 if !branch.is_empty() { Some(branch) } else if !cwd.is_empty() { Some(cwd) } else { None }

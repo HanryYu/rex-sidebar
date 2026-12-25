@@ -515,6 +515,10 @@ fn history_lists_commits_and_opens_the_selected_patch() {
         {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "short": "bbbbbbb", "subject": "add a tracked file"}
     ]);
     f.refresh();
+    // History starts collapsed by default so long commit logs don't push down other sections.
+    assert!(f.screen().contains("History"));
+    assert!(!f.screen().contains("extend tracked"));
+    assert_eq!(f.click("History"), None);
     let heading = f.row("History");
     let first = f.row("extend tracked");
     let second = f.row("add a tracked file");
