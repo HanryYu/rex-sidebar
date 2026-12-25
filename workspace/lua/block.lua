@@ -689,6 +689,16 @@ local function focus_index(self)
   return nil, nil
 end
 
+local function scroll_to_row(self, row_idx)
+  local avail = math.max(1, (self.cache.height or 24) - 1)
+  local offset = self.cache.offset or 0
+  if row_idx - 1 < offset then
+    self.cache.offset = math.max(0, row_idx - 2)
+  elseif row_idx > offset + avail then
+    self.cache.offset = row_idx - avail
+  end
+end
+
 local function move_focus(self, delta)
   local rows = ensure_rows(self)
   local indices = {}
@@ -711,6 +721,125 @@ local function move_focus(self, delta)
     self.cache.offset = row_idx - avail
   end
   self:redraw()
+end
+
+local function row_section(row)
+  local id = row.id or ""
+  if id == "editor" or id == "terminal" or id:match("^open%-choice:") then return "top"
+  elseif id == "group:pr" or id:match("^pr:") then return "pr"
+  elseif id == "group:git" or id == "changes" or id == "commit" then return "git"
+  elseif id == "group:history" or id:match("^history:") then return "history"
+  elseif id == "group:agents" or id:match("^agent:") or id:match("^subagent:") then return "agents"
+  elseif id == "group:scripts" or id:match("^script:") or id == "add-script" then return "scripts"
+  elseif id == "group:servers" or id:match("^server:") then return "servers"
+  elseif id == "group:views" or id:match("^view:") then return "views"
+  elseif id:match("^running:") or id:match("^script%-pane:") or id:match("^agent%-task:") then return "running"
+  end
+  return nil
+end
+
+local function jump_section_step(self, delta)
+  local rows = ensure_rows(self)
+  local stops, seen = {}, {}
+  for i, row in ipairs(rows) do
+    if row.action then
+      local sec = row_section(row)
+      if sec and not seen[sec] then
+        seen[sec] = true
+        stops[#stops + 1] = i
+      end
+    end
+  end
+  if #stops == 0 then return end
+  local cur_idx = focus_index(self) or 0
+  local target_idx
+  if delta > 0 then
+    for _, idx in ipairs(stops) do
+      if idx > cur_idx then target_idx = idx; break end
+    end
+    target_idx = target_idx or stops[1]
+  else
+    for s = #stops, 1, -1 do
+      if stops[s] < cur_idx then target_idx = stops[s]; break end
+    end
+    target_idx = target_idx or stops[#stops]
+  end
+  self.state.focus_id = rows[target_idx].id
+  scroll_to_row(self, target_idx)
+  self:redraw()
+end
+
+local function jump_to_shortcut(self, key)
+  -- Expand collapsed section when jumping directly to it.
+  local expand_map = { p = "pr", c = "git", h = "history", a = "agents", s = "scripts", v = "views" }
+  local grp = expand_map[key]
+  if grp and self.state.collapsed[grp] then
+    self.state.collapsed[grp] = nil
+    self.cache.dirty = true
+  end
+  local rows = ensure_rows(self)
+  local cur_idx, cur_row = focus_index(self)
+  local cur_id = cur_row and cur_row.id or ""
+
+  local function find_first(pred, start_after)
+    for i = (start_after or 0) + 1, #rows do
+      local row = rows[i]
+      if row.action and pred(row) then return i end
+    end
+    return nil
+  end
+
+  local idx
+  if key == "e" then
+    idx = find_first(function(r) return r.id == "editor" end)
+  elseif key == "t" then
+    idx = find_first(function(r) return r.id == "terminal" end)
+  elseif key == "p" then
+    if cur_id:match("^pr:") then
+      idx = find_first(function(r) return r.id:match("^pr:") end, cur_idx)
+    end
+    idx = idx or find_first(function(r) return r.id:match("^pr:") end)
+      or find_first(function(r) return r.id == "group:pr" end)
+  elseif key == "c" then
+    if cur_id == "changes" then
+      idx = find_first(function(r) return r.id == "commit" end)
+    end
+    idx = idx or find_first(function(r) return r.id == "changes" or r.id == "commit" end)
+      or find_first(function(r) return r.id == "group:git" end)
+  elseif key == "h" then
+    idx = find_first(function(r) return r.id:match("^history:") end)
+      or find_first(function(r) return r.id == "group:history" end)
+  elseif key == "a" then
+    idx = find_first(function(r) return r.id:match("^agent:") or r.id:match("^subagent:") end)
+      or find_first(function(r) return r.id == "group:agents" end)
+  elseif key == "s" then
+    if cur_row and row_section(cur_row) == "scripts" then
+      if self.state.collapsed.servers then
+        self.state.collapsed.servers = nil
+        self.cache.dirty = true
+        rows = ensure_rows(self)
+      end
+      idx = find_first(function(r) return r.id:match("^server:") end)
+        or find_first(function(r) return r.id == "group:servers" end)
+    end
+    idx = idx or find_first(function(r) return r.id:match("^script:") or r.id == "add-script" end)
+      or find_first(function(r) return r.id == "group:scripts" end)
+      or find_first(function(r) return r.id:match("^server:") or r.id == "group:servers" end)
+  elseif key == "v" then
+    idx = find_first(function(r) return r.id:match("^view:") end)
+      or find_first(function(r) return r.id == "group:views" end)
+      or find_first(function(r) return r.id:match("^server:") or r.id == "group:servers" end)
+  elseif key == "x" then
+    idx = find_first(function(r)
+      return r.id:match("^running:") or r.id:match("^script%-pane:") or r.id:match("^agent%-task:")
+    end)
+  end
+
+  if idx then
+    self.state.focus_id = rows[idx].id
+    scroll_to_row(self, idx)
+    self:redraw()
+  end
 end
 
 local function emit_action(self, action)
@@ -875,7 +1004,19 @@ rex.block_type({
       return
     end
 
-    if k == "q" or k == "ctrl+c" or k == "ctrl+d" then
+    if self.cache.show_help then
+      if k == "?" or k == "escape" or k == "esc" or k == "q" or k == "enter" or k == "return" then
+        self.cache.show_help = false
+        self:redraw()
+      end
+      return
+    end
+
+    if k == "?" then
+      self.cache.show_help = true
+      self:redraw()
+      return
+    elseif k == "q" or k == "ctrl+c" or k == "ctrl+d" then
       emit_action(self, { type = "hide" })
       return
     elseif k == "escape" or k == "esc" then
@@ -905,10 +1046,16 @@ rex.block_type({
         self:redraw()
       end
       return
-    elseif k == "j" or k == "down" or k == "tab" then
+    elseif k == "j" or k == "down" then
       move_focus(self, 1)
-    elseif k == "k" or k == "up" or k == "shift+tab" or k == "backtab" then
+    elseif k == "k" or k == "up" then
       move_focus(self, -1)
+    elseif k == "tab" or k == "]" then
+      jump_section_step(self, 1)
+    elseif k == "shift+tab" or k == "backtab" or k == "[" then
+      jump_section_step(self, -1)
+    elseif k == "e" or k == "t" or k == "p" or k == "c" or k == "h" or k == "a" or k == "s" or k == "v" or k == "x" then
+      jump_to_shortcut(self, k)
     elseif k == "pageup" then
       move_focus(self, -math.max(1, (self.cache.height or 24) - 2))
     elseif k == "pagedown" then
@@ -984,6 +1131,36 @@ rex.block_type({
     local w = math.max(1, frame.width)
     local h = math.max(1, frame.height)
     self.cache.height = h
+    if self.cache.show_help then
+      local help_lines = {
+        { "▌ Keyboard shortcuts", "project" },
+        { "", "text" },
+        { "Tab / ]     Next section", "text" },
+        { "S-Tab / [   Prev section", "text" },
+        { "e / t       Editor / Terminal", "text" },
+        { "p           Pull requests", "text" },
+        { "c           Changes / Commit", "text" },
+        { "h           History", "text" },
+        { "a           Subagents", "text" },
+        { "s           Scripts / Servers", "text" },
+        { "v           Views", "text" },
+        { "x           Running tasks", "text" },
+        { "", "text" },
+        { "← / →       Fold / Unfold", "muted" },
+        { "r / y / ,   Refresh / Copy / Settings", "muted" },
+        { "g / G       Top / Bottom", "muted" },
+      }
+      local avail_h = math.max(0, h - 1)
+      for i = 1, math.min(avail_h, #help_lines) do
+        local item = help_lines[i]
+        local st = STYLES[item[2]] or STYLES.text
+        frame:print(1, i, st(clip(item[1], w)))
+      end
+      if h >= 1 then
+        frame:print(1, h, STYLES.muted(clip("Press ? or Esc to close", w)))
+      end
+      return
+    end
     local has_input = self.cache.commit_field ~= nil
     local footer_rows = h > (has_input and 1 or 0) and 1 or 0
     local avail = math.max(0, h - footer_rows - (has_input and 1 or 0))

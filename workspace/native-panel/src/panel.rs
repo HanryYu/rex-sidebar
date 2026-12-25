@@ -663,9 +663,9 @@ impl Panel {
             ("scripts", "Scripts"), ("servers", "Servers"), ("tasks", "Running tasks"),
         ].into_iter().map(|(id, label)| (id.to_owned(), label.to_owned())).collect();
         for (section, heading, action, choices) in [
-            ("autoShow", "1  Show automatically", "toggle-auto", auto_choices.as_slice()),
-            ("editor", "2  Default editor", "set-editor", editor_choices.as_slice()),
-            ("entries", "3  Sidebar entries", "toggle-entry", entry_choices.as_slice()),
+            ("autoShow", "Show automatically", "toggle-auto", auto_choices.as_slice()),
+            ("editor", "Default editor", "set-editor", editor_choices.as_slice()),
+            ("entries", "Sidebar entries", "toggle-entry", entry_choices.as_slice()),
         ] {
             rows.plain("", Role::Text, format!("gap:{section}"));
             let value = &self.snapshot[section];
@@ -691,7 +691,7 @@ impl Panel {
         }
         rows.plain("", Role::Text, "gap:historyLimit");
         let selected = self.snapshot.get("historyLimit").and_then(Value::as_str).unwrap_or("30");
-        let hdr = rows.add("4  History length", Role::Heading, "historyLimit", None, Some(format!("{selected} commits")));
+        let hdr = rows.add("History length", Role::Heading, "historyLimit", None, Some(format!("{selected} commits")));
         hdr.detail_role = Role::Accent;
         for id in ["15", "30", "60", "100"] {
             let checked = selected == id;
@@ -703,7 +703,7 @@ impl Panel {
         let raw_ui_mode = self.snapshot.get("uiMode").and_then(Value::as_str).unwrap_or("native");
         let ui_mode = if self.native_ui_supported { raw_ui_mode } else { "tui" };
         let ui_summary = if ui_mode == "tui" { "Custom TUI" } else { "Rex native UI" };
-        let hdr = rows.add("5  Sidebar UI mode", Role::Heading, "uiMode", None, Some(ui_summary.to_owned()));
+        let hdr = rows.add("Sidebar UI mode", Role::Heading, "uiMode", None, Some(ui_summary.to_owned()));
         hdr.detail_role = Role::Accent;
         if self.native_ui_supported {
             let checked = ui_mode == "native";
@@ -734,7 +734,7 @@ impl Panel {
             || default_expanded_fallback.contains(id),
             |values| values.iter().any(|v| v == *id),
         )).count();
-        let hdr = rows.add("6  Default expanded", Role::Heading, "defaultExpanded", None, Some(format!("{exp_count}/{}", exp_choices.len())));
+        let hdr = rows.add("Default expanded", Role::Heading, "defaultExpanded", None, Some(format!("{exp_count}/{}", exp_choices.len())));
         hdr.detail_role = Role::Accent;
         for (id, label) in exp_choices {
             let checked = expanded_val.as_array().map_or_else(
@@ -747,7 +747,7 @@ impl Panel {
         }
         rows.plain("", Role::Text, "gap:pullRequests");
         let show_merged = self.snapshot.get("showMergedPrs").and_then(Value::as_bool).unwrap_or(false);
-        let hdr = rows.add("7  Pull requests", Role::Heading, "pullRequests", None, Some(if show_merged { "Show merged".to_owned() } else { "Open only".to_owned() }));
+        let hdr = rows.add("Pull requests", Role::Heading, "pullRequests", None, Some(if show_merged { "Show merged".to_owned() } else { "Open only".to_owned() }));
         hdr.detail_role = Role::Accent;
         let merged_marker = if show_merged { "☑" } else { "☐" };
         rows.add(format!("{merged_marker} Show merged PRs"), if show_merged { Role::Accent } else { Role::Text }, "pullRequests:showMergedPrs",
@@ -1309,7 +1309,7 @@ impl Panel {
     fn footer(&self) -> String {
         if !self.notice.is_empty() { return self.notice.clone(); }
         if self.input_kind.is_some() { return String::new(); }
-        if self.settings { return "↑↓ Move · ↵ Toggle · 1-7 Jump · Esc Close".into(); }
+        if self.settings { return "↑↓ Move · Tab Section · ↵ Toggle · Esc Close".into(); }
         if self.focus.as_ref().is_some_and(|a| a.kind == "open-editor-choice") {
             let room = self.footer_settings_slot().map_or(self.width, |(_, start, _)| start.saturating_sub(1));
             return if room >= 31 { "↵ Open  d Set default  Esc Close" }
@@ -1538,6 +1538,50 @@ impl Panel {
         self.keyboard = true;
         match event.code {
             KeyCode::Char('q') => return self.close_action(),
+            KeyCode::Tab | KeyCode::Char(']') if self.settings => {
+                let sections = ["autoShow", "editor", "entries", "historyLimit", "uiMode", "defaultExpanded", "pullRequests"];
+                let cur_idx = self.rows.iter().position(|r| r.action == self.focus).unwrap_or(0);
+                let mut target_hdr = None;
+                for s in sections {
+                    if let Some(hdr_idx) = self.rows.iter().position(|r| r.identity == s) {
+                        if hdr_idx > cur_idx {
+                            target_hdr = Some(hdr_idx);
+                            break;
+                        }
+                    }
+                }
+                let hdr_idx = target_hdr.or_else(|| self.rows.iter().position(|r| r.identity == sections[0]));
+                if let Some(hdr_idx) = hdr_idx {
+                    if let Some((item_idx, row)) = self.rows.iter().enumerate().skip(hdr_idx + 1).find(|(_, r)| r.action.is_some()) {
+                        self.focus.clone_from(&row.action);
+                        self.offset = hdr_idx.min(item_idx);
+                    }
+                }
+            }
+            KeyCode::BackTab | KeyCode::Char('[') if self.settings => {
+                let sections = ["autoShow", "editor", "entries", "historyLimit", "uiMode", "defaultExpanded", "pullRequests"];
+                let cur_idx = self.rows.iter().position(|r| r.action == self.focus).unwrap_or(0);
+                let mut hdr_indices: Vec<usize> = sections
+                    .iter()
+                    .filter_map(|s| self.rows.iter().position(|r| r.identity == *s))
+                    .collect();
+                hdr_indices.sort_unstable();
+                let prev_hdr = hdr_indices
+                    .iter()
+                    .rev()
+                    .copied()
+                    .find(|&idx| {
+                        let first_item = self.rows.iter().enumerate().skip(idx + 1).find(|(_, r)| r.action.is_some()).map(|(i, _)| i);
+                        first_item.is_some_and(|i| i < cur_idx)
+                    })
+                    .or_else(|| hdr_indices.last().copied());
+                if let Some(hdr_idx) = prev_hdr {
+                    if let Some((item_idx, row)) = self.rows.iter().enumerate().skip(hdr_idx + 1).find(|(_, r)| r.action.is_some()) {
+                        self.focus.clone_from(&row.action);
+                        self.offset = hdr_idx.min(item_idx);
+                    }
+                }
+            }
             KeyCode::Char(c @ '1'..='7') if self.settings => {
                 let target_id = match c {
                     '1' => "autoShow",
