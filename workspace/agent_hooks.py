@@ -203,6 +203,61 @@ def _derive_claude_subagent_transcript(parent_transcript, agent_id):
     return ""
 
 
+def _parse_iso_ts(iso_text):
+    if not isinstance(iso_text, str) or not iso_text.strip():
+        return 0.0
+    try:
+        return datetime.fromisoformat(iso_text.strip().replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def _read_codex_session_meta(path):
+    """Read line 1 of a Codex rollout JSONL file to extract thread/parent/subagent metadata."""
+    empty = {"is_subagent": False, "parent_session_id": "", "thread_id": "", "nickname": "", "role": ""}
+    if not path or not os.path.isabs(path):
+        return empty
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as stream:
+            first_line = stream.readline(65536).strip()
+        if not first_line:
+            return empty
+        item = json.loads(first_line)
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(item, dict) or item.get("type") != "session_meta":
+        return empty
+    payload = item.get("payload")
+    if not isinstance(payload, dict):
+        return empty
+    source = payload.get("source")
+    spawn = source.get("subagent", {}).get("thread_spawn", {}) if isinstance(source, dict) and isinstance(source.get("subagent"), dict) else {}
+    if not isinstance(spawn, dict):
+        spawn = {}
+    is_sub = bool(
+        payload.get("thread_source") == "subagent"
+        or (isinstance(source, dict) and "subagent" in source)
+        or payload.get("parent_thread_id")
+        or spawn.get("parent_thread_id")
+    )
+    parent_id = str(
+        payload.get("parent_thread_id")
+        or spawn.get("parent_thread_id")
+        or (payload.get("session_id") if is_sub else "")
+        or ""
+    ).strip()
+    thread_id = str(payload.get("id") or "").strip()
+    if parent_id == thread_id:
+        parent_id = ""
+    return {
+        "is_subagent": is_sub,
+        "parent_session_id": parent_id,
+        "thread_id": thread_id,
+        "nickname": str(payload.get("agent_nickname") or spawn.get("agent_nickname") or "").strip(),
+        "role": str(payload.get("agent_role") or spawn.get("agent_role") or "").strip(),
+    }
+
+
 def _find_codex_rollout(thread_id, codex_home=None, parent_transcript=""):
     if not thread_id or len(thread_id) < 8:
         return ""
@@ -403,6 +458,7 @@ def _ensure_subagent(state, provider, subagent_id, payload, now):
         )
         tasks[key] = {
             "id": f"{provider}-" + agy_tasks._digest(key)[:16],
+            "sessionId": state.get("sessionId") or "",
             "toolCallId": _first_str(payload, "tool_use_id", "toolUseId", "tool_call_id", "call_id"),
             "subagentId": subagent_id,
             "kind": "subagent",
@@ -475,21 +531,49 @@ def apply_event(state, provider, event, payload, now=None):
     elif session_id and root_session and session_id != root_session and _find_task_key(tasks, subagent_id=session_id):
         sub_id = session_id
 
-    if not state.get("v") or (ev == "SessionStart" and not sub_id and session_id and root_session and session_id != root_session):
-        if not sub_id:
-            state.clear()
-            state.update({
-                "v": 1,
-                "provider": provider,
-                "block": os.environ.get("REX_BLOCK", ""),
-                "sessionId": session_id,
-                "transcriptPath": transcript_path if os.path.isabs(transcript_path) else "",
-                "cwd": cwd if os.path.isabs(cwd) else "",
-                "updatedAt": now,
-                "tasks": {},
-            })
-            tasks = state["tasks"]
-            root_session = session_id
+    # For Codex, inspect rollout session_meta when an event arrives with a different session_id
+    # so we can distinguish a subagent of this root session, a subagent of another session, or a new root conversation.
+    if not sub_id and provider == "codex" and session_id and root_session and session_id != root_session:
+        meta = _read_codex_session_meta(transcript_path) if transcript_path else {}
+        if meta.get("is_subagent"):
+            meta_parent = meta.get("parent_session_id") or ""
+            if meta_parent and meta_parent != root_session:
+                return False
+            sub_id = session_id
+            if meta_parent and not parent_session_id:
+                parent_session_id = meta_parent
+
+    # Drop subagent events that explicitly belong to a different root conversation.
+    if sub_id and parent_session_id and root_session and parent_session_id != root_session:
+        return False
+
+    source_reason = _first_str(payload, "source", "reason").lower()
+    is_new_root_session = (
+        not sub_id
+        and (
+            not state.get("v")
+            or (ev == "SessionStart" and (
+                (session_id and root_session and session_id != root_session)
+                or source_reason in ("clear", "new")
+            ))
+            or (ev not in ("Stop", "SessionEnd") and session_id and root_session and session_id != root_session)
+        )
+    )
+
+    if is_new_root_session:
+        state.clear()
+        state.update({
+            "v": 1,
+            "provider": provider,
+            "block": os.environ.get("REX_BLOCK", ""),
+            "sessionId": session_id,
+            "transcriptPath": transcript_path if os.path.isabs(transcript_path) else "",
+            "cwd": cwd if os.path.isabs(cwd) else "",
+            "updatedAt": now,
+            "tasks": {},
+        })
+        tasks = state["tasks"]
+        root_session = session_id
 
     if not state.get("v"):
         state.update({
@@ -694,6 +778,7 @@ def apply_event(state, provider, event, payload, now=None):
             prompt = agy_tasks._clean_multiline(_first_str(tool_input, "prompt", "Prompt", "task", "message", "brief"), agy_tasks.DETAIL_PROMPT_LIMIT)
             tasks[key] = {
                 "id": f"{provider}-" + agy_tasks._digest(key)[:16],
+                "sessionId": root_session,
                 "toolCallId": tool_id,
                 "subagentId": "",
                 "kind": "subagent",
@@ -763,6 +848,7 @@ def apply_event(state, provider, event, payload, now=None):
                             old_item["finishedAt"] = now
                 tasks[key] = {
                     "id": f"{provider}-" + agy_tasks._digest(key)[:16],
+                    "sessionId": root_session,
                     "toolCallId": tool_id,
                     "kind": "command",
                     "label": agy_tasks._clean(desc, 56) or agy_tasks._short_command_label(cmd),
@@ -1120,6 +1206,9 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", 
     seen_prompt = False
     seen_msg_ids = set()
     last_reply_body = ""
+    lifecycle_state = ""
+    completed_at = 0.0
+    parent_session_id = ""
 
     for raw_line in raw_text.splitlines():
         raw_line = raw_line.strip()
@@ -1134,9 +1223,31 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", 
 
         rtype = item.get("type") or ""
         payload = item.get("payload") if isinstance(item.get("payload"), dict) else {}
-        ts = agy_tasks._format_local_time(item.get("timestamp") or "")
+        raw_ts = item.get("timestamp") or ""
+        ts = agy_tasks._format_local_time(raw_ts)
         if ts:
             last_time = ts
+
+        if rtype == "session_meta":
+            source = payload.get("source")
+            spawn = source.get("subagent", {}).get("thread_spawn", {}) if isinstance(source, dict) and isinstance(source.get("subagent"), dict) else {}
+            if not isinstance(spawn, dict):
+                spawn = {}
+            is_sub = bool(
+                payload.get("thread_source") == "subagent"
+                or (isinstance(source, dict) and "subagent" in source)
+                or payload.get("parent_thread_id")
+                or spawn.get("parent_thread_id")
+            )
+            pid_val = str(
+                payload.get("parent_thread_id")
+                or spawn.get("parent_thread_id")
+                or (payload.get("session_id") if is_sub else "")
+                or ""
+            ).strip()
+            if pid_val and pid_val != str(payload.get("id") or "").strip():
+                parent_session_id = pid_val
+            continue
 
         if rtype == "turn_context":
             if isinstance(payload.get("model"), str) and payload["model"].strip():
@@ -1160,6 +1271,17 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", 
             etype = payload.get("type") or ""
             if etype == "task_started":
                 turn_count += 1
+                lifecycle_state = "running"
+                completed_at = 0.0
+            elif etype == "user_message":
+                lifecycle_state = "running"
+                completed_at = 0.0
+            elif etype == "task_complete":
+                lifecycle_state = "done"
+                completed_at = _parse_iso_ts(raw_ts) or completed_at
+            elif etype in ("turn_aborted", "thread_closed", "shutdown_complete"):
+                lifecycle_state = "stopped"
+                completed_at = _parse_iso_ts(raw_ts) or completed_at
             elif etype == "token_count":
                 info = payload.get("info") if isinstance(payload.get("info"), dict) else {}
                 total = info.get("total_token_usage") or info.get("last_token_usage")
@@ -1198,6 +1320,8 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", 
         if rtype == "response_item":
             ptype = payload.get("type") or ""
             if ptype == "reasoning":
+                lifecycle_state = "running"
+                completed_at = 0.0
                 summary_items = payload.get("summary") or []
                 texts = [
                     s.get("text", "") if isinstance(s, dict) else str(s)
@@ -1212,6 +1336,8 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", 
                 if thought:
                     events.append({"time": ts, "kind": "thinking", "text": f"💭 {thought}"})
             elif ptype in ("function_call", "custom_tool_call"):
+                lifecycle_state = "running"
+                completed_at = 0.0
                 tname = str(payload.get("name") or "")
                 raw_args = payload.get("arguments") if ptype == "function_call" else payload.get("input")
                 parsed_args = agy_tasks._decode_arg(raw_args)
@@ -1284,12 +1410,14 @@ def _parse_codex_transcript(raw_text, *, fallback_prompt="", fallback_model="", 
         model=model, prompt=prompt, steps=steps, turn_count=turn_count, tool_count=tool_count,
         latest_context=latest_context, total_output=total_output, last_time=last_time,
         events=events, last_tool_activity=last_tool_activity, last_message_activity=last_message_activity,
+        lifecycle_state=lifecycle_state, completed_at=completed_at, parent_session_id=parent_session_id,
         detail=detail,
     )
 
 
 def _finalize_parsed(*, model, prompt, steps, turn_count, tool_count, latest_context, total_output,
-                     last_time, events, last_tool_activity, last_message_activity, active_tasks=None, detail=False):
+                     last_time, events, last_tool_activity, last_message_activity, active_tasks=None,
+                     lifecycle_state="", completed_at=0.0, parent_session_id="", detail=False):
     max_events = agy_tasks.MAX_DETAIL_TIMELINE_EVENTS if detail else agy_tasks.MAX_TIMELINE_EVENTS
     if len(events) > max_events:
         events = events[-max_events:]
@@ -1349,6 +1477,9 @@ def _finalize_parsed(*, model, prompt, steps, turn_count, tool_count, latest_con
         "lastUpdated": last_time,
         "events": events,
         "text": plain_text,
+        "lifecycleState": lifecycle_state,
+        "completedAt": completed_at,
+        "parentSessionId": parent_session_id,
     }
 
 

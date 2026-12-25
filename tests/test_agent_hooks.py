@@ -577,6 +577,113 @@ class MultiAgentHooksTests(unittest.TestCase):
             self.assertEqual(errors, [])
             self.assertEqual(tasks, [])
 
+    def test_codex_subagent_completion_inferred_from_rollout_and_scoped_to_parent(self):
+        sessions_dir = self.root / "codex-lifecycle"
+        root_id = "01a26a3a-8919-71d1-8111-685195bf3105"
+        other_root_id = "01a26a3a-9999-71d1-8111-685195bf9999"
+        parent_rollout = sessions_dir / f"rollout-2026-12-24-{root_id}.jsonl"
+        self._write_jsonl(parent_rollout, [{"type": "session_meta", "payload": {"id": root_id}}])
+
+        from datetime import datetime, timezone
+        now = agent_hooks.time.time()
+        old_iso = datetime.fromtimestamp(now - 3600, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        recent_iso = datetime.fromtimestamp(now - 10, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+        start_iso = datetime.fromtimestamp(now - 5, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+
+        sub_old = "01a2a874-83d5-7f63-a15b-571b59a5eb8f"
+        sub_recent = "01a2abc2-6229-79c2-a9d9-ae88684e2e52"
+        sub_active = "01a2abc0-d100-7f12-b144-0d2aeafbcf42"
+        sub_foreign = "01a2ffff-0000-7f12-b144-0d2aeafbcfff"
+
+        self._write_jsonl(sessions_dir / f"rollout-2026-12-24-{sub_old}.jsonl", [
+            {"timestamp": old_iso, "type": "session_meta", "payload": {"id": sub_old, "parent_thread_id": root_id, "thread_source": "subagent"}},
+            {"timestamp": old_iso, "type": "event_msg", "payload": {"type": "task_started"}},
+            {"timestamp": old_iso, "type": "event_msg", "payload": {"type": "task_complete"}},
+        ])
+        self._write_jsonl(sessions_dir / f"rollout-2026-12-24-{sub_recent}.jsonl", [
+            {"timestamp": recent_iso, "type": "session_meta", "payload": {"id": sub_recent, "parent_thread_id": root_id, "thread_source": "subagent"}},
+            {"timestamp": recent_iso, "type": "event_msg", "payload": {"type": "task_started"}},
+            {"timestamp": recent_iso, "type": "event_msg", "payload": {"type": "task_complete"}},
+        ])
+        self._write_jsonl(sessions_dir / f"rollout-2026-12-24-{sub_active}.jsonl", [
+            {"timestamp": old_iso, "type": "session_meta", "payload": {"id": sub_active, "parent_thread_id": root_id, "thread_source": "subagent"}},
+            {"timestamp": old_iso, "type": "event_msg", "payload": {"type": "task_complete"}},
+            {"timestamp": start_iso, "type": "event_msg", "payload": {"type": "task_started"}},
+            {"timestamp": start_iso, "type": "response_item", "payload": {"type": "reasoning", "summary": [{"text": "Working on layout"}]}},
+        ])
+        self._write_jsonl(sessions_dir / f"rollout-2026-12-24-{sub_foreign}.jsonl", [
+            {"timestamp": start_iso, "type": "session_meta", "payload": {"id": sub_foreign, "parent_thread_id": other_root_id, "thread_source": "subagent"}},
+            {"timestamp": start_iso, "type": "event_msg", "payload": {"type": "task_started"}},
+        ])
+
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agent_hooks.handle_hook(str(self.state_dir), "codex", "SessionStart", {
+                "session_id": root_id, "transcript_path": str(parent_rollout), "cwd": str(self.root),
+            })
+            for sid, label in [
+                (sub_old, "old-worker"),
+                (sub_recent, "recent-worker"),
+                (sub_active, "active-worker"),
+                (sub_foreign, "foreign-worker"),
+            ]:
+                agent_hooks.handle_hook(str(self.state_dir), "codex", "SubagentStart", {
+                    "session_id": root_id, "agent_id": sid, "label": label,
+                    "agent_transcript_path": str(sessions_dir / f"rollout-2026-12-24-{sid}.jsonl"),
+                })
+
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-codex-lifecycle"),
+                provider="codex", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            _, subs, _ = proj._agent_observations()
+            by_label = {s["label"]: s for s in subs}
+            self.assertNotIn("old-worker", by_label)
+            self.assertNotIn("foreign-worker", by_label)
+            self.assertEqual(by_label["recent-worker"]["state"], "done")
+            self.assertEqual(by_label["active-worker"]["state"], "running")
+
+    def test_subagents_and_running_scoped_to_current_conversation_only(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "SessionStart", {
+                "session_id": "conv-A", "cwd": str(self.root),
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "SubagentStart", {
+                "session_id": "conv-A", "agent_id": "sub-A", "label": "Old Subagent",
+            })
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "PreToolUse", {
+                "session_id": "conv-A", "tool_name": "Bash", "tool_use_id": "bg-A",
+                "tool_input": {"command": "npm run dev", "run_in_background": True},
+            })
+
+            # New conversation starts without SessionStart (directly PreToolUse with new session_id).
+            agent_hooks.handle_hook(str(self.state_dir), "claude", "PreToolUse", {
+                "session_id": "conv-B", "tool_name": "Bash", "tool_use_id": "bg-B",
+                "tool_input": {"command": "pytest -q", "run_in_background": True},
+            })
+
+            # Manually inject a stray task tagged with conv-A to verify ProjectState also filters by sessionId.
+            state_path, _ = agent_hooks.state_file_for(str(self.state_dir), "claude", self.block_id)
+            state = agent_hooks.agy_tasks._read_json(state_path)
+            self.assertEqual(state["sessionId"], "conv-B")
+            self.assertNotIn("sub-sub-A", state["tasks"])
+            self.assertNotIn("bg-A", state["tasks"])
+            state["tasks"]["stray-A"] = {
+                "id": "claude-stray-a", "sessionId": "conv-A", "kind": "command",
+                "label": "stray old command", "command": "sleep 99", "background": True,
+                "state": "running", "startedAt": agent_hooks.time.time(),
+            }
+            agent_hooks.agy_tasks._write_json(state_path, state)
+
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-conv-scope"),
+                provider="claude", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            tasks, subs, _ = proj._agent_observations()
+            self.assertEqual(subs, [])
+            self.assertEqual([t["command"] for t in tasks], ["pytest -q"])
+
 
 if __name__ == "__main__":
     unittest.main()

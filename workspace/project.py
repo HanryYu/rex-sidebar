@@ -2135,6 +2135,9 @@ class ProjectState:
             for raw in hook_state.get("tasks", {}).values():
                 if not isinstance(raw, dict):
                     continue
+                task_session = str(raw.get("sessionId") or "")
+                if parent_conv_id and task_session and task_session != parent_conv_id:
+                    continue
                 kind = raw.get("kind") or "command"
                 raw_state = raw.get("state") or "running"
                 task_id = str(raw.get("id") or "")
@@ -2146,10 +2149,6 @@ class ProjectState:
                 if kind == "subagent":
                     if raw_state != "running" and now - (finished_at or started_at) > agy_tasks.FINISHED_RETENTION_SECONDS:
                         continue
-                    end_at = finished_at if (raw_state != "running" and finished_at) else now
-                    age = max(0.0, end_at - started_at)
-                    elapsed = self._format_elapsed(age)
-                    started = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(started_at))
                     label = _text(raw.get("label") or "Subagent")[:64]
                     subagent_id = _text(raw.get("subagentId") or "")
                     raw_log = raw.get("logFile") or ""
@@ -2162,9 +2161,32 @@ class ProjectState:
                         hook_task=raw,
                         detail=False,
                     )
+                    sub_parent = str(parsed.get("parentSessionId") or "")
+                    if not sub_parent and self.provider == "codex" and resolved_log and os.path.isabs(resolved_log):
+                        sub_parent = agent_hooks._read_codex_session_meta(resolved_log).get("parent_session_id") or ""
+                    if parent_conv_id and sub_parent and sub_parent != parent_conv_id:
+                        continue
+                    effective_state = raw_state
+                    effective_finished_at = finished_at
+                    if raw_state == "running" and parsed.get("lifecycleState") in ("done", "stopped"):
+                        effective_state = parsed["lifecycleState"]
+                        effective_finished_at = float(parsed.get("completedAt") or 0.0)
+                        if not effective_finished_at and resolved_log and os.path.isabs(resolved_log):
+                            try:
+                                effective_finished_at = os.path.getmtime(resolved_log)
+                            except OSError:
+                                effective_finished_at = now
+                        if not effective_finished_at:
+                            effective_finished_at = now
+                    if effective_state != "running" and now - (effective_finished_at or started_at) > agy_tasks.FINISHED_RETENTION_SECONDS:
+                        continue
+                    end_at = effective_finished_at if (effective_state != "running" and effective_finished_at) else now
+                    age = max(0.0, end_at - started_at)
+                    elapsed = self._format_elapsed(age)
+                    started = time.strftime("%a %b %d %H:%M:%S %Y", time.localtime(started_at))
                     steps_done = parsed["stepsDone"]
                     steps_total = parsed["stepsTotal"]
-                    if raw_state == "running":
+                    if effective_state == "running":
                         if steps_total > 0:
                             detail = f"{steps_done}/{steps_total}"
                         else:
@@ -2172,7 +2194,7 @@ class ProjectState:
                         if resolved_log and os.path.isabs(resolved_log):
                             subagent_watch.append(resolved_log)
                     else:
-                        detail = raw_state
+                        detail = effective_state
                     entry = {
                         "id": task_id,
                         "label": label,
@@ -2194,7 +2216,7 @@ class ProjectState:
                         "turnCount": parsed["turnCount"],
                         "toolCount": parsed["toolCount"],
                         "tokens": _text(parsed["tokens"]),
-                        "state": raw_state,
+                        "state": effective_state,
                         "kind": "subagent",
                         "stoppable": False,
                         "transcriptPath": transcript_path,
