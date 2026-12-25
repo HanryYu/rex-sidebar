@@ -85,11 +85,11 @@ local function project_prs(project)
   local out = {}
   if type(project.prs) == "table" and #project.prs > 0 then
     for _, pr in ipairs(project.prs) do
-      if type(pr) == "table" and type(pr.number) == "number" and pr.number > 0 and pr.state ~= "merged" then
+      if type(pr) == "table" and type(pr.number) == "number" and pr.number > 0 then
         out[#out + 1] = pr
       end
     end
-  elseif type(project.pr) == "table" and type(project.pr.number) == "number" and project.pr.number > 0 and project.pr.state ~= "merged" then
+  elseif type(project.pr) == "table" and type(project.pr.number) == "number" and project.pr.number > 0 then
     out[1] = project.pr
   end
   return out
@@ -252,8 +252,9 @@ local function build_rows(snap, collapsed, width, open_menu, pending_script)
     local function add_pr(idx, pr)
       local state = clean(pr.state, true):lower()
       local icon, role, state_label = "●", "good", "Open"
-      if state == "draft" then icon, role, state_label = "○", "warn", "Draft"
-      elseif state == "closed" then icon, role, state_label = "✗", "error", "Closed" end
+      if state == "merged" then icon, role, state_label = "◆", "merged", "Merged"
+      elseif state == "draft" then icon, role, state_label = "◌", "warn", "Draft"
+      elseif state == "closed" then icon, role, state_label = "○", "muted", "Closed" end
       local repo = clean(pr.repo, true)
       local prefix = ((#prs > 1 or (repo ~= "" and repo ~= title)) and repo ~= "") and repo or "PR"
       local checks = type(pr.checks) == "table" and pr.checks or {}

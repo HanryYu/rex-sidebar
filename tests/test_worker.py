@@ -122,9 +122,10 @@ class PreferencesTests(Fixture):
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
         self.assertEqual(upgraded, {
-            "v": 6, "autoShow": ["claude", "opencode", "pi", "agy"],
+            "v": 7, "autoShow": ["claude", "opencode", "pi", "agy"],
             "editor": "zed", "entries": ["changes", "history", "pr"], "historyLimit": "30",
             "defaultExpanded": list(worker.DEFAULT_EXPANDED), "uiMode": "native",
+            "showMergedPrs": False,
         })
         self.assertEqual(worker.read_json(path), upgraded)
         muted = dict(upgraded, autoShow=["opencode", "pi", "agy"])
@@ -137,13 +138,14 @@ class PreferencesTests(Fixture):
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
         self.assertEqual(upgraded, {
-            "v": 6,
+            "v": 7,
             "autoShow": ["claude"],
             "editor": "cursor",
             "entries": ["editor", "changes", "history", "pr", "tasks"],
             "historyLimit": "30",
             "defaultExpanded": list(worker.DEFAULT_EXPANDED),
             "uiMode": "native",
+            "showMergedPrs": False,
         })
         self.assertEqual(worker.read_json(path), upgraded)
         disabled_pr = dict(upgraded, entries=["editor", "changes", "tasks"])
@@ -155,7 +157,8 @@ class PreferencesTests(Fixture):
         previous = {"v": 4, "autoShow": ["claude"], "editor": "ghostty", "entries": ["history"]}
         private_write(path, previous)
         upgraded = worker.read_preferences(self.watcher.state, ensure_file=True)
-        self.assertEqual(upgraded["v"], 6)
+        self.assertEqual(upgraded["v"], 7)
+        self.assertEqual(upgraded["showMergedPrs"], False)
         self.assertEqual(upgraded["editor"], "app:Ghostty")
         self.assertEqual(upgraded["historyLimit"], "30")
         self.assertEqual(upgraded["uiMode"], "native")
@@ -173,6 +176,10 @@ class PreferencesTests(Fixture):
         updated = worker.update_preference(self.watcher.state, "set-expanded", ["history", "pr"])
         self.assertEqual(updated["defaultExpanded"], ["pr", "history"])
         updated = worker.update_preference(self.watcher.state, "toggle-expanded", "history")
+        updated = worker.update_preference(self.watcher.state, "toggle-show-merged-prs", "showMergedPrs")
+        self.assertTrue(updated["showMergedPrs"])
+        updated = worker.update_preference(self.watcher.state, "toggle-show-merged-prs", "showMergedPrs")
+        self.assertFalse(updated["showMergedPrs"])
         self.assertEqual(updated["defaultExpanded"], ["pr"])
         updated = worker.update_preference(self.watcher.state, "set-editor", "app:Grok Build")
         self.assertEqual(updated["editor"], "app:Grok Build")

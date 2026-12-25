@@ -517,6 +517,7 @@ class PullRequestObserver:
         self._bound_prs = {}       # url -> {"url": url, "checkoutRoot": str}
         self._ignored_pr_urls = set()  # PR URLs rejected (e.g. foreign author) in current session
         self._merged_pr_urls = set()   # PR URLs already observed as merged in current session
+        self._merged_entries = {}      # key -> {"summary": ..., "detail": ..., "pr_id": ...}
         self._probed_repos = {}    # repo_root -> float wake_at
         self._hosts_yml_cache = {} # path_str -> (mtime_ns, size, dict[host_lower, login])
         self._viewer_api_cache = {}  # host_lower -> (login, checked_at)
@@ -530,6 +531,7 @@ class PullRequestObserver:
             self._bound_prs = {}
             self._ignored_pr_urls = set()
             self._merged_pr_urls = set()
+            self._merged_entries = {}
             self._probed_repos = {}
             self._by_key = {}
             self._ordered_keys = []
@@ -1008,7 +1010,38 @@ class PullRequestObserver:
             return None, "Unexpected gh pr view payload"
         return raw, None
 
-    def fetch_all(self, targets, env, *, active_key=None, include_details=False, force=False):
+    def _freeze_merged_raw(self, raw, *, checkout_root="", env=None, gh_cwd=None):
+        """Build and cache a frozen merged PR entry without keeping it in active polling."""
+        raw_url = _text(raw.get("url") or "")
+        built = None
+        try:
+            built = self._build_entry(
+                raw,
+                checkout_root=checkout_root,
+                env=env,
+                gh_cwd=gh_cwd,
+                active_key=None,
+                include_details=False,
+                force=False,
+            )
+        except PullRequestError:
+            built = None
+        with self._lock:
+            if raw_url:
+                self._bound_prs.pop(raw_url, None)
+                self._merged_pr_urls.add(raw_url)
+            if built is not None:
+                key = built["summary"]["key"]
+                self._threads_cache.pop(key, None)
+                self._merged_entries[key] = built
+            elif raw_url:
+                rh, ro, rr, rnum = _parse_pr_url(raw_url)
+                rkey = _pr_key(rh, ro, rr, rnum) if (ro and rr and rnum) else ""
+                if rkey:
+                    self._threads_cache.pop(rkey, None)
+        return built
+
+    def fetch_all(self, targets, env, *, active_key=None, include_details=False, force=False, include_merged=False):
         """Fetch session-bound PRs with one-shot repo probes, merge freeze, and backoff."""
         if not isinstance(targets, dict):
             return []
@@ -1101,15 +1134,7 @@ class PullRequestObserver:
                 return
             norm_state = _normalize_state(raw.get("state"), raw.get("isDraft"))
             if norm_state == "merged":
-                raw_url = _text(raw.get("url") or "")
-                if raw_url:
-                    rh, ro, rr, rnum = _parse_pr_url(raw_url)
-                    rkey = _pr_key(rh, ro, rr, rnum) if (ro and rr and rnum) else ""
-                    with self._lock:
-                        self._bound_prs.pop(raw_url, None)
-                        self._merged_pr_urls.add(raw_url)
-                        if rkey:
-                            self._threads_cache.pop(rkey, None)
+                self._freeze_merged_raw(raw, checkout_root=root, env=env, gh_cwd=root)
                 fresh_count += 1
                 return
             if mode == "git_push" and norm_state not in ("open", "draft"):
@@ -1229,14 +1254,10 @@ class PullRequestObserver:
                 continue
             norm_state = _normalize_state(raw.get("state"), raw.get("isDraft"))
             if norm_state == "merged":
-                raw_url = _text(raw.get("url") or "")
                 with self._lock:
                     self._bound_prs.pop(bound_url, None)
                     self._merged_pr_urls.add(bound_url)
-                    if raw_url:
-                        self._bound_prs.pop(raw_url, None)
-                        self._merged_pr_urls.add(raw_url)
-                    self._threads_cache.pop(key, None)
+                self._freeze_merged_raw(raw, checkout_root=bound_root, env=env, gh_cwd=bound_root or gh_cwd)
                 fresh_count += 1
                 continue
 
@@ -1276,6 +1297,20 @@ class PullRequestObserver:
             seen_pr_ids.add(pr_id)
             seen_pr_ids.add(built["pr_id"])
             results_bound.append(built)
+
+        if include_merged:
+            with self._lock:
+                missing_merged_urls = [
+                    u for u in self._merged_pr_urls
+                    if not any((e.get("summary") or {}).get("url") == u for e in self._merged_entries.values())
+                ]
+            for m_url in missing_merged_urls:
+                raw, _ = self._fetch_url_raw(m_url, gh_cwd, env)
+                if raw is None:
+                    continue
+                m_host = _parse_pr_url(raw.get("url") or m_url)[0] or "github.com"
+                if self._is_own_pr(raw, m_host, env) and _normalize_state(raw.get("state"), raw.get("isDraft")) == "merged":
+                    self._freeze_merged_raw(raw, checkout_root="", env=env, gh_cwd=gh_cwd)
 
         # Legacy child_roots support (only when explicitly passed by legacy callers)
         for child_root in child_roots:
@@ -1358,28 +1393,41 @@ class PullRequestObserver:
                     self._last_fingerprint = fp
         return [dict(item["detail"]) for item in ordered]
 
-    def cached_summaries(self):
+    def cached_summaries(self, include_merged=False):
         with self._lock:
             if self._ordered_keys:
-                return [
+                active = [
                     dict(self._by_key[k]["summary"])
                     for k in self._ordered_keys
                     if k in self._by_key and self._by_key[k]["summary"].get("state") != "merged"
                 ]
-            return [
+            else:
+                active = [
+                    dict(entry["summary"])
+                    for entry in self._cache.values()
+                    if isinstance(entry, dict)
+                    and isinstance(entry.get("summary"), dict)
+                    and entry["summary"].get("state") != "merged"
+                ]
+            if not include_merged:
+                return active
+            seen_keys = {s.get("key") for s in active if s.get("key")}
+            merged = [
                 dict(entry["summary"])
-                for entry in self._cache.values()
-                if isinstance(entry, dict)
-                and isinstance(entry.get("summary"), dict)
-                and entry["summary"].get("state") != "merged"
+                for key, entry in self._merged_entries.items()
+                if key not in seen_keys and isinstance(entry.get("summary"), dict)
             ]
+            merged.sort(key=lambda s: (-int(s.get("number") or 0), str(s.get("key") or "")))
+            return active + merged
 
-    def cached_detail_by_key(self, key=None):
+    def cached_detail_by_key(self, key=None, include_merged=False):
         with self._lock:
             if key:
                 entry = self._by_key.get(key)
                 if entry is not None:
                     return dict(entry["detail"])
+                if key in self._merged_entries:
+                    return dict(self._merged_entries[key]["detail"])
                 entry = self._cache.get(key)
                 if entry is not None:
                     return dict(entry["detail"])
@@ -1390,6 +1438,12 @@ class PullRequestObserver:
                 first = self._by_key.get(self._ordered_keys[0])
                 if first is not None:
                     return dict(first["detail"])
+            if include_merged and self._merged_entries:
+                first_key = sorted(
+                    self._merged_entries,
+                    key=lambda k: (-int((self._merged_entries[k].get("summary") or {}).get("number") or 0), k),
+                )[0]
+                return dict(self._merged_entries[first_key]["detail"])
             for entry in self._cache.values():
                 if isinstance(entry, dict) and isinstance(entry.get("detail"), dict):
                     return dict(entry["detail"])

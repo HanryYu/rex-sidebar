@@ -765,10 +765,17 @@ class PullRequestObserverTests(unittest.TestCase):
         }
         with mock.patch.object(pull_request.shutil, "which", return_value="/usr/bin/gh"), \
              mock.patch.object(pull_request.subprocess, "run", side_effect=fake_run):
-            # Initial fetch checks both #42 and #88, immediately drops merged #42, keeps open #88
+            # Initial fetch checks both #42 and #88, hides merged #42 by default, shows open #88
             details = self.observer.fetch_all(targets, self.env)
             self.assertEqual([d["key"] for d in details], ["org/beta#88"])
             self.assertEqual([s["key"] for s in self.observer.cached_summaries()], ["org/beta#88"])
+            # When show_merged is enabled, open #88 comes first and frozen merged #42 appears after it
+            with_merged = self.observer.cached_summaries(include_merged=True)
+            self.assertEqual([(s["key"], s["state"]) for s in with_merged], [
+                ("org/beta#88", "open"),
+                ("org/alpha#42", "merged"),
+            ])
+            self.assertEqual(self.observer.cached_detail_by_key("org/alpha#42")["state"], "merged")
             self.assertEqual(len(polled_urls), 2)
             self.assertEqual(self.observer.poll_interval(), 45.0)
 

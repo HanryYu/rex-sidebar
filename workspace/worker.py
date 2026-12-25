@@ -58,13 +58,14 @@ DEFAULT_EXPANDED = ("pr", "agents", "scripts", "servers", "views")
 UI_MODES = ("native", "tui")
 DEFAULT_UI_MODE = "native"
 DEFAULT_PREFERENCES = {
-    "v": 6,
+    "v": 7,
     "autoShow": list(AGENTS),
     "editor": "auto",
     "entries": list(ENTRIES),
     "historyLimit": "30",
     "defaultExpanded": list(DEFAULT_EXPANDED),
     "uiMode": DEFAULT_UI_MODE,
+    "showMergedPrs": False,
 }
 
 
@@ -484,47 +485,53 @@ def read_preferences(state, *, ensure_file=False):
         version = value.get("v")
         expected = set(DEFAULT_PREFERENCES)
         if version in (1, 2, 3, 4):
-            expected = expected - {"historyLimit", "defaultExpanded", "uiMode"}
+            expected = expected - {"historyLimit", "defaultExpanded", "uiMode", "showMergedPrs"}
         elif version == 5:
-            expected = expected - {"defaultExpanded", "uiMode"}
+            expected = expected - {"defaultExpanded", "uiMode", "showMergedPrs"}
+        elif version == 6:
+            expected = expected - {"showMergedPrs"}
         raw_editor = value.get("editor")
         migrated_editor = "app:Ghostty" if raw_editor == "ghostty" else raw_editor
-        if (set(value) != expected or type(version) is not int or version not in (1, 2, 3, 4, 5, 6)
+        if (set(value) != expected or type(version) is not int or version not in (1, 2, 3, 4, 5, 6, 7)
                 or not is_valid_editor_preference(migrated_editor)
-                or (version in (5, 6) and value["historyLimit"] not in HISTORY_LIMITS)
-                or (version == 6 and (
+                or (version in (5, 6, 7) and value["historyLimit"] not in HISTORY_LIMITS)
+                or (version in (6, 7) and (
                     value["uiMode"] not in UI_MODES
                     or not isinstance(value["defaultExpanded"], list)
                     or any(item not in EXPANDABLE_GROUPS for item in value["defaultExpanded"])
                 ))
+                or (version == 7 and not isinstance(value["showMergedPrs"], bool))
                 or any(not isinstance(value[key], list) or any(item not in choices for item in value[key])
                        for key, choices in (("autoShow", AGENTS), ("entries", ENTRIES)))):
             raise ValueError("Invalid sidebar settings: " + str(state / PREFERENCES_NAME))
-        changed = version in (1, 2, 3, 4, 5) or migrated_editor != raw_editor
+        changed = version in (1, 2, 3, 4, 5, 6) or migrated_editor != raw_editor
         limit = DEFAULT_PREFERENCES["historyLimit"]
         expanded = list(DEFAULT_EXPANDED)
         ui_mode = DEFAULT_UI_MODE
+        show_merged_prs = False
         if version == 1:
             # Enable newly supported agents and entries without resetting any existing choice.
             enabled_agents = set(value["autoShow"]).union(ADDED_IN_PREFERENCES_V2)
-            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
-                         defaultExpanded=expanded, uiMode=ui_mode,
+            value = dict(value, v=7, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode, showMergedPrs=show_merged_prs,
                          autoShow=[agent for agent in AGENTS if agent in enabled_agents],
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 2:
-            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
-                         defaultExpanded=expanded, uiMode=ui_mode,
+            value = dict(value, v=7, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode, showMergedPrs=show_merged_prs,
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V3 + ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 3:
-            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
-                         defaultExpanded=expanded, uiMode=ui_mode,
+            value = dict(value, v=7, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode, showMergedPrs=show_merged_prs,
                          entries=_selected_entries(value["entries"], ADDED_ENTRIES_IN_PREFERENCES_V4))
         elif version == 4:
-            value = dict(value, v=6, editor=migrated_editor, historyLimit=limit,
-                         defaultExpanded=expanded, uiMode=ui_mode)
+            value = dict(value, v=7, editor=migrated_editor, historyLimit=limit,
+                         defaultExpanded=expanded, uiMode=ui_mode, showMergedPrs=show_merged_prs)
         elif version == 5:
-            value = dict(value, v=6, editor=migrated_editor,
-                         defaultExpanded=expanded, uiMode=ui_mode)
+            value = dict(value, v=7, editor=migrated_editor,
+                         defaultExpanded=expanded, uiMode=ui_mode, showMergedPrs=show_merged_prs)
+        elif version == 6:
+            value = dict(value, v=7, editor=migrated_editor, showMergedPrs=show_merged_prs)
         elif migrated_editor != raw_editor:
             value = dict(value, editor=migrated_editor)
     # The interactive editor also reads this file directly. Persist under its lock.
@@ -544,6 +551,8 @@ def update_preference(state, kind, item):
             current = dict(previous, historyLimit=item)
         elif kind == "set-ui-mode" and item in UI_MODES:
             current = dict(previous, uiMode=item)
+        elif kind == "toggle-show-merged-prs":
+            current = dict(previous, showMergedPrs=not bool(previous.get("showMergedPrs", False)))
         elif ((kind == "toggle-auto" and item in AGENTS)
               or (kind == "toggle-entry" and item in ENTRIES)
               or (kind == "toggle-expanded" and item in EXPANDABLE_GROUPS)):
@@ -876,9 +885,14 @@ class ProjectSlot:
         project = self.project
         if kind == "refresh":
             prefs = self.preferences
-            snapshot = project.refresh(prefs["editor"], int(prefs["historyLimit"]))
+            snapshot = project.refresh(
+                prefs["editor"],
+                int(prefs["historyLimit"]),
+                show_merged_prs=bool(prefs.get("showMergedPrs", False)),
+            )
             snapshot["entries"] = prefs["entries"]
             snapshot["defaultExpanded"] = list(prefs.get("defaultExpanded", DEFAULT_EXPANDED))
+            snapshot["showMergedPrs"] = bool(prefs.get("showMergedPrs", False))
             return snapshot
         if kind == "diff":
             return project.diff()
@@ -1506,9 +1520,10 @@ class Watcher:
                     slot.pr_key = req_id
                 slot.project.reset_pull_request_backoff()
                 branch = slot.snapshot.get("branch", "")
-                summaries = slot.project.cached_pull_request_summaries()
+                show_merged = bool(slot.preferences.get("showMergedPrs", False))
+                summaries = slot.project.cached_pull_request_summaries(include_merged=show_merged)
                 lookup = slot.pr_key or (branch if branch not in ("", "detached") else None)
-                cached = slot.project.cached_pull_request_detail(lookup)
+                cached = slot.project.cached_pull_request_detail(lookup, include_merged=show_merged)
                 has_targets = slot.project.has_pr_targets()
                 if cached is not None:
                     if cached.get("key"):
@@ -1522,7 +1537,7 @@ class Watcher:
                         slot.pr_force = False
                         slot.pr_future = self.pr_pool.submit(
                             slot.project.poll_pull_request,
-                            active_key=slot.pr_key, include_details=True, force=False)
+                            active_key=slot.pr_key, include_details=True, force=False, include_merged=show_merged)
                 else:
                     if not has_targets:
                         slot.pr_token = None
@@ -1534,7 +1549,7 @@ class Watcher:
                         slot.pr_force = True
                         slot.pr_future = self.pr_pool.submit(
                             slot.project.poll_pull_request,
-                            active_key=slot.pr_key, include_details=True, force=True)
+                            active_key=slot.pr_key, include_details=True, force=True, include_merged=show_merged)
                     else:
                         slot.pr_force = True
                 return
@@ -1543,8 +1558,9 @@ class Watcher:
                 if slot.pr_token is None or not isinstance(req_id, str) or not req_id:
                     raise ValueError("invalid pr selection")
                 slot.pr_key = req_id
-                summaries = slot.project.cached_pull_request_summaries()
-                cached = slot.project.cached_pull_request_detail(slot.pr_key)
+                show_merged = bool(slot.preferences.get("showMergedPrs", False))
+                summaries = slot.project.cached_pull_request_summaries(include_merged=show_merged)
+                cached = slot.project.cached_pull_request_detail(slot.pr_key, include_merged=show_merged)
                 if cached is not None:
                     self.emit({"type": "response", "root": root, "event": {
                         "type": "pr", "prToken": slot.pr_token, "pr": cached,
@@ -1555,7 +1571,7 @@ class Watcher:
                     slot.pr_force = False
                     slot.pr_future = self.pr_pool.submit(
                         slot.project.poll_pull_request,
-                        active_key=slot.pr_key, include_details=True, force=False)
+                        active_key=slot.pr_key, include_details=True, force=False, include_merged=show_merged)
                 return
             if action == "close-pr":
                 if type(request.get("prToken")) is not int or request["prToken"] < 1:
@@ -1582,7 +1598,8 @@ class Watcher:
                     slot.pr_future = self.pr_pool.submit(
                         slot.project.poll_pull_request,
                         active_key=slot.pr_key,
-                        include_details=(slot.pr_token is not None), force=True)
+                        include_details=(slot.pr_token is not None), force=True,
+                        include_merged=bool(slot.preferences.get("showMergedPrs", False)))
                 else:
                     slot.pr_force = True
                 return
@@ -1658,13 +1675,14 @@ class Watcher:
                 slot.pr_last_fetch_at = now
                 try:
                     detail = pr_future.result()
-                    summaries = slot.project.cached_pull_request_summaries()
+                    show_merged = bool(slot.preferences.get("showMergedPrs", False))
+                    summaries = slot.project.cached_pull_request_summaries(include_merged=show_merged)
                     summary_digest = json.dumps(summaries, sort_keys=True, ensure_ascii=False) if summaries else None
                     if summary_digest != slot.pr_summary_digest:
                         slot.pr_summary_digest = summary_digest
                         slot.refresh_soon(0)
                     if detail is None and summaries:
-                        detail = slot.project.cached_pull_request_detail(slot.pr_key)
+                        detail = slot.project.cached_pull_request_detail(slot.pr_key, include_merged=show_merged)
                     if slot.pr_token is not None:
                         if detail is not None:
                             if detail.get("key"):
@@ -1711,6 +1729,7 @@ class Watcher:
                         active_key=slot.pr_key,
                         include_details=(slot.pr_token is not None),
                         force=False,
+                        include_merged=bool(slot.preferences.get("showMergedPrs", False)),
                     )
                 elif slot.pr_summary_digest is not None:
                     slot.pr_summary_digest = None

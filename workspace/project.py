@@ -2928,7 +2928,7 @@ class ProjectState:
             cache.checked_at, cache.expires_at = now, time.monotonic() + 1
             return cache.value
 
-    def refresh(self, preferred_editor="auto", history_limit=None):
+    def refresh(self, preferred_editor="auto", history_limit=None, show_merged_prs=False):
         if history_limit not in self.HISTORY_CHOICES:
             history_limit = self.HISTORY_LIMIT
         with self._lock:
@@ -2954,7 +2954,7 @@ class ProjectState:
         else:
             snapshot["cwdMissing"] = True
             errors.append("工作目录不存在: " + _text(self.cwd))
-        prs = self._pr.cached_summaries()
+        prs = self._pr.cached_summaries(include_merged=show_merged_prs)
         if prs:
             snapshot["prs"] = prs
             snapshot["pr"] = prs[0]
@@ -3026,7 +3026,7 @@ class ProjectState:
             return True
         return False
 
-    def poll_pull_request(self, branch="", head="", *, git_ok=False, active_key=None, include_details=False, force=False):
+    def poll_pull_request(self, branch="", head="", *, git_ok=False, active_key=None, include_details=False, force=False, include_merged=False):
         try:
             targets = self.pr_targets(git_ok, branch)
             self._pr.fetch_all(
@@ -3035,19 +3035,20 @@ class ProjectState:
                 active_key=active_key,
                 include_details=include_details,
                 force=force,
+                include_merged=include_merged,
             )
-            return self._pr.cached_detail_by_key(active_key or (branch if branch else None))
+            return self._pr.cached_detail_by_key(active_key or (branch if branch else None), include_merged=include_merged)
         except pull_request.PullRequestError as error:
             raise ProjectError(str(error)) from error
 
     def reset_pull_request_backoff(self):
         self._pr.reset_backoff()
 
-    def cached_pull_request_detail(self, branch_or_key=None):
-        return self._pr.cached_detail_by_key(branch_or_key)
+    def cached_pull_request_detail(self, branch_or_key=None, include_merged=False):
+        return self._pr.cached_detail_by_key(branch_or_key, include_merged=include_merged)
 
-    def cached_pull_request_summaries(self):
-        return self._pr.cached_summaries()
+    def cached_pull_request_summaries(self, include_merged=False):
+        return self._pr.cached_summaries(include_merged=include_merged)
 
     def pull_request_poll_interval(self, branch=None, detail_open=False):
         return self._pr.poll_interval(branch, detail_open=detail_open)

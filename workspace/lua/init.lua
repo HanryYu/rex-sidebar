@@ -279,6 +279,11 @@ return function(options)
                     title = "History length",
                     subtitle = history_limit .. " commits",
                 },
+                {
+                    id = "showMergedPrs",
+                    title = "Show merged PRs",
+                    subtitle = prefs.showMergedPrs and "Showing open & merged PRs (open first)" or "Open & draft PRs only (hiding merged)",
+                },
             }
             if info and info.found then
                 menu[#menu + 1] = {
@@ -529,6 +534,17 @@ return function(options)
                     if type(saved.preferences) == "table" then prefs = saved.preferences else prefs.historyLimit = chosen end
                     last_result = {action = "set-history-limit", id = chosen}
                 end
+            elseif section == "showMergedPrs" then
+                local saved = exec_json(command("prefs", "--module", module, "--state-dir", state_dir, "--set"), {
+                    stdin = rex.json.encode({type = "toggle-show-merged-prs", id = "showMergedPrs"}),
+                    timeout = 5,
+                })
+                if type(saved.preferences) == "table" then
+                    prefs = saved.preferences
+                else
+                    prefs.showMergedPrs = not prefs.showMergedPrs
+                end
+                last_result = {action = "toggle-show-merged-prs", value = prefs.showMergedPrs}
             elseif section == "width" then
                 local items = {}
                 for _, pct in ipairs({15, 18, 20, 22, 25, 28, 30, 35}) do

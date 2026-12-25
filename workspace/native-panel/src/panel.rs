@@ -745,6 +745,13 @@ impl Panel {
             rows.add(format!("{marker} {label}"), if checked { Role::Accent } else { Role::Text }, format!("defaultExpanded:{id}"),
                 Some(Action::id("toggle-expanded", id)), None);
         }
+        rows.plain("", Role::Text, "gap:pullRequests");
+        let show_merged = self.snapshot.get("showMergedPrs").and_then(Value::as_bool).unwrap_or(false);
+        let hdr = rows.add("7  Pull requests", Role::Heading, "pullRequests", None, Some(if show_merged { "Show merged".to_owned() } else { "Open only".to_owned() }));
+        hdr.detail_role = Role::Accent;
+        let merged_marker = if show_merged { "☑" } else { "☐" };
+        rows.add(format!("{merged_marker} Show merged PRs"), if show_merged { Role::Accent } else { Role::Text }, "pullRequests:showMergedPrs",
+            Some(Action::id("toggle-show-merged-prs", "showMergedPrs")), None);
         rows.0
     }
 
@@ -1302,7 +1309,7 @@ impl Panel {
     fn footer(&self) -> String {
         if !self.notice.is_empty() { return self.notice.clone(); }
         if self.input_kind.is_some() { return String::new(); }
-        if self.settings { return "↑↓ Move · ↵ Toggle · 1-6 Jump · Esc Close".into(); }
+        if self.settings { return "↑↓ Move · ↵ Toggle · 1-7 Jump · Esc Close".into(); }
         if self.focus.as_ref().is_some_and(|a| a.kind == "open-editor-choice") {
             let room = self.footer_settings_slot().map_or(self.width, |(_, start, _)| start.saturating_sub(1));
             return if room >= 31 { "↵ Open  d Set default  Esc Close" }
@@ -1531,14 +1538,15 @@ impl Panel {
         self.keyboard = true;
         match event.code {
             KeyCode::Char('q') => return self.close_action(),
-            KeyCode::Char(c @ '1'..='6') if self.settings => {
+            KeyCode::Char(c @ '1'..='7') if self.settings => {
                 let target_id = match c {
                     '1' => "autoShow",
                     '2' => "editor",
                     '3' => "entries",
                     '4' => "historyLimit",
                     '5' => "uiMode",
-                    _ => "defaultExpanded",
+                    '6' => "defaultExpanded",
+                    _ => "pullRequests",
                 };
                 if let Some(hdr_idx) = self.rows.iter().position(|r| r.identity == target_id) {
                     if let Some((item_idx, row)) = self.rows.iter().enumerate().skip(hdr_idx + 1).find(|(_, r)| r.action.is_some()) {
