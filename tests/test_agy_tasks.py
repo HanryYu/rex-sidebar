@@ -827,6 +827,61 @@ class AgyTasksHookTests(unittest.TestCase):
                 followup_ev = next(ev for ev in snap["events"] if ev["kind"] == "message")
                 self.assertIn("2. Confirm Rust tests.", followup_ev["text"])
 
+    def test_stale_orphaned_background_commands_without_live_pid_are_filtered(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agy_tasks.handle_hook(str(self.state_dir), "SessionStart", self._payload())
+            state_path, _ = agy_tasks.state_file_for(str(self.state_dir), self.block_id)
+            state = agy_tasks._read_json(state_path)
+            now = agy_tasks.time.time()
+
+            stale_log = self.root / "stale-bg.log"
+            stale_log.write_text("old output\n", encoding="utf-8")
+            os.utime(stale_log, (now - 3600, now - 3600))
+
+            fresh_log = self.root / "fresh-bg.log"
+            fresh_log.write_text("active output\n", encoding="utf-8")
+            os.utime(fresh_log, (now - 5, now - 5))
+
+            state["tasks"] = {
+                "dead-bg": {
+                    "id": "agy-dead-bg", "kind": "command", "label": "Start Stage stack",
+                    "command": "node start-stage.mjs", "cwd": str(self.root),
+                    "logFile": str(stale_log), "background": True, "state": "running",
+                    "startedAt": now - 3600,
+                },
+                "active-log-bg": {
+                    "id": "agy-active-log-bg", "kind": "command", "label": "Active log task",
+                    "command": "node active-log.mjs", "cwd": str(self.root),
+                    "logFile": str(fresh_log), "background": True, "state": "running",
+                    "startedAt": now - 300,
+                },
+                "live-pid-bg": {
+                    "id": "agy-live-pid-bg", "kind": "command", "label": "Live daemon",
+                    "command": "node live-daemon.mjs", "cwd": str(self.root),
+                    "logFile": str(stale_log), "background": True, "state": "running",
+                    "startedAt": now - 7200,
+                },
+            }
+            agy_tasks._write_json(state_path, state)
+
+            uid = os.getuid()
+            ps_out = (
+                f"100 1 {uid} 02:00:00 Thu Dec 24 08:00:00 2026 /opt/homebrew/bin/agy\n"
+                f"250 100 {uid} 02:00:00 Thu Dec 24 08:00:00 2026 node live-daemon.mjs\n"
+            ).encode("utf-8")
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-stale-bg"),
+                provider="agy", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, ps_out, b"")):
+                tasks, _, errors = proj._agent_observations()
+            self.assertEqual(errors, [])
+            labels = {t["label"] for t in tasks}
+            self.assertNotIn("Start Stage stack", labels)
+            self.assertIn("Active log task", labels)
+            self.assertIn("Live daemon", labels)
+
 
 if __name__ == "__main__":
     unittest.main()

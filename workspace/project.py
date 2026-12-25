@@ -2245,12 +2245,25 @@ class ProjectState:
                         elapsed = _text(info["etime"])
                         stoppable = True
                         mapping[task_id] = {"pid": matched_pid, "start": info["start"], "label": label}
-                if kind == "command" and pid is None and not raw.get("background"):
-                    # Drop phantom non-background command tasks that missed PostToolUse and have no live OS process.
-                    if self.provider != "agy":
-                        continue
-                    if not raw.get("logFile") and age > 30.0:
-                        continue
+                if kind == "command" and pid is None:
+                    if not raw.get("background"):
+                        # Drop phantom non-background command tasks that missed PostToolUse and have no live OS process.
+                        if self.provider != "agy":
+                            continue
+                        if not raw.get("logFile") and age > 30.0:
+                            continue
+                    # Drop stale orphaned/dead command tasks (including background commands from prior runs)
+                    # that have no live OS process and whose log has stopped updating.
+                    if age > 60.0:
+                        log_path = raw.get("logFile") or ""
+                        log_active = False
+                        if log_path and os.path.isabs(log_path):
+                            try:
+                                log_active = (now - os.path.getmtime(log_path)) <= 60.0
+                            except OSError:
+                                log_active = False
+                        if not log_active:
+                            continue
                 if kind == "schedule":
                     detail = "cron" if raw.get("cron") else "timer"
                 elif kind == "workflow":
