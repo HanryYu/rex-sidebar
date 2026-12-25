@@ -11,6 +11,7 @@ from pathlib import Path
 import platform
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -761,7 +762,34 @@ def locations(args, current):
     return paths
 
 
+def _restart_lua_block_plugin(config_path):
+    """Stop the running rex_sidebar_block.lua sidecar so `rex config reload` spawns it fresh."""
+    plugin_file = str(Path(config_path).parent / "rex_sidebar_block.lua")
+    try:
+        res = subprocess.run(["ps", "-eo", "pid=,uid=,args="], capture_output=True, text=True, timeout=5)
+        if res.returncode != 0:
+            return
+        my_uid = os.getuid()
+        for line in res.stdout.splitlines():
+            parts = line.strip().split(None, 2)
+            if len(parts) < 3:
+                continue
+            try:
+                pid, uid = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            args = parts[2]
+            if uid == my_uid and "lua-plugin" in args and plugin_file in args:
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except OSError:
+                    pass
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def reload_rex(paths):
+    _restart_lua_block_plugin(paths["config"])
     run([paths["rex"], "config", "reload", "--autostart=false"], timeout=30)
 
 
