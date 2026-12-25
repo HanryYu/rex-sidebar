@@ -433,3 +433,88 @@ fn multi_pr_header_repo_fullname_footer_hint_and_wrap_around_switching() {
     assert_eq!(single.key(KeyCode::Char('p')), None);
     assert_eq!(single.key(KeyCode::Char('P')), None);
 }
+
+#[test]
+fn left_right_keys_and_horizontal_scroll_switch_tabs() {
+    let mut f = Fixture::new(110, 26, sample_pr());
+    assert!(f.screen().contains("Description"));
+    assert!(f.lines().last().unwrap().contains("←→/1-3 Tab"));
+
+    // Right / 'l' advances Overview -> Checks -> Comments -> Overview.
+    f.key(KeyCode::Right);
+    assert!(f.screen().contains("Workflow"));
+    f.key(KeyCode::Char('l'));
+    assert!(f.screen().contains("[Unresolved]"));
+    f.key(KeyCode::Right);
+    assert!(f.screen().contains("Description"));
+
+    // Left / 'h' cycles backward Overview -> Comments -> Checks -> Overview.
+    f.key(KeyCode::Left);
+    assert!(f.screen().contains("[Unresolved]"));
+    f.key(KeyCode::Char('h'));
+    assert!(f.screen().contains("Workflow"));
+    f.key(KeyCode::Left);
+    assert!(f.screen().contains("Description"));
+
+    // Horizontal trackpad scroll switches one tab and debounces immediate repeat.
+    let scroll_right = Event::Mouse(MouseEvent {
+        row: 10,
+        column: 50,
+        kind: MouseEventKind::ScrollRight,
+        modifiers: KeyModifiers::NONE,
+    });
+    f.event(scroll_right.clone());
+    assert!(f.screen().contains("Workflow"));
+    // Immediate second ScrollRight within debounce window stays on Checks.
+    f.event(scroll_right);
+    assert!(f.screen().contains("Workflow"));
+}
+
+#[test]
+fn pr_comments_and_description_render_markdown_and_strip_html() {
+    let mut snap = sample_pr();
+    snap["pr"]["body"] = json!(
+        "<!-- auto-generated-header -->\n\
+         ## Summary\n\
+         <p>Updates <b>PKCE</b> and <a href=\"https://example.com/auth\">auth flow</a> &amp; <code>token</code>.</p>\n\
+         - [x] Verified tests"
+    );
+    snap["pr"]["threads"][0]["comments"][0]["body"] = json!(
+        "<!-- coderabbit-meta -->\n\
+         <details>\n\
+         <summary>Review finding</summary>\n\
+         <p>Avoid <code>unwrap()</code> in <a href=\"https://example.com\">src/pr.rs</a> &mdash; return an error.</p>\n\
+         > [!WARNING]\n\
+         > Panics on malformed input.\n\
+         ```diff\n\
+         -let x = v.unwrap();\n\
+         +let x = v?;\n\
+         ```\n\
+         </details>"
+    );
+
+    let mut f = Fixture::new(110, 32, snap);
+    let overview = f.screen();
+    assert!(!overview.contains("<!--"));
+    assert!(!overview.contains("<p>"));
+    assert!(!overview.contains("<b>"));
+    assert!(!overview.contains("&amp;"));
+    assert!(overview.contains("Summary"));
+    assert!(overview.contains("Updates PKCE and auth flow & token."));
+    assert!(overview.contains("☑ Verified tests"));
+
+    // Switch to Comments tab and verify HTML + Markdown rendering.
+    f.key(KeyCode::Char('3'));
+    let comments = f.screen();
+    assert!(!comments.contains("<!--"));
+    assert!(!comments.contains("<details>"));
+    assert!(!comments.contains("<summary>"));
+    assert!(!comments.contains("<code>"));
+    assert!(!comments.contains("<a href"));
+    assert!(!comments.contains("&mdash;"));
+    assert!(comments.contains("▸ Review finding"));
+    assert!(comments.contains("Avoid unwrap() in src/pr.rs — return an error."));
+    assert!(comments.contains("Warning"));
+    assert!(comments.contains("Panics on malformed input."));
+    assert!(comments.contains("+let x = v?;"));
+}

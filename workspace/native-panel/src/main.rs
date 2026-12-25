@@ -4,6 +4,7 @@ mod diff;
 mod diff_content;
 #[cfg(test)]
 mod diff_tests;
+mod markdown;
 mod palette;
 mod panel;
 #[cfg(test)]

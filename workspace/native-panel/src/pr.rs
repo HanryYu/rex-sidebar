@@ -1,12 +1,16 @@
+use std::time::{Duration, Instant};
+
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseButton, MouseEventKind};
 use ratatui::{layout::Rect, style::{Color, Modifier, Style}, Frame};
 use serde_json::{json, Value};
 use unicode_width::UnicodeWidthStr;
 
+use crate::markdown;
 use crate::text::{clean, fit, wrap};
 
 const NULL: Value = Value::Null;
 const HEADER_ROWS: usize = 4;
+const HSCROLL_DEBOUNCE: Duration = Duration::from_millis(280);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Role {
@@ -20,6 +24,7 @@ enum Role {
     Merged,
     Heading,
     Project,
+    Md(markdown::MdStyle),
 }
 
 impl Role {
@@ -36,6 +41,7 @@ impl Role {
             Self::Heading => base.add_modifier(Modifier::BOLD),
             Self::Project => base.fg(Color::Indexed(6)).add_modifier(Modifier::BOLD),
             Self::Selected => base.add_modifier(Modifier::REVERSED),
+            Self::Md(md) => md.style(),
         }
     }
 }
@@ -82,6 +88,17 @@ fn padded(value: &str, width: usize) -> String {
 
 fn append(rows: &mut Vec<Row>, text: &str, width: usize, role: Role) {
     rows.extend(wrap(text, width).into_iter().map(|line| Row::plain(line, role)));
+}
+
+fn append_markdown(rows: &mut Vec<Row>, text: &str, width: usize) {
+    for line in markdown::render(text, width) {
+        let parts = line
+            .spans
+            .into_iter()
+            .map(|span| Part { text: span.text, role: Role::Md(span.style) })
+            .collect();
+        rows.push(Row { parts });
+    }
 }
 
 fn property<'a>(value: &'a Value, key: &str) -> &'a Value {
@@ -201,6 +218,7 @@ pub struct PrView {
     tab_spans: [(usize, usize); 3],
     held_tab: Option<Tab>,
     held_rail: Option<usize>,
+    last_hscroll: Option<Instant>,
     dirty: bool,
     cached_pane: usize,
     body_rows: Vec<Row>,
@@ -235,6 +253,7 @@ impl PrView {
             tab_spans: [(0, 0); 3],
             held_tab: None,
             held_rail: None,
+            last_hscroll: None,
             dirty: true,
             cached_pane: 0,
             body_rows: Vec::new(),
@@ -877,7 +896,7 @@ impl PrView {
         if body.trim().is_empty() {
             append(&mut rows, "No description provided.", width, Role::Muted);
         } else {
-            append(&mut rows, &body, width, Role::Text);
+            append_markdown(&mut rows, &body, width);
         }
 
         rows
@@ -1043,7 +1062,7 @@ impl PrView {
                         if body.trim().is_empty() {
                             append(&mut rows, "(empty comment)", pane, Role::Muted);
                         } else {
-                            append(&mut rows, &body, pane, Role::Text);
+                            append_markdown(&mut rows, &body, pane);
                         }
                     }
                 }
@@ -1088,7 +1107,7 @@ impl PrView {
                 if body.trim().is_empty() {
                     append(&mut rows, "No comment body.", pane, Role::Muted);
                 } else {
-                    append(&mut rows, &body, pane, Role::Text);
+                    append_markdown(&mut rows, &body, pane);
                 }
             }
         }
@@ -1223,7 +1242,7 @@ impl PrView {
         }
         let wide = width >= 64;
         let mut hints: Vec<&str> = Vec::new();
-        hints.push(if wide { "1-3 Tab" } else { "1-3" });
+        hints.push(if wide { "←→/1-3 Tab" } else { "←→/1-3" });
         if self.prs.len() > 1 {
             hints.push(if wide { "p Next PR" } else { "p PR" });
         }
@@ -1447,6 +1466,8 @@ impl PrView {
                     KeyCode::Char('1') => { self.set_tab(Tab::Overview); return None; }
                     KeyCode::Char('2') => { self.set_tab(Tab::Checks); return None; }
                     KeyCode::Char('3') => { self.set_tab(Tab::Comments); return None; }
+                    KeyCode::Left | KeyCode::Char('h') => { self.set_tab(self.tab.prev()); return None; }
+                    KeyCode::Right | KeyCode::Char('l') => { self.set_tab(self.tab.next()); return None; }
                     KeyCode::BackTab => { self.set_tab(self.tab.prev()); return None; }
                     KeyCode::Tab if key.modifiers.contains(KeyModifiers::SHIFT) => {
                         self.set_tab(self.tab.prev());
@@ -1602,6 +1623,22 @@ impl PrView {
                     MouseEventKind::Drag(_) => {
                         self.held_tab = None;
                         self.held_rail = None;
+                    }
+                    MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
+                        self.held_tab = None;
+                        self.held_rail = None;
+                        let now = Instant::now();
+                        if self.last_hscroll.is_none_or(|t| now.duration_since(t) >= HSCROLL_DEBOUNCE) {
+                            self.last_hscroll = Some(now);
+                            let target = match (mouse.kind, self.tab) {
+                                (MouseEventKind::ScrollRight, Tab::Overview) => Tab::Checks,
+                                (MouseEventKind::ScrollRight, Tab::Checks) => Tab::Comments,
+                                (MouseEventKind::ScrollLeft, Tab::Comments) => Tab::Checks,
+                                (MouseEventKind::ScrollLeft, Tab::Checks) => Tab::Overview,
+                                (_, cur) => cur,
+                            };
+                            self.set_tab(target);
+                        }
                     }
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                         self.held_tab = None;
