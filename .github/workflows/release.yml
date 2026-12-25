@@ -17,19 +17,24 @@ jobs:
         include:
           - os: macos-14
             arch: arm64
-          - os: macos-13
+            target: aarch64-apple-darwin
+          - os: macos-14
             arch: x86_64
+            target: x86_64-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
 
       - name: Build rex-workspace-panel (${{ matrix.arch }})
         run: |
-          cargo build --release --locked --manifest-path workspace/native-panel/Cargo.toml
-          cp workspace/native-panel/target/release/rex-workspace-panel "rex-workspace-panel-darwin-${{ matrix.arch }}"
+          cargo build --release --locked --target "${{ matrix.target }}" --manifest-path workspace/native-panel/Cargo.toml
+          cp "workspace/native-panel/target/${{ matrix.target }}/release/rex-workspace-panel" "rex-workspace-panel-darwin-${{ matrix.arch }}"
           chmod +x "rex-workspace-panel-darwin-${{ matrix.arch }}"
+          file "rex-workspace-panel-darwin-${{ matrix.arch }}"
 
       - uses: actions/upload-artifact@v4
         with:
