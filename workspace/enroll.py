@@ -500,8 +500,37 @@ def publish(scan, session, anchor, owner, provider, environment):
     name = f"rsv-{os.getuid()}-{owner['pid']}-{digest(anchor)[:10]}"
     root = scan / name
     # A native launcher may have created its directory but not yet root.json.
-    # Never replace that publication, including native OMP's external /tmp root.
-    if os.path.lexists(root) or os.path.lexists(LEGACY_SOURCE_PARENT / name):
+    # Never replace an external /tmp native OMP root.
+    if os.path.lexists(LEGACY_SOURCE_PARENT / name):
+        return None
+    if os.path.lexists(root):
+        # If the same live agent block moved to a different Rex session, re-home
+        # its root.json to the new session so the watcher can reopen the sidebar.
+        try:
+            existing = read_json(private_directory(root) / "root.json")
+        except (OSError, ValueError, TypeError):
+            return None
+        if (existing.get("pid") == owner["pid"]
+                and existing.get("anchor") == anchor
+                and not existing.get("closed")
+                and existing.get("session") != session):
+            updated = dict(existing, session=session)
+            updated_main = dict(existing.get("main") or {}, cwd=owner["cwd"])
+            updated["main"] = updated_main
+            fd, temporary = tempfile.mkstemp(prefix=".rehome-", dir=root)
+            try:
+                with os.fdopen(fd, "w") as stream:
+                    os.fchmod(stream.fileno(), 0o600)
+                    json.dump(updated, stream, ensure_ascii=False)
+                    stream.write("\n")
+                os.replace(temporary, root / "root.json")
+            except OSError:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                return None
+            return root
         return None
     identity = str(uuid.uuid4())
     config = environment.get("XDG_CONFIG_HOME") or str(Path.home() / ".config")

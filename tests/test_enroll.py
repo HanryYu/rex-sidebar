@@ -779,6 +779,20 @@ class Enrollment(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "changed during inspection"):
                 enroll.verified_interactive(owner, "codex")
 
+    def test_publish_rehomes_existing_source_when_block_moves_to_another_rex_session(self):
+        first_root = enroll.publish(self.scan, SESSION, ANCHOR, self.owner, "agy", self.environment)
+        self.assertIsNotNone(first_root)
+        first_source = worker.read_json(first_root / "root.json")
+        self.assertEqual(first_source["session"], SESSION)
+
+        new_session = "session:01a2a633-2f70-771a-9a6e-e3f60bfcd02d"
+        rehomed = enroll.publish(self.scan, new_session, ANCHOR, self.owner, "agy", self.environment)
+        self.assertEqual(rehomed, first_root)
+        updated = worker.read_json(first_root / "root.json")
+        self.assertEqual(updated["session"], new_session)
+        self.assertEqual(updated["anchor"], ANCHOR)
+        self.assertEqual(updated["sessionId"], first_source["sessionId"])
+
 
 if __name__ == "__main__":
     unittest.main()
