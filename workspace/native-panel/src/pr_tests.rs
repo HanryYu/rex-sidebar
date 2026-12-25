@@ -518,3 +518,42 @@ fn pr_comments_and_description_render_markdown_and_strip_html() {
     assert!(comments.contains("Panics on malformed input."));
     assert!(comments.contains("+let x = v?;"));
 }
+
+#[test]
+fn github_style_action_pills_overview_links_and_continuous_comments_feed() {
+    let mut f = Fixture::new(110, 34, sample_pr());
+
+    // Row 2 has clickable GitHub-style action pills on the right.
+    let tab_row = f.lines()[2].clone();
+    assert!(tab_row.contains("[f Fix]"));
+    assert!(tab_row.contains("[c Address]"));
+    assert!(tab_row.contains("[o Open]"));
+
+    let open_col = tab_row[..tab_row.find("[o Open]").unwrap()].chars().count() as u16 + 2;
+    assert_eq!(f.click_at(2, open_col), Some(json!({"type": "open-pr-url"})));
+
+    let fix_col = tab_row[..tab_row.find("[f Fix]").unwrap()].chars().count() as u16 + 2;
+    assert_eq!(f.click_at(2, fix_col), Some(json!({"type": "draft-pr", "intent": "fix-checks"})));
+
+    // Clicking a failing check preview row in Overview jumps straight to Checks tab.
+    let lines = f.lines();
+    let check_row = lines.iter().position(|l| l.contains("✗ cargo test")).unwrap() as u16;
+    assert_eq!(f.click_at(check_row, 6), None);
+    assert!(f.screen().contains("1 test failed in pr_tests"));
+
+    // Go back to Overview and click the unresolved thread preview row -> jumps to Comments.
+    f.key(KeyCode::Char('1'));
+    let lines = f.lines();
+    let thread_row = lines.iter().position(|l| l.contains("src/pr.rs:88 (@bob)")).unwrap() as u16;
+    assert_eq!(f.click_at(thread_row, 8), None);
+    let comments_screen = f.screen();
+    // Continuous GitHub-style timeline renders both the first thread and subsequent items in one stream.
+    assert!(comments_screen.contains("src/pr.rs:88"));
+    assert!(comments_screen.contains("src/panel.rs:410"));
+    assert!(comments_screen.contains("Looks good!"));
+
+    // Medium width (80 cols) keeps the left TOC rail visible.
+    f.terminal.backend_mut().resize(80, 26);
+    f.redraw();
+    assert!(f.screen().contains("│"));
+}

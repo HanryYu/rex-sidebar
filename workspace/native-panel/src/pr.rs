@@ -188,6 +188,21 @@ enum CommentSource {
     Conversation(usize),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeaderAction {
+    Open,
+    Refresh,
+    Copy,
+    Fix,
+    Address,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OverviewTarget {
+    Check(usize),
+    Comment(usize),
+}
+
 pub struct PrView {
     pr: Value,
     prs: Vec<Value>,
@@ -196,17 +211,20 @@ pub struct PrView {
     notice: String,
     notice_error: bool,
     tab: Tab,
-    // Overview scroll
+    // Overview scroll & clickable links
     overview_top: usize,
+    overview_links: Vec<(usize, OverviewTarget)>,
     // Checks state
     check_selected: usize,
     check_rail_start: usize,
     check_top: usize,
-    // Comments state
+    // Comments state (continuous GitHub-style timeline)
     unresolved_only: bool,
     comment_selected: usize,
     comment_rail_start: usize,
     comment_top: usize,
+    comment_offsets: Vec<usize>,
+    pending_comment_jump: bool,
     // Layout / cache
     origin: (u16, u16),
     width: usize,
@@ -216,7 +234,9 @@ pub struct PrView {
     rail_width: usize,
     rail_height: usize,
     tab_spans: [(usize, usize); 3],
+    action_spans: Vec<(usize, usize, HeaderAction)>,
     held_tab: Option<Tab>,
+    held_action: Option<HeaderAction>,
     held_rail: Option<usize>,
     last_hscroll: Option<Instant>,
     dirty: bool,
@@ -236,6 +256,7 @@ impl PrView {
             notice_error: false,
             tab: Tab::Overview,
             overview_top: 0,
+            overview_links: Vec::new(),
             check_selected: 0,
             check_rail_start: 0,
             check_top: 0,
@@ -243,6 +264,8 @@ impl PrView {
             comment_selected: 0,
             comment_rail_start: 0,
             comment_top: 0,
+            comment_offsets: Vec::new(),
+            pending_comment_jump: false,
             origin: (0, 0),
             width: 0,
             height: 0,
@@ -251,7 +274,9 @@ impl PrView {
             rail_width: 0,
             rail_height: 0,
             tab_spans: [(0, 0); 3],
+            action_spans: Vec::new(),
             held_tab: None,
+            held_action: None,
             held_rail: None,
             last_hscroll: None,
             dirty: true,
@@ -524,13 +549,35 @@ impl PrView {
         if len == 0 { return; }
         let target = index.min(len - 1);
         self.comment_selected = target;
-        self.comment_top = 0;
+        if let Some(&offset) = self.comment_offsets.get(target) {
+            self.comment_top = offset;
+            self.pending_comment_jump = false;
+        } else {
+            self.comment_top = 0;
+            self.pending_comment_jump = true;
+        }
         if target < self.comment_rail_start {
             self.comment_rail_start = target;
         } else if self.rail_height > 0 && target >= self.comment_rail_start + self.rail_height {
             self.comment_rail_start = target - self.rail_height + 1;
         }
         self.dirty = true;
+    }
+
+    fn sync_comment_selection_from_scroll(&mut self) {
+        if self.tab != Tab::Comments || self.comment_offsets.is_empty() {
+            return;
+        }
+        let anchor = self.comment_top.saturating_add(1);
+        let idx = self
+            .comment_offsets
+            .iter()
+            .rposition(|&off| off <= anchor)
+            .unwrap_or(0);
+        if idx != self.comment_selected {
+            self.comment_selected = idx;
+            self.dirty = true;
+        }
     }
 
     fn current_top_mut(&mut self) -> &mut usize {
@@ -557,6 +604,9 @@ impl PrView {
         let max = self.maximum();
         let top = self.current_top_mut();
         *top = top.saturating_add_signed(delta).min(max);
+        if self.tab == Tab::Comments {
+            self.sync_comment_selection_from_scroll();
+        }
     }
 
     fn build_header(&mut self, width: usize) -> Vec<Row> {
@@ -674,6 +724,7 @@ impl PrView {
         let mut tab_parts = vec![Part { text: " ".into(), role: Role::Muted }];
         let mut col = 1usize;
         self.tab_spans = [(0, 0); 3];
+        self.action_spans.clear();
         for (i, label) in tab_labels.iter().enumerate() {
             if i > 0 {
                 tab_parts.push(Part { text: " ".into(), role: Role::Muted });
@@ -690,6 +741,46 @@ impl PrView {
                 role: if active { Role::Selected } else { Role::Muted },
             });
         }
+
+        // Right-aligned GitHub-style clickable action pills when width permits
+        if self.has_pr() {
+            let mut pills: Vec<(&str, Role, HeaderAction)> = Vec::new();
+            if self.has_failed_checks() || self.is_conflicting() {
+                pills.push(("[f Fix]", Role::Error, HeaderAction::Fix));
+            }
+            if self.has_review_feedback() {
+                pills.push(("[c Address]", Role::Warn, HeaderAction::Address));
+            }
+            pills.push(("[o Open]", Role::Accent, HeaderAction::Open));
+            pills.push(("[r Refresh]", Role::Muted, HeaderAction::Refresh));
+            pills.push(("[y Copy]", Role::Muted, HeaderAction::Copy));
+
+            let mut chosen: Vec<(&str, Role, HeaderAction)> = Vec::new();
+            let mut pills_w = 0usize;
+            for pill in pills {
+                let add_w = pill.0.width() + usize::from(!chosen.is_empty());
+                if col + 2 + pills_w + add_w <= width {
+                    chosen.push(pill);
+                    pills_w += add_w;
+                }
+            }
+            if !chosen.is_empty() {
+                let pad = width.saturating_sub(col + pills_w);
+                tab_parts.push(Part { text: " ".repeat(pad), role: Role::Muted });
+                col += pad;
+                for (idx, (label, role, act)) in chosen.into_iter().enumerate() {
+                    if idx > 0 {
+                        tab_parts.push(Part { text: " ".into(), role: Role::Muted });
+                        col += 1;
+                    }
+                    let start = col;
+                    let w = label.width();
+                    self.action_spans.push((start, (start + w).min(width), act));
+                    col += w;
+                    tab_parts.push(Part { text: label.to_owned(), role });
+                }
+            }
+        }
         header.push(Row { parts: tab_parts });
 
         // Row 3: Divider
@@ -697,7 +788,8 @@ impl PrView {
         header
     }
 
-    fn build_overview(&self, width: usize) -> Vec<Row> {
+    fn build_overview(&mut self, width: usize) -> Vec<Row> {
+        let mut links = Vec::new();
         let mut rows = Vec::new();
         let pr_error = field(&self.pr, "error", false);
         if !pr_error.is_empty() {
@@ -837,15 +929,16 @@ impl PrView {
             append(&mut rows, &format!("Checks     {}", summary.join(" · ")), width, role);
 
             let items = self.check_items();
-            let mut preview: Vec<(&Value, CheckStatus)> = items
+            let mut preview: Vec<(usize, &Value, CheckStatus)> = items
                 .iter()
-                .filter_map(|&item| {
+                .enumerate()
+                .filter_map(|(orig_idx, &item)| {
                     let st = CheckStatus::from_value(item);
-                    matches!(st, CheckStatus::Fail | CheckStatus::Pending).then_some((item, st))
+                    matches!(st, CheckStatus::Fail | CheckStatus::Pending).then_some((orig_idx, item, st))
                 })
                 .collect();
-            preview.sort_by_key(|(_, st)| if *st == CheckStatus::Fail { 0 } else { 1 });
-            for (item, st) in preview.into_iter().take(5) {
+            preview.sort_by_key(|(_, _, st)| if *st == CheckStatus::Fail { 0 } else { 1 });
+            for (orig_idx, item, st) in preview.into_iter().take(5) {
                 let (icon, role) = st.icon();
                 let name = field(item, "name", true);
                 let workflow = field(item, "workflow", true);
@@ -854,22 +947,27 @@ impl PrView {
                 } else {
                     format!("  {icon} {name} ({workflow})")
                 };
+                let start_row = rows.len();
                 append(&mut rows, &line, width, role);
+                for r in start_row..rows.len() {
+                    links.push((r, OverviewTarget::Check(orig_idx)));
+                }
             }
         } else {
             append(&mut rows, "Checks     None", width, Role::Muted);
         }
 
-        // Unresolved review threads preview (top 5)
-        let unresolved_threads: Vec<&Value> = self
+        // Unresolved review threads preview (top 5, clickable to jump to Comments)
+        let unresolved_threads: Vec<(usize, &Value)> = self
             .threads()
             .into_iter()
-            .filter(|t| t["isResolved"].as_bool() != Some(true))
+            .enumerate()
+            .filter(|(_, t)| t["isResolved"].as_bool() != Some(true))
             .collect();
         if !unresolved_threads.is_empty() {
             rows.push(Row::empty());
             rows.push(Row::plain("Unresolved threads", Role::Heading));
-            for thread in unresolved_threads.into_iter().take(5) {
+            for (t_idx, thread) in unresolved_threads.into_iter().take(5) {
                 let path = field(thread, "path", true);
                 let line_num = thread["line"].as_u64().or_else(|| thread["originalLine"].as_u64());
                 let loc = match line_num {
@@ -885,7 +983,11 @@ impl PrView {
                 } else {
                     format!("  ● {loc} (@{first_author})")
                 };
+                let start_row = rows.len();
                 append(&mut rows, &label, width, Role::Accent);
+                for r in start_row..rows.len() {
+                    links.push((r, OverviewTarget::Comment(t_idx)));
+                }
             }
         }
 
@@ -899,6 +1001,7 @@ impl PrView {
             append_markdown(&mut rows, &body, width);
         }
 
+        self.overview_links = links;
         rows
     }
 
@@ -969,9 +1072,11 @@ impl PrView {
         rows
     }
 
-    fn build_comment_detail(&self, pane: usize, narrow: bool) -> Vec<Row> {
+    fn build_comment_detail(&mut self, pane: usize, narrow: bool) -> Vec<Row> {
+        let mut offsets = Vec::new();
         let items = self.filtered_comments();
         if items.is_empty() {
+            self.comment_offsets.clear();
             let msg = if self.unresolved_only && (!self.threads().is_empty() || !self.conversation().is_empty()) {
                 "No unresolved review threads. Press u to show all comments."
             } else {
@@ -979,138 +1084,156 @@ impl PrView {
             };
             return wrap(msg, pane).into_iter().map(|l| Row::plain(l, Role::Muted)).collect();
         }
-        let idx = self.comment_selected.min(items.len() - 1);
-        let source = items[idx];
+        let selected_idx = self.comment_selected.min(items.len() - 1);
         let mut rows = Vec::new();
 
         if narrow {
             let filter_tag = if self.unresolved_only { " · unresolved only" } else { "" };
             rows.push(Row::plain(
-                fit(&format!("Item {}/{}{filter_tag}", idx + 1, items.len()), pane).into_owned(),
+                fit(&format!("Item {}/{}{filter_tag}", selected_idx + 1, items.len()), pane).into_owned(),
                 Role::Muted,
             ));
         }
 
-        match source {
-            CommentSource::Thread(t_idx) => {
-                let threads = self.threads();
-                let Some(thread) = threads.get(t_idx) else { return rows; };
-                let path = field(thread, "path", true);
-                let line_num = thread["line"].as_u64().or_else(|| thread["originalLine"].as_u64());
-                let loc = match line_num {
-                    Some(n) if n > 0 => format!("{path}:{n}"),
-                    _ => if path.is_empty() { "Inline thread".to_owned() } else { path },
-                };
-                let resolved = thread["isResolved"].as_bool() == Some(true);
-                let outdated = thread["isOutdated"].as_bool() == Some(true);
+        let threads = self.threads();
+        let conv = self.conversation();
+        let divider_w = pane.min(64);
 
-                let mut header_parts = vec![
-                    Part { text: loc, role: Role::Heading },
-                    Part { text: " ".into(), role: Role::Muted },
-                    Part {
-                        text: if resolved { "[Resolved]".into() } else { "[Unresolved]".into() },
-                        role: if resolved { Role::Good } else { Role::Error },
-                    },
-                ];
-                if outdated {
-                    header_parts.push(Part { text: " (Outdated)".into(), role: Role::Muted });
-                }
-                rows.push(Row { parts: header_parts });
-
-                let hunk = field(thread, "diffHunk", false);
-                if !hunk.is_empty() {
-                    rows.push(Row::empty());
-                    let all_lines: Vec<&str> = hunk.lines().collect();
-                    let start = all_lines.len().saturating_sub(8);
-                    for line in &all_lines[start..] {
-                        let role = if line.starts_with("@@") {
-                            Role::Accent
-                        } else if line.starts_with('+') {
-                            Role::Good
-                        } else if line.starts_with('-') {
-                            Role::Error
-                        } else {
-                            Role::Muted
-                        };
-                        append(&mut rows, line, pane, role);
-                    }
-                }
-
-                let comments: Vec<&Value> = records(property(thread, "comments")).collect();
-                if comments.is_empty() {
-                    rows.push(Row::empty());
-                    rows.push(Row::plain("No comment body.", Role::Muted));
-                } else {
-                    for comment in comments {
-                        rows.push(Row::empty());
-                        let author = author_of(comment);
-                        let time = time_of(comment);
-                        let mut meta = Vec::new();
-                        if !author.is_empty() {
-                            meta.push(Part { text: format!("@{author}"), role: Role::Accent });
-                        }
-                        if !time.is_empty() {
-                            if !meta.is_empty() {
-                                meta.push(Part { text: " · ".into(), role: Role::Muted });
-                            }
-                            meta.push(Part { text: time, role: Role::Muted });
-                        }
-                        if !meta.is_empty() {
-                            rows.push(Row { parts: meta });
-                        }
-                        let body = field(comment, "body", false);
-                        if body.trim().is_empty() {
-                            append(&mut rows, "(empty comment)", pane, Role::Muted);
-                        } else {
-                            append_markdown(&mut rows, &body, pane);
-                        }
-                    }
-                }
-            }
-            CommentSource::Conversation(c_idx) => {
-                let conv = self.conversation();
-                let Some(item) = conv.get(c_idx) else { return rows; };
-                let author = author_of(item);
-                let kind = item["kind"].as_str().unwrap_or("comment");
-                let state_label = {
-                    let raw = field(item, "stateLabel", true);
-                    if !raw.is_empty() {
-                        raw
-                    } else {
-                        match kind {
-                            "review_approved" => "Approved".to_owned(),
-                            "review_changes_requested" => "Changes requested".to_owned(),
-                            "review_commented" => "Reviewed".to_owned(),
-                            _ => "Comment".to_owned(),
-                        }
-                    }
-                };
-                let state_role = match kind {
-                    "review_changes_requested" => Role::Error,
-                    "review_approved" => Role::Good,
-                    _ => Role::Muted,
-                };
-                let time = time_of(item);
-                let mut meta = Vec::new();
-                if !author.is_empty() {
-                    meta.push(Part { text: format!("@{author}"), role: Role::Accent });
-                    meta.push(Part { text: " · ".into(), role: Role::Muted });
-                }
-                meta.push(Part { text: state_label, role: state_role });
-                if !time.is_empty() {
-                    meta.push(Part { text: " · ".into(), role: Role::Muted });
-                    meta.push(Part { text: time, role: Role::Muted });
-                }
-                rows.push(Row { parts: meta });
+        for (item_idx, source) in items.iter().copied().enumerate() {
+            if item_idx > 0 {
                 rows.push(Row::empty());
-                let body = field(item, "body", false);
-                if body.trim().is_empty() {
-                    append(&mut rows, "No comment body.", pane, Role::Muted);
-                } else {
-                    append_markdown(&mut rows, &body, pane);
+                rows.push(Row::plain("─".repeat(divider_w), Role::Muted));
+                rows.push(Row::empty());
+            }
+            offsets.push(rows.len());
+            let is_active = item_idx == selected_idx;
+            let lead = if is_active {
+                Part { text: "▌ ".into(), role: Role::Accent }
+            } else {
+                Part { text: "  ".into(), role: Role::Muted }
+            };
+
+            match source {
+                CommentSource::Thread(t_idx) => {
+                    let Some(thread) = threads.get(t_idx) else { continue; };
+                    let path = field(thread, "path", true);
+                    let line_num = thread["line"].as_u64().or_else(|| thread["originalLine"].as_u64());
+                    let loc = match line_num {
+                        Some(n) if n > 0 => format!("{path}:{n}"),
+                        _ => if path.is_empty() { "Inline thread".to_owned() } else { path },
+                    };
+                    let resolved = thread["isResolved"].as_bool() == Some(true);
+                    let outdated = thread["isOutdated"].as_bool() == Some(true);
+
+                    let mut header_parts = vec![
+                        lead,
+                        Part { text: loc, role: Role::Heading },
+                        Part { text: " ".into(), role: Role::Muted },
+                        Part {
+                            text: if resolved { "[Resolved]".into() } else { "[Unresolved]".into() },
+                            role: if resolved { Role::Good } else { Role::Error },
+                        },
+                    ];
+                    if outdated {
+                        header_parts.push(Part { text: " (Outdated)".into(), role: Role::Muted });
+                    }
+                    rows.push(Row { parts: header_parts });
+
+                    let hunk = field(thread, "diffHunk", false);
+                    if !hunk.is_empty() {
+                        rows.push(Row::empty());
+                        let all_lines: Vec<&str> = hunk.lines().collect();
+                        let start = all_lines.len().saturating_sub(8);
+                        for line in &all_lines[start..] {
+                            let role = if line.starts_with("@@") {
+                                Role::Accent
+                            } else if line.starts_with('+') {
+                                Role::Good
+                            } else if line.starts_with('-') {
+                                Role::Error
+                            } else {
+                                Role::Muted
+                            };
+                            append(&mut rows, line, pane, role);
+                        }
+                    }
+
+                    let comments: Vec<&Value> = records(property(thread, "comments")).collect();
+                    if comments.is_empty() {
+                        rows.push(Row::empty());
+                        rows.push(Row::plain("No comment body.", Role::Muted));
+                    } else {
+                        for comment in comments {
+                            rows.push(Row::empty());
+                            let author = author_of(comment);
+                            let time = time_of(comment);
+                            let mut meta = Vec::new();
+                            if !author.is_empty() {
+                                meta.push(Part { text: format!("@{author}"), role: Role::Accent });
+                            }
+                            if !time.is_empty() {
+                                if !meta.is_empty() {
+                                    meta.push(Part { text: " · ".into(), role: Role::Muted });
+                                }
+                                meta.push(Part { text: time, role: Role::Muted });
+                            }
+                            if !meta.is_empty() {
+                                rows.push(Row { parts: meta });
+                            }
+                            let body = field(comment, "body", false);
+                            if body.trim().is_empty() {
+                                append(&mut rows, "(empty comment)", pane, Role::Muted);
+                            } else {
+                                append_markdown(&mut rows, &body, pane);
+                            }
+                        }
+                    }
+                }
+                CommentSource::Conversation(c_idx) => {
+                    let Some(item) = conv.get(c_idx) else { continue; };
+                    let author = author_of(item);
+                    let kind = item["kind"].as_str().unwrap_or("comment");
+                    let state_label = {
+                        let raw = field(item, "stateLabel", true);
+                        if !raw.is_empty() {
+                            raw
+                        } else {
+                            match kind {
+                                "review_approved" => "Approved".to_owned(),
+                                "review_changes_requested" => "Changes requested".to_owned(),
+                                "review_commented" => "Reviewed".to_owned(),
+                                _ => "Comment".to_owned(),
+                            }
+                        }
+                    };
+                    let state_role = match kind {
+                        "review_changes_requested" => Role::Error,
+                        "review_approved" => Role::Good,
+                        _ => Role::Muted,
+                    };
+                    let time = time_of(item);
+                    let mut meta = vec![lead];
+                    if !author.is_empty() {
+                        meta.push(Part { text: format!("@{author}"), role: Role::Accent });
+                        meta.push(Part { text: " · ".into(), role: Role::Muted });
+                    }
+                    meta.push(Part { text: state_label, role: state_role });
+                    if !time.is_empty() {
+                        meta.push(Part { text: " · ".into(), role: Role::Muted });
+                        meta.push(Part { text: time, role: Role::Muted });
+                    }
+                    rows.push(Row { parts: meta });
+                    rows.push(Row::empty());
+                    let body = field(item, "body", false);
+                    if body.trim().is_empty() {
+                        append(&mut rows, "No comment body.", pane, Role::Muted);
+                    } else {
+                        append_markdown(&mut rows, &body, pane);
+                    }
                 }
             }
         }
+        self.comment_offsets = offsets;
         rows
     }
 
@@ -1311,13 +1434,30 @@ impl PrView {
         self.page = height.saturating_sub(self.body_top + usize::from(footer));
 
         let rail_items = self.rail_len();
-        self.rail_width = if self.tab != Tab::Overview && width >= 96 && rail_items > 0 && self.page >= 4 {
-            34.min(width / 3)
+        self.rail_width = if self.tab != Tab::Overview && width >= 76 && rail_items > 0 && self.page >= 4 {
+            let cap = if width >= 96 { 34 } else { 26 };
+            cap.min(width / 3)
         } else {
             0
         };
         self.rail_height = if self.rail_width > 0 { self.page } else { 0 };
         let pane = width.saturating_sub(if self.rail_width > 0 { self.rail_width + 2 } else { 0 }).max(1);
+
+        if self.dirty || self.cached_pane != pane {
+            self.cached_pane = pane;
+            self.dirty = false;
+            self.body_rows = match self.tab {
+                Tab::Overview => self.build_overview(pane),
+                Tab::Checks => self.build_check_detail(pane, self.rail_width == 0),
+                Tab::Comments => self.build_comment_detail(pane, self.rail_width == 0),
+            };
+            if self.tab == Tab::Comments && self.pending_comment_jump {
+                self.pending_comment_jump = false;
+                if let Some(&off) = self.comment_offsets.get(self.comment_selected) {
+                    self.comment_top = off;
+                }
+            }
+        }
 
         if self.rail_height > 0 {
             match self.tab {
@@ -1339,16 +1479,6 @@ impl PrView {
                 }
                 Tab::Overview => {}
             }
-        }
-
-        if self.dirty || self.cached_pane != pane {
-            self.cached_pane = pane;
-            self.dirty = false;
-            self.body_rows = match self.tab {
-                Tab::Overview => self.build_overview(pane),
-                Tab::Checks => self.build_check_detail(pane, self.rail_width == 0),
-                Tab::Comments => self.build_comment_detail(pane, self.rail_width == 0),
-            };
         }
 
         let max = self.maximum();
@@ -1446,6 +1576,52 @@ impl PrView {
             }
         }
         None
+    }
+
+    fn action_at(&self, local_x: usize, local_y: usize) -> Option<HeaderAction> {
+        if local_y != 2 { return None; }
+        for &(start, end, act) in &self.action_spans {
+            if local_x >= start && local_x < end {
+                return Some(act);
+            }
+        }
+        None
+    }
+
+    fn run_header_action(&mut self, action: HeaderAction) -> Option<Value> {
+        match action {
+            HeaderAction::Open => Some(self.open_selected_action()),
+            HeaderAction::Refresh => {
+                self.notice = "Refreshing PR…".to_owned();
+                self.notice_error = false;
+                Some(json!({"type": "refresh-pr"}))
+            }
+            HeaderAction::Copy => {
+                if let Some(text) = self.copy_current_tab_text() {
+                    self.pending_copy = Some(text);
+                    self.notice = "Copied to clipboard".to_owned();
+                    self.notice_error = false;
+                }
+                None
+            }
+            HeaderAction::Fix => {
+                if self.has_failed_checks() {
+                    Some(json!({"type": "draft-pr", "intent": "fix-checks"}))
+                } else if self.is_conflicting() {
+                    Some(json!({"type": "draft-pr", "intent": "resolve-conflicts"}))
+                } else {
+                    None
+                }
+            }
+            HeaderAction::Address => {
+                if self.tab == Tab::Comments {
+                    if let Some(id) = self.selected_comment_id() {
+                        return Some(json!({"type": "draft-pr", "intent": "address-thread", "id": id}));
+                    }
+                }
+                Some(json!({"type": "draft-pr", "intent": "address-all-comments"}))
+            }
+        }
     }
 
     pub fn event(&mut self, event: Event) -> Option<Value> {
@@ -1589,6 +1765,7 @@ impl PrView {
                 let x = usize::from(mouse.column - self.origin.0);
                 let y = usize::from(mouse.row - self.origin.1);
                 let tab_hit = self.tab_at(x, y);
+                let action_hit = self.action_at(x, y);
                 let row = y.checked_sub(self.body_top);
                 let in_rail = self.rail_width > 0
                     && x < self.rail_width
@@ -1603,14 +1780,22 @@ impl PrView {
                 match mouse.kind {
                     MouseEventKind::Down(MouseButton::Left) => {
                         self.held_tab = tab_hit;
+                        self.held_action = action_hit;
                         self.held_rail = rail_index;
                     }
                     MouseEventKind::Up(MouseButton::Left) => {
                         let held_tab = self.held_tab.take();
+                        let held_action = self.held_action.take();
                         let held_rail = self.held_rail.take();
                         if let Some(tab) = tab_hit.filter(|t| Some(*t) == held_tab) {
                             self.set_tab(tab);
                             return None;
+                        }
+                        if let Some(act) = action_hit.filter(|a| Some(*a) == held_action) {
+                            return self.run_header_action(act);
+                        }
+                        if y == 0 && self.prs.len() > 1 {
+                            return self.cycle_pr(1);
                         }
                         if let Some(idx) = rail_index.filter(|i| Some(*i) == held_rail && *i < self.rail_len()) {
                             match self.tab {
@@ -1618,10 +1803,46 @@ impl PrView {
                                 Tab::Comments => self.select_comment(idx),
                                 Tab::Overview => {}
                             }
+                            return None;
+                        }
+                        // Clicking body rows in Overview jumps to check/comment; in Comments selects that card.
+                        if !in_rail {
+                            if let Some(r) = row.filter(|&r| r < self.page) {
+                                let abs_row = self.current_top() + r;
+                                match self.tab {
+                                    Tab::Overview => {
+                                        if let Some(&(_, target)) = self.overview_links.iter().find(|&&(lr, _)| lr == abs_row) {
+                                            match target {
+                                                OverviewTarget::Check(ci) => {
+                                                    self.set_tab(Tab::Checks);
+                                                    self.select_check(ci);
+                                                }
+                                                OverviewTarget::Comment(ti) => {
+                                                    self.unresolved_only = false;
+                                                    self.set_tab(Tab::Comments);
+                                                    if let Some(pos) = self.filtered_comments().iter().position(|c| *c == CommentSource::Thread(ti)) {
+                                                        self.select_comment(pos);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Tab::Comments => {
+                                        if let Some(idx) = self.comment_offsets.iter().rposition(|&off| off <= abs_row) {
+                                            if idx != self.comment_selected {
+                                                self.comment_selected = idx;
+                                                self.dirty = true;
+                                            }
+                                        }
+                                    }
+                                    Tab::Checks => {}
+                                }
+                            }
                         }
                     }
                     MouseEventKind::Drag(_) => {
                         self.held_tab = None;
+                        self.held_action = None;
                         self.held_rail = None;
                     }
                     MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
