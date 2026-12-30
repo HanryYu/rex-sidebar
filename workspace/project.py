@@ -1823,7 +1823,8 @@ class ProjectState:
         lower_args = args.lower()
         if any(marker in lower_args for marker in (
                 "/.gemini/config/plugins/", "/.codex/plugins/", "/.codex/packages/", "/.claude/plugins/",
-                "/cua_node/", "/mcp.mjs", "/mcp.js", "/mcp.ts", "/mcp/server", "-mcp/", "_mcp/",
+                "/.openviking/", "/cua_node/", "/mcp.mjs", "/mcp.js", "/mcp.ts", "/mcp-proxy",
+                "/mcp/server", "/servers/mcp-", "-mcp/", "_mcp/",
                 "--listen grpc+stdio://",
                 "xcodebuildmcp", "chrome-devtools-mcp", "review-mcp", "@modelcontextprotocol",
                 "rex-workspace/scripts/server.py")):
@@ -2265,6 +2266,10 @@ class ProjectState:
                         if not log_active:
                             continue
                 if kind == "schedule":
+                    if not raw.get("cron") and not raw.get("isDaemon"):
+                        dur = raw.get("durationSeconds")
+                        if isinstance(dur, (int, float)) and dur > 0 and age > float(dur) + 15.0:
+                            continue
                     detail = "cron" if raw.get("cron") else "timer"
                 elif kind == "workflow":
                     detail = "workflow"

@@ -1398,6 +1398,15 @@ def reconcile_transcript(state, records=None, now=None):
                 lower = content.lower()
                 if task.get("kind") == "schedule" and task.get("isDaemon"):
                     continue
+                if task.get("kind") == "schedule" and not task.get("cron"):
+                    # A one-shot timer delivers its prompt (or cancellation) once and never fires again.
+                    if any(word in lower for word in ("cancelled", "canceled", "killed", "stopped")):
+                        task["state"] = "stopped"
+                    else:
+                        task["state"] = "done"
+                    task["finishedAt"] = now
+                    changed = True
+                    continue
                 if task.get("kind") == "schedule" and task.get("cron") and "stopped" not in lower and "finished" not in lower and "cancelled" not in lower:
                     continue
                 if any(word in lower for word in ("finished", "completed", "exited", "cancelled", "canceled", "killed", "stopped", "terminated", "failed")):
@@ -1428,6 +1437,22 @@ def reconcile_transcript(state, records=None, now=None):
                         task["state"] = "done"
                     task["finishedAt"] = now
                     changed = True
+
+    # Retire expired one-shot schedule timers whose firing notice fell outside the transcript tail.
+    for task in tasks.values():
+        if (
+            isinstance(task, dict)
+            and task.get("kind") == "schedule"
+            and task.get("state") == "running"
+            and not task.get("cron")
+            and not task.get("isDaemon")
+        ):
+            dur = task.get("durationSeconds")
+            started_at = float(task.get("startedAt") or 0)
+            if isinstance(dur, (int, float)) and dur > 0 and started_at > 0 and (now - started_at) > float(dur) + 15.0:
+                task["state"] = "done"
+                task["finishedAt"] = started_at + float(dur)
+                changed = True
 
     if _discover_subagents_from_transcript(state, records, by_subagent_id, now):
         changed = True

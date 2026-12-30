@@ -882,6 +882,58 @@ class AgyTasksHookTests(unittest.TestCase):
             self.assertIn("Active log task", labels)
             self.assertIn("Live daemon", labels)
 
+    def test_one_shot_schedule_timers_retire_on_fire_or_expiry_and_mcp_proxy_is_filtered(self):
+        with mock.patch.dict(os.environ, {"REX_BLOCK": self.block_id}):
+            agy_tasks.handle_hook(str(self.state_dir), "SessionStart", self._payload())
+            state_path, _ = agy_tasks.state_file_for(str(self.state_dir), self.block_id)
+            state = agy_tasks._read_json(state_path)
+            now = agy_tasks.time.time()
+
+            # 1. Fired one-shot timer (Chinese prompt without English "finished" keyword).
+            # 2. Expired one-shot timer (fired before transcript tail window).
+            # 3. Active one-shot timer (still ticking).
+            state["tasks"] = {
+                "timer-fired": {
+                    "id": "agy-timer-fired", "kind": "schedule", "taskId": f"{self.conv_id}/task-10",
+                    "label": "timer 90s · 检查完成状态", "durationSeconds": 90, "cron": "",
+                    "isDaemon": False, "state": "running", "startedAt": now - 40,
+                },
+                "timer-expired": {
+                    "id": "agy-timer-expired", "kind": "schedule", "taskId": f"{self.conv_id}/task-11",
+                    "label": "timer 45s · 过期检查", "durationSeconds": 45, "cron": "",
+                    "isDaemon": False, "state": "running", "startedAt": now - 300,
+                },
+                "timer-active": {
+                    "id": "agy-timer-active", "kind": "schedule", "taskId": f"{self.conv_id}/task-12",
+                    "label": "timer 90s · 仍在倒计时", "durationSeconds": 90, "cron": "",
+                    "isDaemon": False, "state": "running", "startedAt": now - 10,
+                },
+            }
+            records = [{
+                "step_index": 20, "type": "SYSTEM_MESSAGE", "status": "DONE",
+                "content": f"<SYSTEM_MESSAGE>\n[Message] sender={self.conv_id}/task-10 content=检查 carbon.done 是否已完成\n</SYSTEM_MESSAGE>",
+            }]
+            self.assertTrue(agy_tasks.reconcile_transcript(state, records=records, now=now))
+            self.assertEqual(state["tasks"]["timer-fired"]["state"], "done")
+            self.assertEqual(state["tasks"]["timer-expired"]["state"], "done")
+            self.assertEqual(state["tasks"]["timer-active"]["state"], "running")
+
+            agy_tasks._write_json(state_path, state)
+            uid = os.getuid()
+            ps_out = (
+                f"100 1 {uid} 10:00:00 Tue Dec 29 01:00:00 2026 /opt/homebrew/bin/agy\n"
+                f"1526 100 {uid} 10:00:00 Tue Dec 29 01:00:00 2026 /Users/u/.nvm/versions/node/v22/bin/node /Users/u/.openviking/agent-integrations/antigravity/servers/mcp-proxy.mjs\n"
+            ).encode("utf-8")
+            proj = project.ProjectState(
+                str(self.root), 100, str(self.root / "proj-timers"),
+                provider="agy", anchor=self.block_id, hook_state_dir=str(self.state_dir),
+            )
+            self.addCleanup(proj.close)
+            with mock.patch.object(proj, "_run", return_value=subprocess.CompletedProcess(["ps"], 0, ps_out, b"")):
+                tasks, _, errors = proj._agent_observations()
+            self.assertEqual(errors, [])
+            self.assertEqual([t["label"] for t in tasks], ["timer 90s · 仍在倒计时"])
+
 
 if __name__ == "__main__":
     unittest.main()
