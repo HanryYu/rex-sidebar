@@ -1813,21 +1813,34 @@ class ProjectState:
             return 0
         return days * 86400 + hours * 3600 + minutes * 60 + seconds
 
+    _MCP_HELPER_RE = re.compile(
+        r"(?:^|[/\s._-])(?:mcp[-_.]?(?:server|proxy|bridge|host|client|stdio|daemon)|[a-z0-9_-]+[-_.]mcp)(?:$|[/\s._@])",
+        re.I,
+    )
+    _INTERNAL_HELPER_BASENAMES = frozenset((
+        "codex-code-mode-host", "node_repl", "codex-mcp", "mcp-server", "mcp-proxy",
+        "typescript-language-server", "rust-analyzer", "pyright-langserver", "gopls", "clangd", "sourcekit-lsp",
+        "pbcopy", "pbpaste", "osascript",
+    ))
+
     @classmethod
     def _is_internal_agent_helper(cls, command, args):
         base = os.path.basename(command).lower()
         if not base or base.startswith("(") or base in cls.AGENT_EXECUTABLES:
             return True
-        if base in ("codex-code-mode-host", "node_repl", "codex-mcp", "mcp-server"):
+        if base in cls._INTERNAL_HELPER_BASENAMES:
             return True
         lower_args = args.lower()
         if any(marker in lower_args for marker in (
                 "/.gemini/config/plugins/", "/.codex/plugins/", "/.codex/packages/", "/.claude/plugins/",
-                "/.openviking/", "/cua_node/", "/mcp.mjs", "/mcp.js", "/mcp.ts", "/mcp-proxy",
+                "/.openviking/", "/.opencode/plugins/", "/.pi/agent/", "/.omp/agent/",
+                "/cua_node/", "/mcp.mjs", "/mcp.js", "/mcp.ts", "/mcp-proxy",
                 "/mcp/server", "/servers/mcp-", "-mcp/", "_mcp/",
                 "--listen grpc+stdio://",
                 "xcodebuildmcp", "chrome-devtools-mcp", "review-mcp", "@modelcontextprotocol",
                 "rex-workspace/scripts/server.py")):
+            return True
+        if cls._MCP_HELPER_RE.search(lower_args):
             return True
         try:
             words = shlex.split(args)
@@ -2266,11 +2279,22 @@ class ProjectState:
                         if not log_active:
                             continue
                 if kind == "schedule":
-                    if not raw.get("cron") and not raw.get("isDaemon"):
+                    if raw.get("cron"):
+                        detail = "cron"
+                    else:
                         dur = raw.get("durationSeconds")
-                        if isinstance(dur, (int, float)) and dur > 0 and age > float(dur) + 15.0:
+                        if not raw.get("isDaemon") and isinstance(dur, (int, float)) and dur > 0 and age > float(dur) + 15.0:
                             continue
-                    detail = "cron" if raw.get("cron") else "timer"
+                        if isinstance(dur, (int, float)) and dur > 0:
+                            rem = max(0, int(round(float(dur) - age)))
+                            if rem < 60:
+                                detail = f"timer {rem}s"
+                            elif rem < 3600:
+                                detail = f"timer {rem // 60}m{rem % 60:02d}s"
+                            else:
+                                detail = f"timer {rem // 3600}h{(rem % 3600) // 60:02d}m"
+                        else:
+                            detail = "timer"
                 elif kind == "workflow":
                     detail = "workflow"
                 else:

@@ -908,6 +908,11 @@ class AgyTasksHookTests(unittest.TestCase):
                     "label": "timer 90s · 仍在倒计时", "durationSeconds": 90, "cron": "",
                     "isDaemon": False, "state": "running", "startedAt": now - 10,
                 },
+                "timer-cond-cancelled": {
+                    "id": "agy-timer-cond", "kind": "schedule", "taskId": f"{self.conv_id}/task-13",
+                    "label": "timer 120s · 条件取消", "durationSeconds": 120, "cron": "",
+                    "timerCondition": "any", "isDaemon": False, "state": "running", "startedAt": now - 50,
+                },
             }
             records = [{
                 "step_index": 20, "type": "SYSTEM_MESSAGE", "status": "DONE",
@@ -916,6 +921,7 @@ class AgyTasksHookTests(unittest.TestCase):
             self.assertTrue(agy_tasks.reconcile_transcript(state, records=records, now=now))
             self.assertEqual(state["tasks"]["timer-fired"]["state"], "done")
             self.assertEqual(state["tasks"]["timer-expired"]["state"], "done")
+            self.assertEqual(state["tasks"]["timer-cond-cancelled"]["state"], "stopped")
             self.assertEqual(state["tasks"]["timer-active"]["state"], "running")
 
             agy_tasks._write_json(state_path, state)
@@ -923,6 +929,7 @@ class AgyTasksHookTests(unittest.TestCase):
             ps_out = (
                 f"100 1 {uid} 10:00:00 Tue Dec 29 01:00:00 2026 /opt/homebrew/bin/agy\n"
                 f"1526 100 {uid} 10:00:00 Tue Dec 29 01:00:00 2026 /Users/u/.nvm/versions/node/v22/bin/node /Users/u/.openviking/agent-integrations/antigravity/servers/mcp-proxy.mjs\n"
+                f"1527 100 {uid} 10:00:00 Tue Dec 29 01:00:00 2026 /usr/local/bin/node /opt/tools/custom-mcp-bridge.js\n"
             ).encode("utf-8")
             proj = project.ProjectState(
                 str(self.root), 100, str(self.root / "proj-timers"),
@@ -933,6 +940,7 @@ class AgyTasksHookTests(unittest.TestCase):
                 tasks, _, errors = proj._agent_observations()
             self.assertEqual(errors, [])
             self.assertEqual([t["label"] for t in tasks], ["timer 90s · 仍在倒计时"])
+            self.assertTrue(tasks[0]["detail"].startswith("timer "))
 
 
 if __name__ == "__main__":

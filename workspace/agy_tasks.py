@@ -1391,6 +1391,22 @@ def reconcile_transcript(state, records=None, now=None):
         sender_match = SENDER_RE.search(content)
         if sender_match:
             sender = sender_match.group(1)
+            rec_ts = _record_timestamp(record, now)
+            # Cancel any one-shot schedule timer whose TimerCondition matched this arriving message.
+            for t in tasks.values():
+                if (
+                    isinstance(t, dict)
+                    and t.get("kind") == "schedule"
+                    and t.get("state") == "running"
+                    and not t.get("cron")
+                    and not t.get("isDaemon")
+                ):
+                    cond = str(t.get("timerCondition") or "").strip()
+                    if cond and cond != "never" and sender != t.get("taskId") and float(t.get("startedAt") or 0) <= rec_ts:
+                        if cond == "any" or cond == sender:
+                            t["state"] = "stopped"
+                            t["finishedAt"] = rec_ts
+                            changed = True
             task_key = by_task_id.get(sender)
             sub_key = by_subagent_id.get(sender)
             if task_key and tasks[task_key].get("state") == "running":
@@ -1749,6 +1765,7 @@ def apply_event(state, event, payload, now=None):
                 "command": prompt or (cron or f"{duration}s"),
                 "cron": cron,
                 "durationSeconds": duration if isinstance(duration, (int, float)) else None,
+                "timerCondition": _clean(tool_args.get("TimerCondition") or "", 128),
                 "cwd": cwd if isinstance(cwd, str) else "",
                 "logFile": _default_task_log(artifact_dir, step_idx),
                 "isDaemon": bool(tool_args.get("IsDaemon")),
